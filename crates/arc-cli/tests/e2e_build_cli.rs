@@ -446,13 +446,18 @@ fn container_context_writes_the_labelled_context() {
     );
 }
 
-/// M4/16 C1 (amended in review round 1): `--store` naming the per-user key's directory under
-/// the state base (here the sandbox's) or an ancestor of it is refused once the key exists and
-/// before the build: nothing but the key (and its directories) is created, no lock file.
+/// M4/16 C1 (amended in review round 1, and by M5/08g G5): `--store` naming the per-user
+/// key's directory under the state base (here the sandbox's) or an ancestor of it is refused
+/// before the build. The serve log directory lies inside the key's directory, so G5 (which
+/// runs first, as the 08g spec orders) refuses these stores as containing the serve log
+/// before the key is read: nothing is created under `HOME`, no key, no lock file. D58 c's own
+/// refusal (`check_store_holds_no_key`) cannot be reached through `arc build` with a plain
+/// path any more and stays covered by its unit tests.
 #[test]
 fn a_store_holding_the_signing_key_is_refused_before_the_build() {
     let sandbox = Sandbox::new();
     let replay = sandbox.replay_dir();
+    let log = sandbox.state_base().join("reasoning-cache/serve-log");
     for store in [
         sandbox.state_base().join("reasoning-cache"),
         sandbox.state_base(),
@@ -469,14 +474,15 @@ fn a_store_holding_the_signing_key_is_refused_before_the_build() {
             &output,
             &[
                 &format!("store directory {}", store.display()),
-                "would contain the signing key",
+                &format!(
+                    "it is, lies inside or contains the serve log directory {}",
+                    log.display()
+                ),
             ],
         );
         assert!(!text(&output.stderr).contains("building into"));
-        let key = sandbox.state_base().join("reasoning-cache/store.key");
         let entries = sandbox.home_entries();
-        assert!(entries.iter().all(|e| key.starts_with(e)), "{entries:?}");
-        assert!(key.is_file());
+        assert!(entries.is_empty(), "{entries:?}");
     }
 }
 

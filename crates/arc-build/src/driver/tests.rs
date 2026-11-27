@@ -1516,6 +1516,7 @@ async fn a_narration_only_difference_is_judged() {
     );
 }
 
+mod input_scan;
 mod pure_tests;
 mod secrets;
 mod staging;

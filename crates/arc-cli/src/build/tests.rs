@@ -149,6 +149,7 @@ fn build_args(primitives: bool) -> BuildArgs {
         embedding_dim: EMBEDDING_DIM,
         record_embeddings: None,
         trace: None,
+        source_model: None,
     }
 }
 
@@ -159,13 +160,22 @@ async fn build_with(
     replies: &[String],
 ) -> (Arc<FakeTransport>, String, Result<(), RunError>) {
     let dir = private_tempdir();
-    let store = dir.path().join("store");
+    build_in(dir.path(), args, replies).await
+}
+
+/// [`build_with`] with the store (`dir/store`) and the key under `dir`, kept after it returns.
+async fn build_in(
+    dir: &Path,
+    args: &BuildArgs,
+    replies: &[String],
+) -> (Arc<FakeTransport>, String, Result<(), RunError>) {
+    let store = dir.join("store");
     let fake = Arc::new(FakeTransport::new());
     for r in replies {
         fake.push_raw(reply(r));
     }
     let client = Arc::new(LlmClient::fake(RoleConfigs::defaults(), Arc::clone(&fake)));
-    let key = StoreKey::at(&dir.path().join("key/store.key")).unwrap();
+    let key = StoreKey::at(&dir.join("key/store.key")).unwrap();
     let inputs = Inputs {
         query: QUERY.to_owned(),
         transcript: TRANSCRIPT.to_owned(),
@@ -777,7 +787,7 @@ fn b10_case(load_fails: bool) {
                 "the container environment was checked".into(),
             ))
         };
-    let e = run_with_key(&args, &lookup, &key, &check, &signals, &slow).unwrap_err();
+    let e = run_with_key(&args, &lookup, None, &key, &check, &signals, &slow).unwrap_err();
     assert!(loaded.get(), "the load was not cut short");
     assert_eq!(e.code, INTERRUPTED, "{load_fails}: {}", e.message);
     assert_eq!(
@@ -843,6 +853,7 @@ fn every_embedder_setup_failure_says_nothing_was_sent() {
         let e = run_with_key(
             &args,
             &|_| None,
+            None,
             &key,
             &check,
             &watch_signals,
@@ -895,6 +906,38 @@ fn the_summary_is_printed_after_a_model_call_with_the_stop_advice() {
     let text = summary_text(&ran).unwrap();
     assert!(text.contains("stop (2 of 3 function(s) failing)"), "{text}");
     assert!(text.ends_with(STOP_ADVICE), "{text}");
+}
+
+/// The source model's id in the saved manifest (after its first line, the signature).
+fn manifest_source_model(store: &Path) -> String {
+    let text = std::fs::read_to_string(store.join(MANIFEST_FILE)).unwrap();
+    let (_, body) = text.split_once('\n').unwrap();
+    let manifest: Value = serde_json::from_str(body).unwrap();
+    manifest["provenance"]["models"]["source"]["model"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no source model: {manifest}"))
+        .to_owned()
+}
+
+/// M5/08g G3: `--source-model ID` is recorded in the provenance as given; without it, the
+/// source model is `unknown` (D67 b).
+#[tokio::test(flavor = "multi_thread")]
+async fn build_source_model_is_recorded() {
+    let replies = script(ROOT_LM_RS, None);
+    for (flag, recorded) in [
+        (
+            Some("claude-opus-4-1:2025.08_x"),
+            "claude-opus-4-1:2025.08_x",
+        ),
+        (None, "unknown"),
+    ] {
+        let dir = private_tempdir();
+        let mut args = build_args(false);
+        args.source_model = flag.map(str::to_owned);
+        let (_fake, _out, result) = build_in(dir.path(), &args, &replies).await;
+        result.unwrap_or_else(|e| panic!("{flag:?}: {e}"));
+        assert_eq!(manifest_source_model(&dir.path().join("store")), recorded);
+    }
 }
 
 /// D66 A8: a build that fails exits 1 even when its verdict is `stop` (a refused function:

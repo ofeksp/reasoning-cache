@@ -91,9 +91,11 @@ name = "arc-cli"
 version = "0.1.0"
 dependencies = [
  "arc-build",
+ "arc-core",
  "arc-embed",
  "arc-host",
  "arc-llm",
+ "arc-serve",
  "clap",
  "dirs",
  "hex",
