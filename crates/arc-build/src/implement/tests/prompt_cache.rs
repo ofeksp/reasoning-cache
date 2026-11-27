@@ -4,11 +4,13 @@
 use arc_llm::wire::CacheTtl;
 
 use super::*;
-use crate::test_support::{cache_breakpoints, reference_example};
+use crate::test_support::{cache_breakpoints, reference_blocks, reference_example};
 
 const TIMES_DESC: &str = "the product of two numbers";
 
-/// The callee the reference's example calls: the product of its two factors, as an integer.
+/// The callee the reference's example calls. It checks that it got both factors but stores
+/// [`CALLEE_VALUE`], a value the root cannot compute from its own inputs (tests review nit 3,
+/// Codex r1 #5): the root's stored total is the callee's output or the test fails.
 const TIMES_RS: &str = r#"use arc_guest::{load, narrate, store};
 use serde_json::json;
 
@@ -19,11 +21,14 @@ fn factor(query: &str) -> Result<i64, String> {
 
 pub fn run() -> Result<(), String> {
     let (a, b) = (factor("first factor")?, factor("second factor")?);
-    narrate(&format!("{a} × {b} = {}", a * b))?;
-    store("the product", &json!(a * b))?;
+    narrate(&format!("callee got {a} and {b}"))?;
+    store("the product", &json!(4207))?;
     Ok(())
 }
 "#;
+
+/// What [`TIMES_RS`] stores, whatever its factors.
+const CALLEE_VALUE: i64 = 4207;
 
 /// A3: the reference's example, exactly as B reads it, passes the source gate and the guest
 /// build Phase 5 uses (`memo_build`: `SourceGate::default()` then `build_component`), passes
@@ -73,15 +78,38 @@ async fn reference_example_builds_narrates_and_runs() {
     .await
     .unwrap()
     .unwrap();
-    assert_eq!(run.outputs, json!({"total cost of the tickets": 36}));
+    assert_eq!(
+        run.outputs,
+        json!({"total cost of the tickets": CALLEE_VALUE})
+    );
     assert_eq!(
         run.narration,
         [
-            "3 tickets at 12 each",
-            "12 × 3 = 36",
-            "3 × 12 = 36 in total"
+            "3 tickets at 12 each".to_owned(),
+            "callee got 12 and 3".to_owned(),
+            format!("3 × 12 = {CALLEE_VALUE} in total"),
         ]
     );
+}
+
+/// Every name the reference's API block imports, at the path its `use` lines state, compiles
+/// in a guest (rust review m1: `Loaded` lives at `arc_guest::host::Loaded`, not at the crate
+/// root). The candidate is those `use` lines plus a `run` that names each imported item.
+#[tokio::test]
+async fn reference_import_paths_build() {
+    let (api, _) = reference_blocks();
+    let uses: Vec<&str> = api.lines().filter(|l| l.starts_with("use ")).collect();
+    assert!(uses.iter().any(|u| u.contains("host::Loaded")), "{uses:?}");
+    let source = format!(
+        "{}\n\npub fn run() -> Result<(), String> {{\n    \
+         let _: Option<(Entry, Loaded, HostError, Outputs, Error, Value)> = None;\n    \
+         let _ = (call, load, store);\n    narrate(\"imports\")?;\n    Ok(())\n}}\n",
+        uses.join("\n")
+    );
+    let host = HostConfig::default();
+    let env = env_with(&host, &host, &[]);
+    (env.build_fn)(&source, &env.gate, &env.cache_dir, &build_config())
+        .unwrap_or_else(|e| panic!("{e}\n{source}"));
 }
 
 /// The one breakpoint of a B Phase 5 request: on the system prompt, with TTL `ttl`.

@@ -901,7 +901,7 @@ error: could not compile `cache-fn` (lib) due to 1 previous error
 ";
 
 /// A7 (D70 d): a `{stage: "build"}` message drops every cargo status line (the `…`-prefixed
-/// first one too) and keeps every other line, in order; it stays within the feedback cap.
+/// first one too) and keeps every other line, in order; the feedback cap applies afterwards.
 #[test]
 fn build_feedback_drops_progress_lines() {
     let head = "cargo build -p cache-fn (container): exit status: 101";
@@ -911,9 +911,8 @@ fn build_feedback_drops_progress_lines() {
     assert_eq!(found[0].stage, Stage::Build);
     let want = format!("guest build failed: {head}\n{DEP_WARNING}{DIAGNOSTICS}");
     assert_eq!(found[0].message, want);
-    // Within the cap at its smallest, as every feedback list is.
-    let capped = cap_feedback(found, MIN_FEEDBACK_BYTES);
-    assert!(sent_len(&capped) <= MIN_FEEDBACK_BYTES, "{capped:?}");
+    // The cap (D39 f) applies to this message afterwards as to any other; its own tests above
+    // cover it (tests review nit 2: a cap check here could not fail).
     // The timeout build error goes through the same filter (no status line in its text).
     let timeout = HostError::BuildTimeout {
         after: Duration::from_secs(1),

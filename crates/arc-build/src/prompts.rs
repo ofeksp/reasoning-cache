@@ -163,17 +163,21 @@ Fields:
 input description of the function, mapping it to the value that input takes in S's solution \
 for this problem. The root function is run with the parameters instead: omit the field.";
 
-/// The `arc_guest` reference at the end of Phase 5's system prompt (D70 a): the helpers, `Entry`,
+/// The `arc_guest` reference at the end of Phase 5's system prompt (§2.2.1 Phase 5: B implements
+/// each function with the guest SDK, whose primitives are §2.1's; D70 a): the helpers, `Entry`,
 /// the `Outputs` methods, `Loaded`, `Error`, `HostError` and which errors `?` converts into
 /// `run`'s `String`, as exact Rust signatures, then a worked root-style function. Committed
 /// text: `tests::api_reference_matches_guest_sdk` compares every signature it states with
 /// `guests/arc-guest/src/lib.rs` and `wit/arc-cache.wit`, and
 /// `implement::tests::prompt_cache::reference_example_builds_narrates_and_runs` builds and runs
-/// the example. The model- and tool-backed `host::` primitives are not offered.
+/// the example; `reference_import_paths_build` builds its `use` lines (`Loaded` is
+/// `arc_guest::host::Loaded`). The model- and tool-backed `host::` primitives are not offered.
 pub const ARC_GUEST_REFERENCE: &str = include_str!("prompts/arc_guest_reference.md");
 
-/// The narration rule `narration::check` enforces (D38 c), stated for B with the configured
-/// `branches_per_narration` (D70 b). Integer division, as the check computes it.
+/// The narration rule `narration::check` enforces (§2.2.1 Phase 5: narration "commensurate with
+/// the function's control-flow complexity"; D38 c), stated for B with the configured
+/// `branches_per_narration` (D70 b). Integer division, as the check computes it; the import
+/// cases are `narration::Bindings`'s (any other glob import, a file binding `arc_guest`).
 pub fn narration_rule(branches_per_narration: usize) -> String {
     let n = branches_per_narration;
     let example = 1 + 6 / n.max(1);
@@ -184,15 +188,18 @@ count the decision points of `run` and the free functions it calls, directly or 
 do not count): each `if` (an `else if` is one more), each `while`, `while let`, `for` and \
 `loop`, and each `match` arm after the first. Count the narrate call sites in the same \
 functions: calls of `arc_guest::narrate(..)`, or of a bare `narrate(..)` imported by name at the \
-top of the file (`use arc_guest::narrate;` or `use arc_guest::{{.., narrate}};`; not through \
-`use arc_guest::*`, and not when the file defines or binds another `narrate` anywhere); each \
-call site counts once, even inside a loop, and `narrate(\"\")` does not count. The file passes \
+top of the file (`use arc_guest::narrate;` or `use arc_guest::{{.., narrate}};`, not through \
+`use arc_guest::*`). A bare `narrate(..)` does not count at all when the file defines or binds \
+another `narrate` anywhere or has any other glob import (such as `use std::collections::*;`), \
+and no call counts at all when the file binds the name `arc_guest` itself (an item, or a \
+`use .. as arc_guest`). Each call site counts once, even inside a loop, and `narrate(\"\")` does not count. The file passes \
 when sites >= 1 + decision_points / {n}, the division rounded down: for example, \
 6 decision points need at least {example} narrate call sites."
     )
 }
 
-/// Phase 5's system prompt for a build whose narration check uses `branches_per_narration`:
+/// Phase 5's system prompt (§2.2.1 Phase 5, B's implementation step) for a build whose
+/// narration check uses `branches_per_narration`:
 /// the preamble, the task, the narration rule and the SDK reference. The same bytes for every
 /// function and try of a build (D70 c), so its cache breakpoint is read back.
 pub fn implement_system(branches_per_narration: usize) -> String {

@@ -2,6 +2,9 @@ The arc_guest SDK, exact signatures (`Value` is `serde_json::Value`, also export
 `arc_guest::Value`):
 
 ```rust
+use arc_guest::{Entry, Error, HostError, Outputs, Value, call, load, narrate, store};
+use arc_guest::host::Loaded; // `Loaded` is not at the crate root
+
 pub fn load(query: &str) -> Result<Option<Entry>, Error>
 pub fn store(description: &str, value: &Value) -> Result<(), Error>
 pub fn narrate(text: &str) -> Result<(), Error>
@@ -41,6 +44,7 @@ impl From<serde_json::Error> for Error
 impl From<Error> for String
 ```
 
+- The `use` lines give each name's path; import only what the file uses.
 - `load`, `store`, `narrate` and `call` are the helpers: they return `arc_guest::Error`, and
   `?` turns it into `run`'s `String` error (`impl From<Error> for String`).
 - `call` returns the callee's `Outputs`. Its methods return a bare `HostError`, and there is no

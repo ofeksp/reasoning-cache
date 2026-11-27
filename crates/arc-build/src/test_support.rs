@@ -812,16 +812,31 @@ pub(crate) fn cache_breakpoints(req: &MessagesRequest) -> Vec<(String, Value)> {
     out
 }
 
+/// The fenced `rust` code blocks of `text`, in order, each without its fences: the one parser
+/// of the SDK reference's blocks (the API block, then the worked example).
+pub(crate) fn rust_blocks(text: &str) -> Vec<&str> {
+    let mut blocks = Vec::new();
+    let mut rest = text;
+    while let Some(open) = rest.find("```rust\n") {
+        let body = &rest[open + "```rust\n".len()..];
+        let len = body.find("```").expect("an unclosed rust block");
+        blocks.push(&body[..len]);
+        rest = &body[len + 3..];
+    }
+    blocks
+}
+
+/// The two `rust` blocks of [`prompts::ARC_GUEST_REFERENCE`] as B reads them: the API (with
+/// its import lines) and the worked example.
+pub(crate) fn reference_blocks() -> (&'static str, &'static str) {
+    match rust_blocks(prompts::ARC_GUEST_REFERENCE)[..] {
+        [api, example] => (api, example),
+        ref other => panic!("the reference has an API block and an example, not {other:?}"),
+    }
+}
+
 /// The worked example of [`prompts::ARC_GUEST_REFERENCE`]: the text of its second `rust`
 /// code block, exactly as B reads it.
 pub(crate) fn reference_example() -> &'static str {
-    let text = prompts::ARC_GUEST_REFERENCE;
-    let blocks: Vec<&str> = text.split("```rust\n").skip(1).collect();
-    assert_eq!(
-        blocks.len(),
-        2,
-        "the reference has an API block and an example"
-    );
-    let example = blocks[1];
-    &example[..example.find("```").unwrap()]
+    reference_blocks().1
 }

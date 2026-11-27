@@ -1476,10 +1476,10 @@ const CARGO_STATUS: &[&str] = &[
     "Finished",
 ];
 
-/// `message` without cargo's status lines (D70 d): a line that, after leading whitespace and
-/// an optional leading `…` (the mark the guest build puts before its log tail), starts with a
-/// [`CARGO_STATUS`] word and a space. Every other line is kept, in order. Never longer than
-/// `message`.
+/// `message` without cargo's status lines (§2.2.1 Phase 5 feedback to B, D39; D70 d): a line
+/// that, after leading whitespace and an optional leading `…` (the mark the guest build puts
+/// before its log tail), starts with a [`CARGO_STATUS`] word and a space. Every other line is
+/// kept, in order. Never longer than `message`.
 pub(crate) fn without_cargo_status(message: &str) -> String {
     let is_status = |line: &str| {
         let t = line.trim_start();

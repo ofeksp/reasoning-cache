@@ -22,17 +22,18 @@ same signatures, checked against the SDK and the WIT by a test (D70 a,
 
 | Call | What it does |
 |---|---|
-| `load(query: &str) -> Result<Option<Entry>, Error>` | best match by meaning in the context, own payload layer first (D12); `Entry { description: String, value: Value, score: f32 }` |
+| `load(query: &str) -> Result<Option<Entry>, Error>` | best match by meaning in the context, own payload layer first (D12); `#[non_exhaustive] Entry { description: String, value: Value, score: f32 }` (read `entry.value`; a struct pattern needs `..`) |
 | `store(description: &str, value: &Value) -> Result<(), Error>` | writes an output of this function (its written set, D27) |
 | `narrate(text: &str) -> Result<(), Error>` | appends a line to the narration trace returned with the outputs (§2.2.2 IS4) |
 | `call(description: &str, payload: &Value) -> Result<Outputs, Error>` | §2.1 `do`: finds a function by meaning, runs it with `payload` (a JSON object) as its inputs, returns its outputs |
-| `Outputs::load(&self, query: &str) -> Result<Option<Loaded>, HostError>` | a callee's output by meaning; `Loaded { description: String, value: String, score: f32 }`, `value` JSON text |
+| `Outputs::load(&self, query: &str) -> Result<Option<Loaded>, HostError>` | a callee's output by meaning; `arc_guest::host::Loaded { description: String, value: String, score: f32 }` (not at the crate root), `value` JSON text |
 | `Outputs::get(&self, description: &str) -> Result<Option<String>, HostError>` | a callee's output under exactly `description`, as JSON text |
 | `Outputs::to_json(&self) -> Result<String, HostError>` | all of a callee's outputs as one JSON object, as text |
 | `arc_guest::host::{lm, extract, convert, smart_convert, invoke_tool}` | the model- and tool-backed primitives (D26), behind the host's budget |
 
-Errors: the helpers (`load`, `store`, `narrate`, `call`) return `arc_guest::Error`
-(`Host(HostError)` or `Json(serde_json::Error)`), and `impl From<Error> for String` lets `run`
+Errors: the helpers (`load`, `store`, `narrate`, `call`) return `arc_guest::Error`, a
+`#[non_exhaustive]` enum of `Host(HostError)` or `Json(serde_json::Error)` (a `match` on it needs a
+`_` arm), and `impl From<Error> for String` lets `run`
 apply `?` to them. The `Outputs` methods return a bare `HostError`, which has no `From` into
 `String`: write `.map_err(arc_guest::Error::from)?`, then parse the JSON text with
 `serde_json::from_str`. `HostError` is `NotFound`, `InvalidJson`, `Limit`, `CalleeFailed`,
