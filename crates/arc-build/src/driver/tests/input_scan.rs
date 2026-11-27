@@ -134,11 +134,16 @@ async fn latex_inputs_pass_live_input_scan() {
             }
         }
         // Brace-led LaTeX (a `{` first, then a backslash, not a `"`): not a cut-off body, so
-        // read as prose (08g review S-m1/R-m1).
+        // read as prose (08g review S-m1/R-m1). A valid JSON text holding LaTeX (an escaped
+        // backslash) parses, so its decoded form (`{"work":"\sqrt{2}"}`, no longer JSON) is
+        // scanned for the key but not refused as a cut-off body (08g Codex round 2, C2-2).
         for text in [
             r"{\frac{1}{2}}",
             r" {\bf Step 1} x = \sqrt{2}",
             "{\n  \\bf Step 1} so \\frac{1}{2}",
+            r#"{"work":"\\sqrt{2}"}"#,
+            r#" { "work": "\\frac{1}{2} = 0.5", "answer": "$\\boxed{36}$" }"#,
+            r#"[{"role":"assistant","text":"\\begin{align} x &= 1 \\end{align}"}]"#,
         ] {
             for (slot, what) in SLOTS.into_iter().enumerate() {
                 if let Err(e) = check_inputs(with_slot(slot, text), &rig.env) {
@@ -187,6 +192,11 @@ async fn test_key_in_prose_input_still_refused() {
             (
                 "split, cut off after an escaped quote",
                 cut_split_body(secret),
+            ),
+            // r6 Codex 1: the cut split body as a string inside a valid JSON transcript.
+            (
+                "split, cut off, inside a JSON string",
+                serde_json::json!({"diagnostic": cut_split_body(secret)}).to_string(),
             ),
         ]
     };
