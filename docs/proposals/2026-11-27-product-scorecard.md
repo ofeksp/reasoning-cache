@@ -1,6 +1,6 @@
 # Proposal: A standing one-page product scorecard for the owner
 
-**Status:** proposed
+**Status:** accepted 2026-11-27; first version before M5/10c
 **Date:** 2026-11-27 **From:** discussion session "understanding the project (owner view)"
 **Area:** docs, `docs/ORCHESTRATION.md` (Milestone end, live runs), a private Artifact page
 **Starts from:** discussion
