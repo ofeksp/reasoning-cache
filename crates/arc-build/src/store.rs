@@ -686,6 +686,12 @@ impl CacheStore {
         &self.dir
     }
 
+    /// The store key the manifest is signed with (opaque: its bytes never leave
+    /// [`StoreKey`]; the serve log keys its question digest with it, D67 e).
+    pub fn key(&self) -> &StoreKey {
+        &self.key
+    }
+
     /// Writes the signed manifest for `library` and `entry_points` (§2.2.1 registries),
     /// replacing any earlier one atomically (temp file + rename, `0600`). The directory is
     /// created `0700` if missing (its parent must exist) and checked like at load. Refused,

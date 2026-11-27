@@ -33,6 +33,7 @@ mod flow;
 pub mod log;
 pub(crate) mod model;
 mod money;
+mod record;
 mod render;
 pub(crate) mod run;
 pub mod select;
@@ -45,20 +46,21 @@ pub use calibration::{
     CALIBRATION_FORMAT, CALIBRATION_VERSION, Calibration, CalibrationError, MAX_CALIBRATION_BYTES,
 };
 pub use check::{
-    Accounting, Answered, Checked, Coverage, Fallback, MAX_ANSWER_BYTES, MAX_FAULT_DETAIL,
-    ServedAnswer, ValueCheck, check,
+    Accounting, Answered, Checked, Coverage, Fallback, FaultClass, MAX_ANSWER_BYTES,
+    MAX_FAULT_DETAIL, ServedAnswer, ValueCheck, check,
 };
 pub use error::{BoxError, Call, MAX_STOP_REASON, ServeError, SourceProblem, WITHHELD_STOP_REASON};
-pub use flow::{Hit, Matching, Outcome, Served, SourceFallback};
+pub use flow::{Hit, Logged, Matching, Outcome, RoleCost, Served, Serving, SourceFallback, Trace};
 pub use log::{
     LogError, LogProblem, LogRecord, SecretDropped, ServeLog, StorePathError, Written,
     check_store_path,
 };
 pub use model::{MAX_SOURCE_TEXT, SourceAnswer, answer_line, equivalence, extract};
 pub use money::{MaxServeCost, ServeBudget};
+pub use record::error_record;
 pub use run::{Dispatched, dispatch};
 pub use select::{Score, Scores, Selection, score_keys};
-pub use session::{OpenError, ServeEnv, ServeSession};
+pub use session::{LogSetting, OpenError, ServeEnv, ServeSession};
 
 use std::fmt;
 

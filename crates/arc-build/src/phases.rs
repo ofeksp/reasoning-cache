@@ -511,7 +511,7 @@ impl<'a> Asker<'a> {
             let reservation = (self.budget.reserve(self.role, &req))
                 .map_err(|source| PhaseError::CostCap { phase, source })?;
             let resp = self.client.complete(self.role, req).await;
-            reservation.settle(resp.as_ref().ok());
+            reservation.settle_outcome(&resp);
             let resp = resp.map_err(|source| PhaseError::Llm { phase, source })?;
             if resp.stop_reason == StopReason::MaxTokens {
                 return Err(PhaseError::Truncated { phase });

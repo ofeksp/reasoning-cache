@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use arc_build::{
     BuilderConfig, CacheStore, EmbedderIdentity, EntryRecord, FunctionLibrary, HostEnv, LoadEnv,
-    LoadedCache, Provenance, ServeMeter, StoreError,
+    LoadedCache, Provenance, ServeMeter, StoreError, StoreKey,
 };
 use arc_core::{ContextConfig, ContextError, DescriptionRegistry};
 use arc_embed::Embedder;
@@ -20,6 +20,7 @@ use arc_llm::client::RECORD_ENV;
 use arc_llm::{BudgetConfig, BudgetError, LlmClient, MicroUsd, Role};
 
 use crate::error::BoxError;
+use crate::log::{ServeLog, StorePathError, check_store_path};
 use crate::{Calibration, MaxServeCost};
 
 /// What a serve session runs with (E1): one client for T and S (every call through its M2
@@ -44,6 +45,19 @@ pub struct ServeEnv {
     pub calibration: Calibration,
     /// The per-serve cap (E6).
     pub max_serve_cost: MaxServeCost,
+    /// The serve log, when the session logs (D67 e): every serve appends one record.
+    pub log: Option<LogSetting>,
+}
+
+/// How a session logs (D67 e, F1 and F2): where, and whether raw text (the question, the
+/// values, the equivalence differences, S's answer line, a cache fault's cause) is written.
+/// Raw text is off unless the caller enables it (`arc serve --log-raw-question`).
+#[derive(Debug, Clone)]
+pub struct LogSetting {
+    /// The log (its secret scan gains the session client's own key scan at open).
+    pub log: ServeLog,
+    /// Whether the raw part is written.
+    pub raw: bool,
 }
 
 /// Why a session cannot be opened. Nothing was sent.
@@ -91,6 +105,10 @@ pub enum OpenError {
     /// The session's model primitives could not be set up.
     #[error("the session's model primitives: {0}")]
     Primitives(#[from] LlmPrimitivesError),
+    /// The session logs, and the store is, holds or sits inside its log directory (F4): the
+    /// log is outside every store.
+    #[error("the store and the serve log: {0}")]
+    LogStore(#[source] StorePathError),
     /// No async runtime, or the load task stopped.
     #[error("the session's runtime: {0}")]
     Runtime(#[source] BoxError),
@@ -109,6 +127,13 @@ pub struct ServeSession {
     pub(crate) env: HostEnv,
     pub(crate) meter: Arc<ServeMeter>,
     source_differs: bool,
+    /// The serve log and its raw setting, when the session logs.
+    pub(crate) log: Option<LogSetting>,
+    /// The store key the cache was loaded with (the log's question digest, F1); `None` when
+    /// the session was assembled without a store.
+    pub(crate) key: Option<StoreKey>,
+    /// The embedder's profile (F1).
+    pub(crate) profile: String,
 }
 
 impl ServeSession {
@@ -130,6 +155,9 @@ impl ServeSession {
         env: ServeEnv,
         lookup: impl Fn(&str) -> Option<String>,
     ) -> Result<Self, OpenError> {
+        if let Some(setting) = &env.log {
+            check_store_path(store.dir(), setting.log.dir()).map_err(OpenError::LogStore)?;
+        }
         preflight(&env, &lookup)?;
         let handle = runtime()?;
         let meter = Arc::new(ServeMeter::default());
@@ -163,7 +191,9 @@ impl ServeSession {
         } = loaded;
         let entries = Arc::clone(entry_points.registry());
         let parts = (library, entries, &provenance);
-        Self::assemble(env, meter, exec, parts, store.dir())
+        let mut session = Self::assemble(env, meter, exec, parts, store.dir())?;
+        session.key = Some(store.key().clone());
+        Ok(session)
     }
 
     /// The session over a loaded `library` and `entries` built with `provenance`, dispatching
@@ -189,7 +219,18 @@ impl ServeSession {
             dir.to_owned(),
         )
         .with_context_config(env.context);
+        // The log's extra scan is the client's own (a live client's key, F2).
+        let log = env.log.map(|setting| {
+            let client = Arc::clone(&env.client);
+            LogSetting {
+                log: (setting.log).with_secret_scan(move |s| client.may_contain_secret(s)),
+                raw: setting.raw,
+            }
+        });
         Ok(Self {
+            log,
+            key: None,
+            profile: env.embedder_identity.profile().to_owned(),
             client: env.client,
             config: env.config,
             cap: env.max_serve_cost,
@@ -273,4 +314,25 @@ async fn load(
     let task = handle.spawn_blocking(move || store.load(&load_env));
     let loaded = task.await.map_err(|e| OpenError::Runtime(Box::new(e)))?;
     Ok(loaded?)
+}
+
+impl OpenError {
+    /// The refusal's kebab-case code, for the serve log's error record of a refused open
+    /// (M5/08g, [`crate::error_record`]).
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::CalibrationProfile => "calibration-profile",
+            Self::Recording => "recording",
+            Self::RunCapBelowServeCap { .. } => "run-cap-below-serve-cap",
+            Self::Context(_) => "context",
+            Self::Guard(_) => "guard",
+            Self::TargetMismatch => "target-mismatch",
+            Self::Changed => "changed",
+            Self::Store(_) => "store",
+            Self::Host(_) => "host",
+            Self::Primitives(_) => "primitives",
+            Self::LogStore(_) => "log-store",
+            Self::Runtime(_) => "runtime",
+        }
+    }
 }

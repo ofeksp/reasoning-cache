@@ -5,7 +5,7 @@ use std::sync::{Arc, Barrier};
 use std::time::Duration;
 
 use arc_llm::wire::{Message, MessagesRequest, SystemBlock};
-use arc_llm::{FakeTransport, LlmClient, LlmError, MicroUsd, Role, RoleConfigs};
+use arc_llm::{FakeTransport, LlmClient, LlmError, MicroUsd, PriceTable, Role, RoleConfigs};
 use serde_json::json;
 
 use super::*;
@@ -445,6 +445,7 @@ fn arithmetic_saturates() {
         budget: &b,
         estimate: e,
         actual: Some(MicroUsd(1)),
+        report: Some(MicroUsd(1)),
     });
     assert_eq!(b.spent(), MicroUsd(u64::MAX), "saturated");
     // Every later call is refused: spent + estimate does not wrap under the cap.
@@ -781,4 +782,70 @@ async fn a_call_after_the_wall_time_deadline_is_refused_unsent() {
             ..
         }))
     ));
+}
+
+/// M5/08f2 (the 08e2 addition to F1): each call reports what the M2 guard settled for it,
+/// while the cap's accounting (`spent`) still charges the estimate for every failure (as
+/// conservative as before): a reply at its cost, a refusal at its settled cost, a call
+/// certainly not billed at nothing, a possibly billed failure and a dropped call at the
+/// estimate.
+#[test]
+fn each_call_reports_what_the_guard_settled_and_the_cap_still_charges_the_estimate() {
+    let req = request();
+    let prices = PriceTable::bundled().unwrap();
+    let est = prices.max_cost(&req).unwrap();
+    let reply: MessagesResponse = serde_json::from_str(&body("hi", "end_turn")).unwrap();
+    let actual = prices.cost(&reply.usage, &reply.model);
+    assert!(actual.total() < est);
+    let network = |sent| {
+        LlmError::Transport(TransportError::Network {
+            message: "down".to_owned(),
+            sent,
+        })
+    };
+    let refused = LlmError::Refused {
+        category: None,
+        explanation: None,
+        served_model: reply.model.clone(),
+        cost: Box::new(actual.clone()),
+    };
+    let cases: [(Result<_, LlmError>, MicroUsd, MicroUsd); 4] = [
+        (Ok(reply.clone()), actual.total(), actual.total()),
+        (Err(refused), actual.total(), est),
+        (Err(network(false)), MicroUsd::ZERO, est),
+        (Err(network(true)), est, est),
+    ];
+    for (outcome, report, charge) in cases {
+        let b = budget(10_000_000);
+        b.reserve(Role::Builder, &req)
+            .unwrap()
+            .settle_outcome(&outcome);
+        assert_eq!((b.reported(), b.spent()), (report, charge), "{outcome:?}");
+        assert_eq!(guard_settled(&outcome, &prices, est), report);
+        assert_eq!(b.reserved(), MicroUsd::ZERO);
+    }
+    // Dropped unsettled (a cancelled call): the estimate, both.
+    let b = budget(10_000_000);
+    drop(b.reserve(Role::Builder, &req).unwrap());
+    assert_eq!((b.reported(), b.spent()), (est, est));
+}
+
+/// A reply the guard settled above the call's estimate raises the cap's charge to it: the
+/// cap's accounting is never below the report.
+#[test]
+fn a_settlement_above_the_estimate_raises_the_charge() {
+    let req = request();
+    let prices = PriceTable::bundled().unwrap();
+    let est = prices.max_cost(&req).unwrap();
+    let over = MicroUsd(est.0 + 7);
+    let flagged = Err(LlmError::Budget(BudgetError::Flagged {
+        unknown_models: Vec::new(),
+        nonstandard: Vec::new(),
+        cost: over,
+    }));
+    let b = budget(10_000_000);
+    b.reserve(Role::Builder, &req)
+        .unwrap()
+        .settle_outcome(&flagged);
+    assert_eq!((b.reported(), b.spent()), (over, over));
 }

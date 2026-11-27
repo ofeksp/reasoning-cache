@@ -187,11 +187,23 @@ impl ServeBudget {
             .map_or(MicroUsd::ZERO, |b| b.budget().cap())
     }
 
-    /// What the cache path has spent so far (settled calls).
+    /// What the cache path has spent so far (settled calls), as its cap counts it: a failed
+    /// call at its estimate.
     pub fn cache_spent(&self) -> MicroUsd {
         self.builder
             .as_ref()
             .map_or(MicroUsd::ZERO, |b| b.budget().spent())
+    }
+
+    /// What the M2 guard settled for the cache path's calls so far (T's extraction, the
+    /// equivalence call, the root's primitives; M5/08f2, the 08e2 addition to F1): a refused
+    /// call at its settled cost, a call the guard refused or that was never billed at
+    /// nothing, any other failure at its estimate. At most [`Self::cache_spent`] unless the
+    /// guard settled a reply above its estimate.
+    pub fn cache_settled(&self) -> MicroUsd {
+        self.builder
+            .as_ref()
+            .map_or(MicroUsd::ZERO, |b| b.budget().reported())
     }
 
     /// Sends the priced S call through the serve's client (the M2 guard) and checks the reply
@@ -202,6 +214,14 @@ impl ServeBudget {
     /// guard refusal, [`ServeError::Model`] for any other client error.
     pub async fn send_source(self) -> Result<SourceAnswer, ServeError> {
         self.source.send(&self.client, self.source_worst).await
+    }
+
+    /// [`Self::send_source`], and what the M2 guard settled for S's call whatever its
+    /// outcome (the serve record's S cost, M5/08f2).
+    pub(crate) async fn send_source_settled(self) -> (Result<SourceAnswer, ServeError>, MicroUsd) {
+        self.source
+            .send_settled(&self.client, self.source_worst)
+            .await
     }
 
     /// The cache path's builder, `None` when nothing is left for it.

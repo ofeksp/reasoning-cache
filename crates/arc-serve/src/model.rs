@@ -3,9 +3,11 @@
 //! invalid, truncated, refused or schema-failing T reply is a [`Reason`]; a transport or API
 //! error, a replay miss or a guard refusal is a [`ServeError`] (E2: "not fallbacks").
 
-use arc_build::{EntryRecord, Phase, PhaseError, RootError};
+use arc_build::{EntryRecord, Phase, PhaseError, RootError, guard_settled};
 use arc_core::Outputs;
-use arc_llm::wire::{ContentBlock, Message, MessagesRequest, StopReason, SystemBlock};
+use arc_llm::wire::{
+    ContentBlock, Message, MessagesRequest, MessagesResponse, StopReason, SystemBlock,
+};
 use arc_llm::{JsonSchema, LlmClient, LlmError, MicroUsd, PriceTable, Role, SchemaValue};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -104,8 +106,12 @@ pub async fn equivalence(
     if answered.checked().fast_accept() {
         return Ok(answered.accept(None));
     }
-    Ok(match judge(budget, answered.checked()).await? {
-        Ok(verdict) => answered.accept(Some(verdict)),
+    Ok(match judged(budget, answered.checked()).await? {
+        // A refusal keeps T's differences for the log (raw text, F2).
+        Ok((verdict, differences)) => answered.accept(Some(verdict)).map_err(|fallback| Fallback {
+            differences,
+            ..fallback
+        }),
         Err(reason) => Err(reason.into()),
     })
 }
@@ -113,10 +119,20 @@ pub async fn equivalence(
 /// T's equivalence call (E4) on `checked`'s question, template, values (each beside its
 /// parameter description) and rendering: the verdict, or `Err(Reason::CacheCap)` when the
 /// cache path's budget refuses it.
+#[cfg(test)]
 pub(crate) async fn judge(
     budget: &ServeBudget,
     checked: &Checked,
 ) -> Result<Result<Equivalence, Reason>, ServeError> {
+    Ok(judged(budget, checked).await?.map(|(verdict, _)| verdict))
+}
+
+/// [`judge`], with the differences T listed (none for an invalid, truncated or refused
+/// reply).
+async fn judged(
+    budget: &ServeBudget,
+    checked: &Checked,
+) -> Result<Result<(Equivalence, Vec<String>), Reason>, ServeError> {
     let Some(builder) = budget.builder() else {
         return Ok(Err(Reason::CacheCap));
     };
@@ -148,20 +164,21 @@ pub(crate) async fn judge(
     match reply.await {
         Ok(value) => Ok(Ok(verdict(value))),
         Err(PhaseError::CostCap { .. }) => Ok(Err(Reason::CacheCap)),
-        Err(e) => recorded(e, Call::Equivalence).map(|()| Ok(Equivalence::UNCERTAIN)),
+        Err(e) => recorded(e, Call::Equivalence).map(|()| Ok((Equivalence::UNCERTAIN, vec![]))),
     }
 }
 
-/// E4's host checks on a reply that passed the schema.
-fn verdict(value: Value) -> Equivalence {
+/// E4's host checks on a reply that passed the schema, and the differences it listed (the
+/// reply is at most 4 KiB, so they are bounded).
+fn verdict(value: Value) -> (Equivalence, Vec<String>) {
     let Ok(reply) = serde_json::from_value::<EquivalenceReply>(value) else {
-        return Equivalence::UNCERTAIN;
+        return (Equivalence::UNCERTAIN, Vec::new());
     };
     let long = reply
         .differences
         .iter()
         .any(|d| d.len() > MAX_DIFFERENCE_BYTES);
-    if reply.differences.len() > MAX_DIFFERENCES || long {
+    let verdict = if reply.differences.len() > MAX_DIFFERENCES || long {
         Equivalence::UNCERTAIN
     } else if !reply.same_question {
         Equivalence::DIFFERENT
@@ -169,7 +186,8 @@ fn verdict(value: Value) -> Equivalence {
         Equivalence::SAME
     } else {
         Equivalence::UNCERTAIN
-    }
+    };
+    (verdict, reply.differences)
 }
 
 /// `Ok` for a T failure recorded in the reply (truncated, refused, schema, too large): a
@@ -259,7 +277,44 @@ impl SourceCall {
         client: &LlmClient,
         worst: MicroUsd,
     ) -> Result<SourceAnswer, ServeError> {
-        let resp = match client.complete(Role::Source, self.request).await {
+        self.send_settled(client, worst).await.0
+    }
+
+    /// [`Self::send`], and what the M2 guard settled for S's call whatever its outcome
+    /// ([`arc_build::guard_settled`]; a reply that prices to zero at `worst`, as its answer's
+    /// cost): the serve record's S cost (M5/08f2, the 08e2 addition to F1).
+    pub(crate) async fn send_settled(
+        self,
+        client: &LlmClient,
+        worst: MicroUsd,
+    ) -> (Result<SourceAnswer, ServeError>, MicroUsd) {
+        let prices = match PriceTable::bundled() {
+            Ok(prices) => prices,
+            Err(e) => {
+                let problem = unpriced_problem(&e);
+                let e = ServeError::Unpriced {
+                    call: Call::Source,
+                    problem,
+                };
+                return (Err(e), MicroUsd::ZERO);
+            }
+        };
+        let outcome = client.complete(Role::Source, self.request).await;
+        let settled = match guard_settled(&outcome, &prices, worst) {
+            cost if cost == MicroUsd::ZERO && outcome.is_ok() => worst,
+            cost => cost,
+        };
+        (Self::checked(client, outcome, &prices, worst), settled)
+    }
+
+    /// S's reply checks (Validation rules) on the call's `outcome`.
+    fn checked(
+        client: &LlmClient,
+        outcome: Result<MessagesResponse, LlmError>,
+        prices: &PriceTable,
+        worst: MicroUsd,
+    ) -> Result<SourceAnswer, ServeError> {
+        let resp = match outcome {
             Ok(resp) => resp,
             Err(LlmError::Refused { .. }) => {
                 return Err(ServeError::Source(SourceProblem::Refused));
@@ -292,10 +347,6 @@ impl SourceCall {
             return Err(ServeError::Source(problem));
         }
         let text = visible_text(&resp.content)?;
-        let prices = PriceTable::bundled().map_err(|e| ServeError::Unpriced {
-            call: Call::Source,
-            problem: unpriced_problem(&e),
-        })?;
         let cost = prices.cost(&resp.usage, &resp.model).total();
         Ok(SourceAnswer {
             answer: answer_line(&text).map(str::to_owned),

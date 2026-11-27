@@ -20,8 +20,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use arc_host::{CallMeter, Executor, HostConfig, HostError, LlmPrimitives, MeterTicket};
+use arc_llm::transport::TransportError;
 use arc_llm::wire::{MessagesRequest, MessagesResponse};
-use arc_llm::{MicroUsd, PriceTable, PricingError, Role, json_len};
+use arc_llm::{BudgetError, LlmError, MicroUsd, PriceTable, PricingError, Role, json_len};
 
 use crate::config::{BuilderConfig, ConfigError, PipelineCaps};
 
@@ -40,6 +41,9 @@ pub struct BuildBudget {
 #[derive(Debug, Default, Clone, Copy)]
 struct Spend {
     spent: MicroUsd,
+    /// What the M2 guard settled for the same calls ([`guard_settled`]): never more than
+    /// `spent`, which stays the conservative cap accounting (M5/08f2).
+    reported: MicroUsd,
     reserved: MicroUsd,
     usage: PipelineUsage,
     closed: Option<CapExceeded>,
@@ -219,6 +223,15 @@ impl BuildBudget {
         self.lock().spent
     }
 
+    /// What the M2 guard settled for the settled calls (M5/08f2, the 08e2 addition to F1): a
+    /// reply's actual cost, a refusal's settled cost, nothing for a call the guard refused or
+    /// that was never billed, and the estimate for any other failure or a dropped call, so the
+    /// report is never under the guard's charge. [`Self::spent`], which caps further calls,
+    /// still charges the estimate for every failed call.
+    pub fn reported(&self) -> MicroUsd {
+        self.lock().reported
+    }
+
     /// Estimates of the calls in flight (D43 g).
     pub fn reserved(&self) -> MicroUsd {
         self.lock().reserved
@@ -356,6 +369,7 @@ impl BuildBudget {
             budget: self,
             estimate: self.reserve_estimate(estimate, Some((role, sent.unwrap_or(u64::MAX))))?,
             actual: None,
+            report: None,
         })
     }
 
@@ -415,11 +429,46 @@ impl BuildBudget {
     }
 
     /// Ends one reservation: `estimate` leaves the in-flight sum, `actual` (else `estimate`)
-    /// is charged (D43 c).
-    fn release(&self, estimate: MicroUsd, actual: Option<MicroUsd>) {
+    /// is charged (D43 c) and `report` (else `estimate`) is reported.
+    fn release(&self, estimate: MicroUsd, actual: Option<MicroUsd>, report: Option<MicroUsd>) {
         let mut spend = self.lock();
         spend.reserved = spend.reserved.saturating_sub(estimate);
         spend.spent = spend.spent.saturating_add(actual.unwrap_or(estimate));
+        spend.reported = (spend.reported).saturating_add(report.unwrap_or(estimate));
+    }
+}
+
+/// What the M2 guard settled for one call that ended with `outcome`, reserved at `estimate`
+/// (M5/08f2, the 08e2 addition to F1), as the client's `complete` settles it: a reply at its
+/// usage at `prices` (the guard's, D16); a refusal at the cost it carries (the guard's
+/// settlement; zero on a free client, which is never charged); a reply the guard settled over
+/// its estimate or flagged at that charge; nothing for a call the guard refused before
+/// reserving it, a stopped run, or a transport error that was certainly not billed (the
+/// guard releases its reservation); the estimate for anything else (a possibly billed
+/// failure stays charged at its estimate), so the report is never under the charge.
+pub fn guard_settled(
+    outcome: &Result<MessagesResponse, LlmError>,
+    prices: &PriceTable,
+    estimate: MicroUsd,
+) -> MicroUsd {
+    match outcome {
+        Ok(reply) => prices.cost(&reply.usage, &reply.model).total(),
+        Err(LlmError::Refused { cost, .. }) => cost.total(),
+        Err(LlmError::Budget(
+            BudgetError::EstimateExceeded { cost, .. } | BudgetError::Flagged { cost, .. },
+        )) => *cost,
+        Err(
+            LlmError::Budget(
+                BudgetError::WouldExceed { .. }
+                | BudgetError::Unboundable { .. }
+                | BudgetError::MaxTokensAboveAllowance { .. },
+            )
+            | LlmError::RunStopped { .. }
+            | LlmError::Transport(
+                TransportError::Api { .. } | TransportError::Network { sent: false, .. },
+            ),
+        ) => MicroUsd::ZERO,
+        Err(_) => estimate,
     }
 }
 
@@ -430,14 +479,34 @@ pub(crate) struct Reservation<'a> {
     budget: &'a BuildBudget,
     estimate: MicroUsd,
     actual: Option<MicroUsd>,
+    /// What the guard settled ([`guard_settled`]); `None` reports the estimate.
+    report: Option<MicroUsd>,
 }
 
 impl Reservation<'_> {
     /// Charges the reply's actual cost at the bundled prices (D16), or the full estimate when
-    /// the call failed (`None`), and counts the reply's bytes (D52 e).
+    /// the call failed (`None`), and counts the reply's bytes (D52 e). Tests only: the
+    /// pipeline settles with [`Self::settle_outcome`].
+    #[cfg(test)]
     pub(crate) fn settle(mut self, reply: Option<&MessagesResponse>) {
         self.actual = self.budget.actual(reply);
+        self.report = self.actual;
         if let Some(reply) = reply {
+            self.budget.received(reply);
+        }
+    }
+
+    /// [`Self::settle`] on the call's `outcome`, reporting what the guard settled for it
+    /// ([`guard_settled`]) beside the charge, which stays the estimate on any error.
+    /// The charge is today's (the reply's cost, else the estimate), raised to the report when
+    /// the guard settled more (a reply over its estimate), so the cap's accounting is never
+    /// below the report nor below what it charged before.
+    pub(crate) fn settle_outcome(mut self, outcome: &Result<MessagesResponse, LlmError>) {
+        let report = guard_settled(outcome, &self.budget.prices, self.estimate);
+        let charge = self.budget.actual(outcome.as_ref().ok());
+        self.actual = Some(charge.unwrap_or(self.estimate).max(report));
+        self.report = Some(report);
+        if let Ok(reply) = outcome {
             self.budget.received(reply);
         }
     }
@@ -445,7 +514,7 @@ impl Reservation<'_> {
 
 impl Drop for Reservation<'_> {
     fn drop(&mut self) {
-        self.budget.release(self.estimate, self.actual);
+        (self.budget).release(self.estimate, self.actual, self.report);
     }
 }
 
@@ -518,7 +587,8 @@ impl MeterTicket for Ticket {
 
 impl Drop for Ticket {
     fn drop(&mut self) {
-        self.budget.release(self.estimate, self.actual);
+        // A primitive's settlement carries no client error: reported as charged.
+        (self.budget).release(self.estimate, self.actual, self.actual);
     }
 }
 
