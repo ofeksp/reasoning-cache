@@ -18,6 +18,8 @@ path = "src/main.rs"
 [dependencies]
 # `arc build` runs the driver (M4/06b, D53).
 arc-build.workspace = true
+# `ContextConfig` for `arc serve`'s session (the build's default, M5/08g).
+arc-core.workspace = true
 # The embedding profile and the recorded embedder (D63); the real model through `gemma` below.
 arc-embed.workspace = true
 # `FunctionBuildConfig` and `LlmPrimitivesConfig` for the build environment.
@@ -32,6 +34,8 @@ dirs.workspace = true
 hex.workspace = true
 # Inputs are opened non-blocking (a FIFO without a writer is refused, not waited on).
 rustix.workspace = true
+# `arc serve` prints the root's results and T's values as JSON text (G2).
+serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }

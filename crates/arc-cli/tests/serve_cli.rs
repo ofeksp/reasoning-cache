@@ -1,5 +1,6 @@
-//! `arc serve` and `arc build` through the binary (M5/08g r1a): usage errors, G3's
-//! `--source-model` refusal, G1's live calibration trust and G5's serve-log store-path rule.
+//! `arc serve` and `arc build` through the binary (M5/08g): usage errors, G3's
+//! `--source-model` refusal, G1's live calibration trust and G5's serve-log store-path rule
+//! (`e2e_serve_cli` serves built caches).
 //! Every run has a private `HOME`, `XDG_STATE_HOME` and `XDG_DATA_HOME` (never the user's), no
 //! `ARC_LIVE`, key or budget variable, and stops before any client: no network, no weights.
 //! (Not an `e2e*` binary: it runs in `scripts/gate test`.)
@@ -15,8 +16,9 @@ use std::time::Duration;
 /// Kills a run that does not finish (a blocked open must not hang the suite).
 const TIMEOUT: Duration = Duration::from_secs(120);
 
-/// The stub r1b replaces: a serve that passed every check so far.
-const NOT_YET: &str = "not yet implemented (M5/08g r1b)";
+/// Where a replay serve that passed its input and store-path checks stops in this sandbox:
+/// its embedder (the replay directory has no `embeddings/`), after the store-path checks.
+const NOT_YET: &str = "--embedder recorded";
 
 fn private_tempdir() -> tempfile::TempDir {
     tempfile::Builder::new()
@@ -331,11 +333,28 @@ fn serve_log_directory_cannot_be_used_as_store() {
                 assert_eq!(s.snapshot(), before, "{what}: HOME changed");
             }
         }
-        // A store beside the log directory is not refused by G5: the serve reaches the stub,
-        // the build its embedder (no `embeddings/` in the replay directory).
+        // A store beside the log directory is not refused by G5: the serve and the build
+        // reach their embedder (no `embeddings/` in the replay directory). The serve's
+        // embedder error is logged (one error record, G5), so the snapshot is taken again.
         let beside = path_str(&s.state_base().join("other-store")).to_owned();
         let out = s.serve(&["--store", &beside, "--replay", &replay]);
         assert!(stderr(&out).contains(NOT_YET), "{}", stderr(&out));
+        let log = std::fs::read_to_string(s.log_dir().join("serve.jsonl")).unwrap();
+        if log_present {
+            // The test's log files are `0644`, which the writer refuses: a log failure,
+            // printed, the exit code unchanged (F4).
+            assert!(
+                stderr(&out).contains("the serve log was not written"),
+                "{}",
+                stderr(&out)
+            );
+            assert_eq!(log, "{\"v\":1}\n");
+        } else {
+            let last: serde_json::Value = serde_json::from_str(&log).unwrap();
+            assert_eq!(last["reason"], "embedder", "{log}");
+        }
+        assert_eq!(out.status.code(), Some(1));
+        let before = s.snapshot();
         let out = s.build(&["--store", &beside]);
         assert!(!stderr(&out).contains("serve log"), "{}", stderr(&out));
         assert!(stderr(&out).contains("embed"), "{}", stderr(&out));

@@ -790,6 +790,36 @@ pub(crate) fn interrupted(signal: &str, store_dir: &Path, had_manifest: bool) ->
 /// skipping the remaining cleanup (like `kill`: the store's lock file and swept components may
 /// be left behind).
 pub(crate) fn watch_signals() -> io::Result<tokio::sync::oneshot::Receiver<&'static str>> {
+    watch_signals_with(BUILD_SIGNALS)
+}
+
+/// What the signal thread prints: the line on the first signal, and the line on a second one
+/// (given its name) before exiting.
+#[derive(Clone, Copy)]
+pub(crate) struct SignalText {
+    pub(crate) stopping: &'static str,
+    pub(crate) again: fn(&str) -> String,
+}
+
+/// `arc build`'s signal lines.
+pub(crate) const BUILD_SIGNALS: SignalText = SignalText {
+    stopping: STOPPING,
+    again: build_again,
+};
+
+fn build_again(second: &str) -> String {
+    format!(
+        "arc build: {second} again: exiting now without cleanup; the store's lock file and new \
+         components may be left behind (a later build into that store is refused until its \
+         .wasm files are removed), and a running guest build may keep going in the background, \
+         bounded by its CPU limit"
+    )
+}
+
+/// [`watch_signals`] printing `text` (M5/08g: `arc serve` has its own lines).
+pub(crate) fn watch_signals_with(
+    text: SignalText,
+) -> io::Result<tokio::sync::oneshot::Receiver<&'static str>> {
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<io::Result<()>>();
     let (first_tx, first_rx) = tokio::sync::oneshot::channel();
     std::thread::Builder::new()
@@ -832,7 +862,8 @@ pub(crate) fn watch_signals() -> io::Result<tokio::sync::oneshot::Receiver<&'sta
                     }
                 };
                 let exit = |code| std::process::exit(code);
-                tokio::join!(forward, relay_signals(names_rx, first_tx, note, exit));
+                let relay = relay_signals_with(text, names_rx, first_tx, note, exit);
+                tokio::join!(forward, relay);
             });
         })?;
     ready_rx
@@ -844,7 +875,19 @@ pub(crate) fn watch_signals() -> io::Result<tokio::sync::oneshot::Receiver<&'sta
 /// What [`watch_signals`] does with the signal names in `names`: the first prints [`STOPPING`]
 /// at once (`say`) and is handed to `first`; a second prints that `arc` exits without cleanup
 /// and calls `exit` with [`INTERRUPTED`] (in `arc build`, `std::process::exit`).
+#[cfg(test)]
 pub(crate) async fn relay_signals(
+    names: tokio::sync::mpsc::Receiver<&'static str>,
+    first: tokio::sync::oneshot::Sender<&'static str>,
+    say: impl Fn(&str),
+    exit: impl FnOnce(i32),
+) {
+    relay_signals_with(BUILD_SIGNALS, names, first, say, exit).await;
+}
+
+/// [`relay_signals`] printing `text`.
+pub(crate) async fn relay_signals_with(
+    text: SignalText,
     mut names: tokio::sync::mpsc::Receiver<&'static str>,
     first: tokio::sync::oneshot::Sender<&'static str>,
     say: impl Fn(&str),
@@ -853,17 +896,12 @@ pub(crate) async fn relay_signals(
     let Some(name) = names.recv().await else {
         return;
     };
-    say(STOPPING);
+    say(text.stopping);
     let _ = first.send(name);
     let Some(second) = names.recv().await else {
         return;
     };
-    say(&format!(
-        "arc build: {second} again: exiting now without cleanup; the store's lock file and new \
-         components may be left behind (a later build into that store is refused until its \
-         .wasm files are removed), and a running guest build may keep going in the background, \
-         bounded by its CPU limit"
-    ));
+    say(&(text.again)(second));
     exit(i32::from(INTERRUPTED));
 }
 

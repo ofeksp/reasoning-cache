@@ -1,0 +1,429 @@
+//! G1's order (calibration trust, `--replay`, the calibration's profile, the store key, the
+//! open), G5's serve side and logging, and the interrupt (M5/08g). In process, with an
+//! embedder that loads without weights, a key in a temp directory, a recording environment
+//! lookup and an injected serve-log directory; no cache is built here (`e2e_serve_cli`
+//! serves real ones).
+
+#![allow(clippy::unwrap_used, clippy::panic)]
+
+use std::cell::RefCell;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use arc_build::EmbedderIdentity;
+use arc_embed::{EMBEDDING_DIM, FakeEmbedder};
+use arc_serve::MaxServeCost;
+use serde_json::Value;
+
+use super::*;
+use crate::args::EmbedderSource;
+use crate::embedder::Selected;
+
+/// The fake embedder's profile (`EmbedderIdentity::for_tests`).
+fn fake_profile() -> String {
+    EmbedderIdentity::for_tests(EMBEDDING_DIM)
+        .profile()
+        .to_owned()
+}
+
+/// A calibration file's bytes for `profile`.
+fn calibration_for(profile: &str) -> Vec<u8> {
+    serde_json::json!({"format": "arc-serve-calibration", "version": 1, "profile": profile,
+                       "min_score": 0.5, "min_margin": 0.05})
+    .to_string()
+    .into_bytes()
+}
+
+/// A private temp directory (`0700`) with a question, a calibration for the fake embedder
+/// (`0600`) and a replay directory; the store, the key and the serve log are paths under it.
+struct Fixture {
+    dir: tempfile::TempDir,
+}
+
+/// What the question file holds.
+const QUESTION: &str = "What is 1/2 + 1/3?";
+
+impl Fixture {
+    fn new() -> Self {
+        let mut builder = tempfile::Builder::new();
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+        let dir = builder.tempdir().unwrap();
+        let f = Self { dir };
+        std::fs::write(f.path("question.txt"), QUESTION).unwrap();
+        std::fs::create_dir(f.path("cal")).unwrap();
+        std::fs::set_permissions(f.path("cal"), std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(f.calibration(), calibration_for(&fake_profile())).unwrap();
+        std::fs::set_permissions(f.calibration(), std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::create_dir(f.path("replay")).unwrap();
+        f
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.path().join(name)
+    }
+
+    fn calibration(&self) -> PathBuf {
+        self.path("cal").join("calibration.json")
+    }
+
+    fn args(&self, replay: bool) -> ServeArgs {
+        ServeArgs {
+            question: self.path("question.txt"),
+            store: self.path("store"),
+            calibration: self.calibration(),
+            replay: replay.then(|| self.path("replay")),
+            embedder: if replay {
+                EmbedderSource::Recorded
+            } else {
+                EmbedderSource::Gemma
+            },
+            embedding_dim: EMBEDDING_DIM,
+            max_serve_cost: MaxServeCost::from_usd(0.5).unwrap(),
+            log_raw_question: false,
+        }
+    }
+
+    fn log_dir(&self) -> PathBuf {
+        self.path("state").join("reasoning-cache").join("serve-log")
+    }
+
+    /// The serve log's records (none when the live file does not exist).
+    fn records(&self) -> Vec<Value> {
+        match std::fs::read_to_string(self.log_dir().join(arc_serve::log::LIVE_FILE)) {
+            Ok(text) => text
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+}
+
+/// An embedder setup that loads without weights (the fake, under its test identity).
+#[allow(clippy::unnecessary_wraps, reason = "the `ServeSetup` signature")]
+fn loads(_: &Choice<'_>, _: &dyn Fn(&str) -> Option<String>) -> Result<Selected, String> {
+    Ok(Selected {
+        embedder: Arc::new(FakeEmbedder::new(EMBEDDING_DIM).unwrap()),
+        identity: EmbedderIdentity::for_tests(EMBEDDING_DIM),
+        line: "embedder: test fake".to_owned(),
+    })
+}
+
+/// How a test run is wired: the key step and when (if ever) the first signal arrives.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Wiring {
+    /// A key under the fixture, no signal.
+    Plain,
+    /// The key step fails (an unreadable store key).
+    NoKey,
+    /// The first signal arrives during the embedder's setup.
+    SignalAtEmbedder,
+    /// The first signal arrives once the key was read: the serve future is then dropped.
+    SignalAtServe,
+}
+
+/// Runs the serve with a lookup that records every variable it is asked for; the result,
+/// those variables and stdout.
+fn serve_wired(
+    f: &Fixture,
+    args: &ServeArgs,
+    log: Option<&Path>,
+    wiring: Wiring,
+) -> (Result<(), RunError>, Vec<String>, String) {
+    let read = RefCell::new(Vec::new());
+    let lookup = |k: &str| {
+        read.borrow_mut().push(k.to_owned());
+        None
+    };
+    let sender = Mutex::new(None);
+    let signals = || {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        if wiring == Wiring::SignalAtEmbedder {
+            tx.send("SIGTERM").unwrap();
+        } else {
+            *sender.lock().unwrap() = Some(tx);
+        }
+        Ok(rx)
+    };
+    let key_path = f.path("keys").join("store.key");
+    let key = || {
+        if wiring == Wiring::SignalAtServe
+            && let Some(tx) = sender.lock().unwrap().take()
+        {
+            tx.send("SIGINT").unwrap();
+        }
+        match wiring {
+            Wiring::NoKey => Err("store key: cannot read it (test)".to_owned()),
+            _ => StoreKey::at(&key_path).map_err(|e| e.to_string()),
+        }
+    };
+    let hooks = Hooks {
+        serve_log: log,
+        key: &key,
+        signals: &signals,
+        embedder: &loads,
+    };
+    let mut out = Vec::new();
+    let result = run_with(args, &lookup, &hooks, &mut out);
+    (result, read.into_inner(), String::from_utf8(out).unwrap())
+}
+
+fn serve(f: &Fixture, args: &ServeArgs, log: Option<&Path>) -> (Result<(), RunError>, Vec<String>) {
+    let (result, read, out) = serve_wired(f, args, log, Wiring::Plain);
+    assert!(out.is_empty(), "{out}");
+    (result, read)
+}
+
+/// The replay serve got past every check before the client and the key: it stops at the
+/// open (no cache in the fixture), exit 1.
+fn assert_reached_open(result: Result<(), RunError>) {
+    let e = result.unwrap_err();
+    assert_eq!(e.code, 1, "{}", e.message);
+    assert!(e.message.contains("opening the cache in"), "{}", e.message);
+}
+
+/// The live serve got past every check before the client: the live gate refuses (no
+/// `ARC_LIVE` in the test lookup), exit 1.
+fn assert_reached_live_gate(result: Result<(), RunError>, read: &[String]) {
+    let e = result.unwrap_err();
+    assert_eq!(e.code, 1, "{}", e.message);
+    assert!(
+        e.message.contains("live runs need ARC_LIVE=1"),
+        "{}",
+        e.message
+    );
+    assert!(read.iter().any(|k| k == "ARC_LIVE"), "{read:?}");
+}
+
+/// Refused before the client: exit 1, the file and the cause named, no variable read
+/// (`ARC_LIVE`, the key, the budget), no store created.
+fn assert_refused_before_client(f: &Fixture, args: &ServeArgs, needle: &str) {
+    let (result, read) = serve(f, args, Some(&f.log_dir()));
+    let e = result.unwrap_err();
+    assert_eq!(e.code, 1, "{}", e.message);
+    assert!(e.message.contains("--calibration"), "{}", e.message);
+    assert!(e.message.contains(needle), "{needle}: {}", e.message);
+    assert!(e.message.contains("nothing was sent"), "{}", e.message);
+    assert!(read.is_empty(), "variables read: {read:?}");
+    assert!(!args.store.exists());
+    assert!(!f.path("state").exists());
+}
+
+#[test]
+fn live_group_writable_calibration_refused_before_client() {
+    let f = Fixture::new();
+    for mode in [0o620, 0o602, 0o666] {
+        std::fs::set_permissions(f.calibration(), std::fs::Permissions::from_mode(mode)).unwrap();
+        assert_refused_before_client(&f, &f.args(false), "group or world writable");
+    }
+    // The same file is read on a replay serve (free), which then reaches the open.
+    let (result, _) = serve(&f, &f.args(true), None);
+    assert_reached_open(result);
+    // A foreign owner where the platform allows it without root: `/etc/hosts` is root's.
+    if !rustix::process::geteuid().is_root() {
+        let mut args = f.args(false);
+        args.calibration = PathBuf::from("/etc/hosts");
+        assert_refused_before_client(&f, &args, "owned by uid 0");
+    }
+    // A trusted file reaches the live gate.
+    std::fs::set_permissions(f.calibration(), std::fs::Permissions::from_mode(0o600)).unwrap();
+    let (result, read) = serve(&f, &f.args(false), None);
+    assert_reached_live_gate(result, &read);
+}
+
+#[test]
+fn live_calibration_symlink_or_writable_parent_refused() {
+    let f = Fixture::new();
+    let link = f.path("cal").join("link.json");
+    std::os::unix::fs::symlink(f.calibration(), &link).unwrap();
+    let mut args = f.args(false);
+    args.calibration.clone_from(&link);
+    assert_refused_before_client(&f, &args, "symlink");
+    // A symlinked directory above the parent is trusted (as D45's ancestors).
+    let alias = f.path("alias");
+    std::os::unix::fs::symlink(f.path("cal"), &alias).unwrap();
+    let mut via_alias = f.args(false);
+    via_alias.calibration = alias.join("calibration.json");
+    let (result, read) = serve(&f, &via_alias, None);
+    assert_reached_live_gate(result, &read);
+    // Group or world writable parent without the sticky bit: refused; sticky: accepted.
+    for mode in [0o770, 0o707, 0o777] {
+        std::fs::set_permissions(f.path("cal"), std::fs::Permissions::from_mode(mode)).unwrap();
+        assert_refused_before_client(&f, &f.args(false), "directory is group or world");
+    }
+    std::fs::set_permissions(f.path("cal"), std::fs::Permissions::from_mode(0o1777)).unwrap();
+    let (result, read) = serve(&f, &f.args(false), None);
+    assert_reached_live_gate(result, &read);
+    // A replay serve skips the trust checks: the symlink in a writable parent is read.
+    std::fs::set_permissions(f.path("cal"), std::fs::Permissions::from_mode(0o777)).unwrap();
+    let mut replayed = f.args(true);
+    replayed.calibration = link;
+    let (result, read) = serve(&f, &replayed, None);
+    assert_reached_open(result);
+    assert!(read.iter().all(|k| k != "ARC_LIVE"), "{read:?}");
+    std::fs::set_permissions(f.path("cal"), std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[test]
+fn oversized_calibration_and_missing_replay_directory_are_refused() {
+    let f = Fixture::new();
+    std::fs::write(
+        f.calibration(),
+        vec![b' '; arc_serve::MAX_CALIBRATION_BYTES + 1],
+    )
+    .unwrap();
+    assert_refused_before_client(&f, &f.args(false), "larger than its cap of 65536");
+    std::fs::write(f.calibration(), b"{}").unwrap();
+    let mut args = f.args(true);
+    args.replay = Some(f.path("no-such-replay"));
+    let (result, _) = serve(&f, &args, Some(&f.log_dir()));
+    let e = result.unwrap_err();
+    assert!(e.message.contains("not a directory"), "{}", e.message);
+    // A calibration that does not parse is an input-file error: refused before the client,
+    // with no log record.
+    let (result, read) = serve(&f, &f.args(false), Some(&f.log_dir()));
+    let e = result.unwrap_err();
+    assert!(e.message.contains("is not valid"), "{}", e.message);
+    assert!(read.is_empty(), "{read:?}");
+    assert!(f.records().is_empty(), "{:?}", f.records());
+}
+
+/// G5's serve side (the binary test covers symlinked and case-variant paths with a real
+/// private `HOME`): a proven overlap refuses, nothing created or logged; an unresolvable log
+/// path is a log failure and the serve goes on; an unresolvable store refuses.
+#[test]
+fn serve_store_path_rule() {
+    let f = Fixture::new();
+    let log = f.log_dir();
+    std::fs::create_dir_all(&log).unwrap();
+    let containing = f.path("state").join("reasoning-cache");
+    for store in [log.clone(), log.join("inner"), containing] {
+        let mut args = f.args(true);
+        args.store.clone_from(&store);
+        let (result, _) = serve(&f, &args, Some(&log));
+        let e = result.unwrap_err();
+        assert_eq!(e.code, 1);
+        assert!(e.message.contains("serve log directory"), "{}", e.message);
+        assert!(!log.join("inner").exists());
+        assert!(f.records().is_empty(), "{:?}", f.records());
+    }
+    // A dangling symlink at the log directory: not a refusal (the open is reached), and
+    // nothing is logged (there is no log).
+    let dangling = f.path("dangling-state");
+    std::fs::create_dir(&dangling).unwrap();
+    let dangling_log = dangling.join("serve-log");
+    std::os::unix::fs::symlink(f.path("nowhere"), &dangling_log).unwrap();
+    let (result, _) = serve(&f, &f.args(true), Some(&dangling_log));
+    assert_reached_open(result);
+    assert!(!f.path("nowhere").exists());
+    // A dangling symlink as the store: refused.
+    let mut args = f.args(true);
+    args.store = f.path("dangling-store");
+    std::os::unix::fs::symlink(f.path("nowhere"), &args.store).unwrap();
+    let (result, _) = serve(&f, &args, Some(&log));
+    let e = result.unwrap_err();
+    assert!(e.message.contains("cannot resolve"), "{}", e.message);
+    // A store holding the key directory (D58 c): refused after the key, with no record.
+    let mut args = f.args(true);
+    args.store = f.path("keys");
+    let (result, _) = serve(&f, &args, Some(&log));
+    let e = result.unwrap_err();
+    assert!(e.message.contains("signing key"), "{}", e.message);
+    assert!(f.records().is_empty(), "{:?}", f.records());
+    // No log directory at all (no state directory): nothing to compare.
+    let (result, _) = serve(&f, &f.args(true), None);
+    assert_reached_open(result);
+}
+
+/// Spec review M3: the calibration is parsed against the loaded embedder's profile; another
+/// profile is refused before the client (no variable read, live serve), and logged as one
+/// error record without a digest (the key was not read).
+#[test]
+fn calibration_profile_mismatch_refused_before_client() {
+    let f = Fixture::new();
+    std::fs::write(f.calibration(), calibration_for(&"0".repeat(64))).unwrap();
+    let (result, read) = serve(&f, &f.args(false), Some(&f.log_dir()));
+    let e = result.unwrap_err();
+    assert_eq!(e.code, 1, "{}", e.message);
+    assert!(e.message.contains("embedder profile"), "{}", e.message);
+    assert!(e.message.contains(&fake_profile()), "{}", e.message);
+    assert!(e.message.contains("nothing was sent"), "{}", e.message);
+    assert!(read.is_empty(), "variables read: {read:?}");
+    assert!(!f.path("keys").exists(), "the key was read");
+    let records = f.records();
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0]["outcome"], "error");
+    assert_eq!(records[0]["reason"], "calibration-profile");
+    assert_eq!(records[0]["question_bytes"], QUESTION.len());
+    assert!(records[0].get("question_digest").is_none(), "{records:?}");
+}
+
+/// G5: an error after the question was read and before the serve is one error record: an
+/// unreadable store key (no digest: the key was not read) and a refused open (with the
+/// digest). Nothing goes to stdout.
+#[test]
+fn serve_error_after_question_logs_one_error_record() {
+    let f = Fixture::new();
+    let (result, _, out) = serve_wired(&f, &f.args(true), Some(&f.log_dir()), Wiring::NoKey);
+    let e = result.unwrap_err();
+    assert_eq!(e.code, 1);
+    assert!(
+        e.message.contains("store key: cannot read it"),
+        "{}",
+        e.message
+    );
+    assert!(out.is_empty(), "{out}");
+    let records = f.records();
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0]["outcome"], "error");
+    assert_eq!(records[0]["reason"], "store-key");
+    assert!(records[0].get("question_digest").is_none(), "{records:?}");
+    assert!(records[0].get("raw").is_none(), "{records:?}");
+    // A refused open (no cache in the store directory): one more record, with the digest.
+    std::fs::create_dir(f.path("store")).unwrap();
+    let mut args = f.args(true);
+    args.log_raw_question = true;
+    let (result, _) = serve(&f, &args, Some(&f.log_dir()));
+    assert_reached_open(result);
+    let records = f.records();
+    assert_eq!(records.len(), 2, "{records:?}");
+    assert_eq!(records[1]["outcome"], "error");
+    assert_eq!(records[1]["reason"], "store");
+    let digest = records[1]["question_digest"].as_str().unwrap();
+    assert!(!digest.is_empty(), "{records:?}");
+    // The error record has no raw part, even with --log-raw-question.
+    assert!(records[1].get("raw").is_none(), "{records:?}");
+    assert!(!records[1].to_string().contains(QUESTION));
+}
+
+/// G2, D53: the first signal drops the serve future (here once the key was read, so the
+/// open is the future dropped) and the run ends with 130 and `interrupted (<signal>)`, no
+/// answer and no record; a signal during the embedder's setup is honoured as it returns.
+#[test]
+fn interrupted_serve_exits_130() {
+    let f = Fixture::new();
+    std::fs::create_dir(f.path("store")).unwrap();
+    let (result, _, out) =
+        serve_wired(&f, &f.args(true), Some(&f.log_dir()), Wiring::SignalAtServe);
+    let e = result.unwrap_err();
+    assert_eq!(e.code, INTERRUPTED, "{}", e.message);
+    assert_eq!(e.message, "interrupted (SIGINT)");
+    assert!(out.is_empty(), "{out}");
+    assert!(f.records().is_empty(), "{:?}", f.records());
+    let (result, _, _) = serve_wired(
+        &f,
+        &f.args(true),
+        Some(&f.log_dir()),
+        Wiring::SignalAtEmbedder,
+    );
+    let e = result.unwrap_err();
+    assert_eq!(e.code, INTERRUPTED, "{}", e.message);
+    assert!(
+        e.message
+            .starts_with("interrupted (SIGTERM) while the embedder"),
+        "{}",
+        e.message
+    );
+    assert!(f.records().is_empty(), "{:?}", f.records());
+}

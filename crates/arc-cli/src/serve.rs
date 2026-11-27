@@ -1,30 +1,50 @@
-//! `arc serve` (M5/08g, D67 f): answer a question from a built cache (paper §2.2.2 IS1–IS4),
-//! or from the source model S on a fallback.
+//! `arc serve` (M5/08g, D67 f): answer a question from a built cache (paper §2.2.2 IS1–IS4,
+//! Figure 1's `serve`), or from the source model S on a fallback.
 //!
-//! **Partly implemented (r1a).** G1's order up to the store-path checks runs here: the
-//! question and the calibration bytes are read (D53 a; a live serve's calibration through
-//! [`read_trusted_bytes`]), `--replay` must be a directory, then D53 d's store-path check and
-//! G5's serve-log check. The rest (the embedder, parsing the calibration against its profile,
-//! the client, the store key, D58 c, `open`, the serve, G2's output and the log) is r1b's,
-//! after 08f2: until then [`run_with`] stops at [`NOT_YET`], before any embedder, environment
-//! variable, client or key is touched, so nothing is sent.
+//! G1's order: the question and the calibration bytes are read (D53 a; a live serve's
+//! calibration through [`read_trusted_bytes`]), `--replay` must be a directory, then D53 d's
+//! store-path check and G5's serve-log check; then the embedder (D63), the calibration parsed
+//! against the embedder's profile (spec review M3), the client (the live gate, or the free
+//! replay client, where a miss is an error), the store key, D58 c's store-vs-key check,
+//! [`ServeSession::open`] and [`ServeSession::serve`]. The client and `open` read the same
+//! environment lookup (the environment `arc` received), so the `ARC_RECORD` and run cap that
+//! `open` checks are the ones the client was built from. Every refusal before the serve sends
+//! nothing.
+//!
+//! G2: the answer goes to stdout ([`output`]); an error to stderr, exit 1; 130 after SIGINT or
+//! SIGTERM (D53's handlers; the serve future is dropped). G5's logging: the session logs every
+//! serve (F1; raw text only with `--log-raw-question`); an error after the store-path checks
+//! and before the serve (the embedder, the calibration's profile, the client, the store key, a
+//! refused open) is one `arc_serve::error_record`, with the question's digest only once the
+//! store key was read. A store-path refusal (D53 d, G5, D58 c, `open`'s overlap check) writes
+//! no record, nor does a usage, environment or input-file error. A log that cannot be written
+//! is printed on stderr and changes neither the answer nor the exit code (F3, F4).
 
+mod output;
+
+use std::io::{self, Write};
 use std::path::Path;
+use std::sync::{Mutex, PoisonError};
 
-use arc_build::BuilderConfig;
+use arc_build::{BuilderConfig, CacheStore, StoreKey, display_safe};
+use arc_core::ContextConfig;
+use arc_host::HostConfig;
+use arc_serve::{
+    Calibration, CalibrationError, LogSetting, Logged, OpenError, ServeEnv, ServeLog, ServeSession,
+    Serving, error_record,
+};
 
 use crate::args::ServeArgs;
-use crate::build::{RunError, check_store_path, check_store_vs_serve_log, safe_path};
+use crate::build::{
+    INTERRUPTED, RunError, SignalText, Signals, check_store_holds_no_key, check_store_path,
+    check_store_vs_serve_log, safe_chain, safe_path, until_stopped,
+};
+use crate::embedder::{Choice, ServeSetup};
 use crate::input::{read_bounded, read_bounded_bytes, read_trusted_bytes};
 use crate::note;
-
-/// The refusal at the point r1b continues from (M5/08g r1b replaces it).
-pub(crate) const NOT_YET: &str = "not yet implemented (M5/08g r1b): the serve stops after its input and store-path checks; \
-     nothing was sent";
+use output::{Report, serve_error_message, write_report};
 
 /// What `arc serve` read before the store-path checks.
-// TODO(08g r1b): the embedder, calibration parse and serve read these; drop the allow then.
-#[allow(dead_code, reason = "read by the serve r1b adds after 08f2")]
 #[derive(Debug)]
 pub(crate) struct ServeInputs {
     /// The question (at most the builder's `max_query_bytes`).
@@ -34,34 +54,274 @@ pub(crate) struct ServeInputs {
     pub(crate) calibration: Vec<u8>,
 }
 
-/// `arc serve` in G1's order, with this user's serve-log directory.
+/// What [`run_with`] runs with besides the arguments and the environment: the serve log's
+/// directory (`None`: no state directory, no log), the store-key step, the signal source and
+/// the embedder setup. [`run`] passes this user's; tests a temp directory, a key in a temp
+/// directory (never the user's), a scripted first signal and an embedder without weights.
+pub(crate) struct Hooks<'a> {
+    pub(crate) serve_log: Option<&'a Path>,
+    pub(crate) key: &'a dyn Fn() -> Result<StoreKey, String>,
+    pub(crate) signals: Signals<'a>,
+    pub(crate) embedder: ServeSetup<'a>,
+}
+
+/// `arc serve`'s signal lines (D53's handlers).
+const SERVE_SIGNALS: SignalText = SignalText {
+    stopping: "arc serve: stopping; press Ctrl-C again to exit now",
+    again: serve_again,
+};
+
+fn serve_again(second: &str) -> String {
+    format!(
+        "arc serve: {second} again: exiting now; a running guest may keep going in the \
+         background until its limits stop it"
+    )
+}
+
+/// `arc serve` in G1's order, with this user's serve-log directory, store key, signal
+/// handlers and embedder, printing the answer on stdout.
 pub(crate) fn run(
     args: &ServeArgs,
     lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Result<(), RunError> {
-    run_with(args, lookup, crate::build::user_serve_log_dir().as_deref())
+    let log = crate::build::user_serve_log_dir();
+    let key = || StoreKey::user().map_err(|e| format!("store key: {}", safe_chain(&e)));
+    let signals = || crate::build::watch_signals_with(SERVE_SIGNALS);
+    let hooks = Hooks {
+        serve_log: log.as_deref(),
+        key: &key,
+        signals: &signals,
+        embedder: &crate::embedder::setup_serve,
+    };
+    run_with(args, lookup, &hooks, &mut io::stdout())
 }
 
-/// [`run`] with the serve log's directory injected (`None`: no state directory, no log;
-/// tests pass one under a temp directory). `lookup` is the environment `arc` received; r1b
-/// builds the client and `open` from it (G1: one lookup for both).
+/// Where G5's error records go: the serve log, unless G5 found it unresolvable (or there is
+/// none), and the question they describe.
+struct ErrorLog<'a> {
+    log: Option<ServeLog>,
+    question: &'a str,
+}
+
+impl ErrorLog<'_> {
+    /// `message` as the run's error after appending one error record with `code` (the digest
+    /// when `key` was read); a record that cannot be written is printed and changes nothing.
+    fn refuse(&self, code: &'static str, key: Option<&StoreKey>, message: String) -> RunError {
+        if let Some(log) = &self.log {
+            let max = BuilderConfig::default().max_query_bytes;
+            if let Err(e) = log.append(&error_record(code, self.question, key, max)) {
+                note(&log_failure_line(&e));
+            }
+        }
+        RunError::from(message)
+    }
+}
+
+/// The stderr line of a log that could not be written (F4): escaped, never `Debug`.
+fn log_failure_line(e: &arc_serve::LogError) -> String {
+    format!(
+        "arc serve: the serve log was not written: {}",
+        safe_chain(e)
+    )
+}
+
+/// What the runtime part of the serve ended with.
+enum Ran {
+    /// `open` refused.
+    Refused(OpenError),
+    /// The serve ran (answered or not).
+    Served(Box<Serving>),
+}
+
+/// [`run`] with its hooks injected, the answer written to `out`.
 pub(crate) fn run_with(
     args: &ServeArgs,
-    _lookup: &dyn Fn(&str) -> Option<String>,
-    serve_log: Option<&Path>,
+    lookup: &dyn Fn(&str) -> Option<String>,
+    hooks: &Hooks<'_>,
+    out: &mut dyn Write,
 ) -> Result<(), RunError> {
-    let _inputs = read_inputs(args)?;
+    let inputs = read_inputs(args)?;
     check_store_path(&args.store)?;
     // G5: a proven overlap, a `..` or an unresolvable store refuses (no log record); a log
     // path that cannot be resolved means serving without a log (F3, F4; Codex spec M2).
-    let log_failure = check_store_vs_serve_log(&args.store, serve_log)?;
+    let log_failure = check_store_vs_serve_log(&args.store, hooks.serve_log)?;
     if let Some(why) = &log_failure {
         note(&format!("arc serve: the serve log is not written: {why}"));
     }
-    // r1b: the embedder (D63), `Calibration::parse(&inputs.calibration, profile)`, the client
-    // (live gate, or `LlmClient::replay`), the store key, D58 c, `open`, the serve, G2's output
-    // and the log (none when `log_failure` is set).
-    Err(RunError::from(NOT_YET))
+    let log = match (&log_failure, hooks.serve_log) {
+        (None, Some(dir)) => Some(ServeLog::in_dir(dir)),
+        _ => None,
+    };
+    let errors = ErrorLog {
+        log: log.clone(),
+        question: &inputs.question,
+    };
+    let first_signal =
+        Mutex::new((hooks.signals)().map_err(|e| format!("signal handlers: {}", safe_chain(&e)))?);
+    let poll = || {
+        let mut rx = first_signal.lock().unwrap_or_else(PoisonError::into_inner);
+        rx.try_recv().ok()
+    };
+    // D63: the embedder first, so missing or tampered weights stop the serve with nothing sent.
+    let choice = Choice {
+        source: args.embedder,
+        replay: args.replay.as_deref(),
+        dim: args.embedding_dim,
+        record: None,
+    };
+    let selected = (hooks.embedder)(&choice, lookup);
+    if let Some(name) = poll() {
+        return Err(RunError {
+            message: format!(
+                "interrupted ({name}) while the embedder was set up; nothing was sent"
+            ),
+            code: INTERRUPTED,
+        });
+    }
+    let selected =
+        selected.map_err(|e| errors.refuse("embedder", None, format!("{e}; nothing was sent")))?;
+    note(&selected.line);
+    // D1 against the loaded embedder's profile, before the client (spec review M3).
+    let calibration = Calibration::parse(&inputs.calibration, selected.identity.profile())
+        .map_err(|e| {
+            let message = format!(
+                "--calibration {}: {}; nothing was sent",
+                safe_path(&args.calibration),
+                display_safe(&e.to_string())
+            );
+            if matches!(e, CalibrationError::ProfileMismatch { .. }) {
+                errors.refuse("calibration-profile", None, message)
+            } else {
+                RunError::from(message)
+            }
+        })?;
+    let client = crate::build::client(args.replay.as_deref(), lookup)
+        .map_err(|e| errors.refuse("client", None, format!("{e}; nothing was sent")))?;
+    let key = (hooks.key)()
+        .map_err(|e| errors.refuse("store-key", None, format!("{e}; nothing was sent")))?;
+    check_store_holds_no_key(&args.store, &key)?;
+    let env = ServeEnv {
+        client,
+        embedder: selected.embedder,
+        embedder_identity: selected.identity,
+        host: HostConfig::default(),
+        context: ContextConfig::default(),
+        config: BuilderConfig::default(),
+        calibration,
+        max_serve_cost: args.max_serve_cost,
+        log: log.map(|log| LogSetting {
+            log,
+            raw: args.log_raw_question,
+        }),
+    };
+    let first_signal = first_signal
+        .into_inner()
+        .unwrap_or_else(PoisonError::into_inner);
+    let opened = Opened {
+        env,
+        key,
+        first_signal,
+    };
+    open_serve_print(args, lookup, opened, &errors, out)
+}
+
+/// What the serve opens with once every check before `open` passed.
+struct Opened {
+    env: ServeEnv,
+    key: StoreKey,
+    first_signal: tokio::sync::oneshot::Receiver<&'static str>,
+}
+
+/// `open` and the serve on a runtime of their own, until the first signal (then exit 130),
+/// then G2's output or error.
+fn open_serve_print(
+    args: &ServeArgs,
+    lookup: &dyn Fn(&str) -> Option<String>,
+    opened: Opened,
+    errors: &ErrorLog<'_>,
+    out: &mut dyn Write,
+) -> Result<(), RunError> {
+    let Opened {
+        env,
+        key,
+        first_signal,
+    } = opened;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("tokio runtime: {}; nothing was sent", safe_chain(&e)))?;
+    let store = CacheStore::new(&args.store, key.clone());
+    let ran = runtime.block_on(async {
+        let stop = async move {
+            match first_signal.await {
+                Ok(signal) => signal,
+                // The signal thread is gone: nothing can stop the serve any more.
+                Err(_) => std::future::pending().await,
+            }
+        };
+        let serve = open_and_serve(store, env, lookup, errors.question);
+        until_stopped(Box::pin(serve), stop).await
+    });
+    // Waits for the serve's blocking tasks (a guest run ends under its own limits).
+    drop(runtime);
+    match ran {
+        Err(signal) => Err(RunError {
+            message: format!("interrupted ({signal})"),
+            code: INTERRUPTED,
+        }),
+        Ok(Ran::Refused(e)) => {
+            let message = format!(
+                "opening the cache in {}: {}; nothing was sent",
+                safe_path(&args.store),
+                safe_chain(&e)
+            );
+            // `open`'s own store-vs-log refusal is a store-path refusal: no record (G5).
+            Err(match e {
+                OpenError::LogStore(_) => RunError::from(message),
+                e => errors.refuse(e.code(), Some(&key), message),
+            })
+        }
+        Ok(Ran::Served(serving)) => finish(*serving, out),
+    }
+}
+
+/// Opens the session and serves the question once (E1, E2).
+async fn open_and_serve(
+    store: CacheStore,
+    env: ServeEnv,
+    lookup: &dyn Fn(&str) -> Option<String>,
+    question: &str,
+) -> Ran {
+    let session = match ServeSession::open(store, env, |k: &str| lookup(k)).await {
+        Ok(session) => session,
+        Err(e) => return Ran::Refused(e),
+    };
+    if session.source_differs() {
+        note(
+            "arc serve: note: the source model (or its fallback chain) differs from the one the \
+             cache's manifest declares (or the manifest declares none)",
+        );
+    }
+    Ran::Served(Box::new(session.serve(question).await))
+}
+
+/// G2 and F4: the log's outcome on stderr (never the exit code's business), then the answer
+/// on `out` (exit 0) or the error (exit 1). The serve's trace is never printed (A16).
+fn finish(serving: Serving, out: &mut dyn Write) -> Result<(), RunError> {
+    if let Logged::Failed(e) = &serving.log {
+        note(&log_failure_line(e));
+    }
+    let served = serving
+        .result
+        .map_err(|e| RunError::from(serve_error_message(&e)))?;
+    match write_report(&Report::from(&served), out) {
+        // The reader went away (`arc serve … | head`): nothing left to tell it.
+        Err(e) if e.kind() != io::ErrorKind::BrokenPipe => Err(RunError::from(format!(
+            "writing the answer failed: {}",
+            safe_chain(&e)
+        ))),
+        _ => Ok(()),
+    }
 }
 
 /// Reads the question and the calibration (D53 a: bounded, regular files) and checks that
@@ -99,202 +359,5 @@ fn read_inputs(args: &ServeArgs) -> Result<ServeInputs, String> {
     })
 }
 
-/// G1's checks before the embedder (calibration trust, `--replay`) and G5's serve side.
 #[cfg(test)]
-mod tests {
-    #![allow(clippy::unwrap_used, clippy::panic)]
-
-    use std::cell::RefCell;
-    use std::os::unix::fs::PermissionsExt as _;
-    use std::path::PathBuf;
-
-    use arc_embed::EMBEDDING_DIM;
-    use arc_serve::MaxServeCost;
-
-    use super::*;
-    use crate::args::EmbedderSource;
-
-    /// A private temp directory (`0700`) with a question, a calibration (`0600`) and a
-    /// replay directory; the store and the serve log are paths under it.
-    struct Fixture {
-        dir: tempfile::TempDir,
-    }
-
-    impl Fixture {
-        fn new() -> Self {
-            let mut builder = tempfile::Builder::new();
-            builder.permissions(std::fs::Permissions::from_mode(0o700));
-            let dir = builder.tempdir().unwrap();
-            let f = Self { dir };
-            std::fs::write(f.path("question.txt"), "What is 1/2 + 1/3?").unwrap();
-            std::fs::create_dir(f.path("cal")).unwrap();
-            std::fs::set_permissions(f.path("cal"), std::fs::Permissions::from_mode(0o700))
-                .unwrap();
-            std::fs::write(f.calibration(), b"{}").unwrap();
-            std::fs::set_permissions(f.calibration(), std::fs::Permissions::from_mode(0o600))
-                .unwrap();
-            std::fs::create_dir(f.path("replay")).unwrap();
-            f
-        }
-
-        fn path(&self, name: &str) -> PathBuf {
-            self.dir.path().join(name)
-        }
-
-        fn calibration(&self) -> PathBuf {
-            self.path("cal").join("calibration.json")
-        }
-
-        fn args(&self, replay: bool) -> ServeArgs {
-            ServeArgs {
-                question: self.path("question.txt"),
-                store: self.path("store"),
-                calibration: self.calibration(),
-                replay: replay.then(|| self.path("replay")),
-                embedder: if replay {
-                    EmbedderSource::Recorded
-                } else {
-                    EmbedderSource::Gemma
-                },
-                embedding_dim: EMBEDDING_DIM,
-                max_serve_cost: MaxServeCost::from_usd(0.5).unwrap(),
-                log_raw_question: false,
-            }
-        }
-
-        fn log_dir(&self) -> PathBuf {
-            self.path("state").join("reasoning-cache").join("serve-log")
-        }
-    }
-
-    /// Runs the serve with a lookup that records every variable it is asked for.
-    fn serve(args: &ServeArgs, log: Option<&Path>) -> (Result<(), RunError>, Vec<String>) {
-        let read = RefCell::new(Vec::new());
-        let lookup = |k: &str| {
-            read.borrow_mut().push(k.to_owned());
-            None
-        };
-        let result = run_with(args, &lookup, log);
-        (result, read.into_inner())
-    }
-
-    /// Refused before the client: exit 1, the file and the cause named, no variable read
-    /// (`ARC_LIVE`, the key, the budget), no store created.
-    fn assert_refused_before_client(f: &Fixture, args: &ServeArgs, needle: &str) {
-        let (result, read) = serve(args, Some(&f.log_dir()));
-        let e = result.unwrap_err();
-        assert_eq!(e.code, 1, "{}", e.message);
-        assert!(e.message.contains("--calibration"), "{}", e.message);
-        assert!(e.message.contains(needle), "{needle}: {}", e.message);
-        assert!(e.message.contains("nothing was sent"), "{}", e.message);
-        assert!(read.is_empty(), "variables read: {read:?}");
-        assert!(!args.store.exists());
-        assert!(!f.path("state").exists());
-    }
-
-    #[test]
-    fn live_group_writable_calibration_refused_before_client() {
-        let f = Fixture::new();
-        for mode in [0o620, 0o602, 0o666] {
-            std::fs::set_permissions(f.calibration(), std::fs::Permissions::from_mode(mode))
-                .unwrap();
-            assert_refused_before_client(&f, &f.args(false), "group or world writable");
-        }
-        // The same file is read on a replay serve (free), which then reaches the stub.
-        let (result, _) = serve(&f.args(true), Some(&f.log_dir()));
-        assert_eq!(result.unwrap_err().message, NOT_YET);
-        // A foreign owner where the platform allows it without root: `/etc/hosts` is root's.
-        if !rustix::process::geteuid().is_root() {
-            let mut args = f.args(false);
-            args.calibration = PathBuf::from("/etc/hosts");
-            assert_refused_before_client(&f, &args, "owned by uid 0");
-        }
-    }
-
-    #[test]
-    fn live_calibration_symlink_or_writable_parent_refused() {
-        let f = Fixture::new();
-        let link = f.path("cal").join("link.json");
-        std::os::unix::fs::symlink(f.calibration(), &link).unwrap();
-        let mut args = f.args(false);
-        args.calibration.clone_from(&link);
-        assert_refused_before_client(&f, &args, "symlink");
-        // A symlinked directory above the parent is trusted (as D45's ancestors).
-        let alias = f.path("alias");
-        std::os::unix::fs::symlink(f.path("cal"), &alias).unwrap();
-        let mut via_alias = f.args(false);
-        via_alias.calibration = alias.join("calibration.json");
-        let (result, _) = serve(&via_alias, Some(&f.log_dir()));
-        assert_eq!(result.unwrap_err().message, NOT_YET);
-        // Group or world writable parent without the sticky bit: refused; sticky: accepted.
-        for mode in [0o770, 0o707, 0o777] {
-            std::fs::set_permissions(f.path("cal"), std::fs::Permissions::from_mode(mode)).unwrap();
-            assert_refused_before_client(&f, &f.args(false), "directory is group or world");
-        }
-        std::fs::set_permissions(f.path("cal"), std::fs::Permissions::from_mode(0o1777)).unwrap();
-        let (result, _) = serve(&f.args(false), Some(&f.log_dir()));
-        assert_eq!(result.unwrap_err().message, NOT_YET);
-        // A replay serve skips the trust checks: the symlink in a writable parent is read.
-        std::fs::set_permissions(f.path("cal"), std::fs::Permissions::from_mode(0o777)).unwrap();
-        let mut replayed = f.args(true);
-        replayed.calibration = link;
-        let (result, read) = serve(&replayed, Some(&f.log_dir()));
-        assert_eq!(result.unwrap_err().message, NOT_YET);
-        assert!(read.is_empty(), "{read:?}");
-        std::fs::set_permissions(f.path("cal"), std::fs::Permissions::from_mode(0o700)).unwrap();
-    }
-
-    #[test]
-    fn oversized_calibration_and_missing_replay_directory_are_refused() {
-        let f = Fixture::new();
-        std::fs::write(
-            f.calibration(),
-            vec![b' '; arc_serve::MAX_CALIBRATION_BYTES + 1],
-        )
-        .unwrap();
-        assert_refused_before_client(&f, &f.args(false), "larger than its cap of 65536");
-        std::fs::write(f.calibration(), b"{}").unwrap();
-        let mut args = f.args(true);
-        args.replay = Some(f.path("no-such-replay"));
-        let (result, _) = serve(&args, Some(&f.log_dir()));
-        let e = result.unwrap_err();
-        assert!(e.message.contains("not a directory"), "{}", e.message);
-    }
-
-    /// G5's serve side (the binary test covers symlinked and case-variant paths with a real
-    /// private `HOME`): a proven overlap refuses, nothing created; an unresolvable log path
-    /// is a log failure and the serve goes on; an unresolvable store refuses.
-    #[test]
-    fn serve_store_path_rule() {
-        let f = Fixture::new();
-        let log = f.log_dir();
-        std::fs::create_dir_all(&log).unwrap();
-        let containing = f.path("state").join("reasoning-cache");
-        for store in [log.clone(), log.join("inner"), containing] {
-            let mut args = f.args(true);
-            args.store.clone_from(&store);
-            let (result, _) = serve(&args, Some(&log));
-            let e = result.unwrap_err();
-            assert_eq!(e.code, 1);
-            assert!(e.message.contains("serve log directory"), "{}", e.message);
-            assert!(!log.join("inner").exists());
-        }
-        // A dangling symlink at the log directory: not a refusal (the stub is reached).
-        let dangling = f.path("dangling-state");
-        std::fs::create_dir(&dangling).unwrap();
-        let dangling_log = dangling.join("serve-log");
-        std::os::unix::fs::symlink(f.path("nowhere"), &dangling_log).unwrap();
-        let (result, _) = serve(&f.args(true), Some(&dangling_log));
-        assert_eq!(result.unwrap_err().message, NOT_YET);
-        // A dangling symlink as the store: refused.
-        let mut args = f.args(true);
-        args.store = f.path("dangling-store");
-        std::os::unix::fs::symlink(f.path("nowhere"), &args.store).unwrap();
-        let (result, _) = serve(&args, Some(&log));
-        let e = result.unwrap_err();
-        assert!(e.message.contains("cannot resolve"), "{}", e.message);
-        // No log directory at all (no state directory): nothing to compare.
-        let (result, _) = serve(&f.args(true), None);
-        assert_eq!(result.unwrap_err().message, NOT_YET);
-    }
-}
+mod tests;
