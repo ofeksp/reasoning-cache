@@ -65,7 +65,7 @@ def md(value):
     """A cleaned string (or None) for a Markdown table cell or line: active characters escaped."""
     if value is None:
         return "unknown"
-    text = MD_ACTIVE.sub(r"\\\1", str(value))
+    text = MD_ACTIVE.sub(r"\\\1", clean(str(value)))
     return "\\" + text if text.startswith("#") else text
 
 
@@ -105,6 +105,10 @@ def _no_dups(pairs):
     return out
 
 
+# `ts` as `jiff::Timestamp` parses what the guard writes (RFC 3339 with an offset). Stricter than
+# jiff only in rejecting forms the guard never writes, which then fall back to the worst case.
+TS_RE = re.compile(r"[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])[Tt ]([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]"
+                   r"(\.[0-9]{1,9})?([Zz]|[+-]([01][0-9]|2[0-3]):[0-5][0-9])")
 LINE_KEYS = {"v", "ts", "kind", "reservation_id", "run_id", "role", "model", "estimate_micro_usd",
              "cost_micro_usd", "by_model", "unknown_models", "nonstandard"}
 U64 = (1 << 64) - 1
@@ -149,10 +153,10 @@ def read_ledger(path):
             rec = json.loads(raw.decode("utf-8"), object_pairs_hook=_no_dups)
         except ValueError:
             raise Unreadable(f"ledger line {i} is not one JSON object")
-        if not isinstance(rec, dict) or set(rec) - LINE_KEYS or rec.get("v") != 1:
+        if not isinstance(rec, dict) or set(rec) - LINE_KEYS or type(rec.get("v")) is not int or rec["v"] != 1:
             raise Unreadable(f"ledger line {i} has an unknown shape or version")
         kind, rid, run = rec.get("kind"), rec.get("reservation_id"), rec.get("run_id")
-        if (not isinstance(rec.get("ts"), str) or "model" not in rec or rec.get("role") not in ("S", "B", "T", "G", "J")
+        if (not isinstance(rec.get("ts"), str) or not TS_RE.fullmatch(rec["ts"]) or "model" not in rec or rec.get("role") not in ("S", "B", "T", "G", "J")
                 or not isinstance(rid, str) or not isinstance(run, str) or kind not in ("reserve", "settle", "release")):
             raise Unreadable(f"ledger line {i} lacks a field or has a bad one")
         by_model = rec.get("by_model", {})
@@ -346,8 +350,8 @@ def hit_label(stderr, outcome):
 class Seed:
     """One seed's figures from its sweep directory; any figure it cannot read is None."""
 
-    def __init__(self, tree, sweep_dir, name, entry, ledger, subs):
-        self.name, self.state = name, entry["state"]
+    def __init__(self, tree, sweep_dir, name, entry, ledger, subs, sweep=0):
+        self.name, self.state, self.sweep = name, entry["state"], sweep
         self.reason = clean(entry["reason"], subs) if entry.get("reason") else None
         self.tree, self.ledger, self.subs = tree, ledger, subs
         self.unknown = None
@@ -419,7 +423,7 @@ class Seed:
         cal = self.step_of("calibrate")
         if cal:
             self.read_calibration(cal)
-        rows = rec.variants()
+        rows = rec.variants()  # ids checked there: two digits, unique
         query = rec.read("inputs/query.txt", 32768)[0]
         serves, vsolves = [], []
         for vid, row in rows.items():
@@ -468,7 +472,7 @@ class Seed:
                 doc = json.loads(self.rec.text("calibration.json", 65536))
                 v = doc.get("min_score") if isinstance(doc, dict) else None
                 cal["min_score"] = score(repr(v)) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
-            except (Refused, ValueError):
+            except (Refused, ValueError, RecursionError):  # RecursionError: deep nesting (fix r2, row 13)
                 pass
         m = REFUSED_RE.search(err)
         if self.status(step) != 0:
@@ -490,7 +494,8 @@ class Seed:
         if status != 0 or out is None or (outcome != "hit" and not m):
             v["outcome"] = "error"
         elif outcome == "hit":
-            v["outcome"] = hit_label(self.text(f"steps/{step}/stderr") or "", outcome)
+            trace = self.text(f"steps/{step}/stderr")  # None: missing or unreadable (fix r2, row 12)
+            v["outcome"] = "hit unknown" if trace is None else hit_label(trace, outcome)
         else:
             v["outcome"] = f"fallback {m.group(1)}"
         b = re.search(r"^scores best=(\S+) ", out or "", re.M)
@@ -571,7 +576,20 @@ def mean(values):
     return usd(int((Decimal(sum(values)) / len(values)).quantize(Decimal(1), rounding=ROUND_HALF_UP)))
 
 
-def totals(seeds):
+def sweep_spend(doc, ledger):
+    """B5d over every paid step of one live sweep, whatever its seeds' states or records (fix r2,
+    row 8): (total, open reservations, variant solves) in micro-dollars over the ledger lines whose
+    run id has the sweep's prefix; None without a ledger or a prefix (replay, older records)."""
+    prefix = doc.get("run_id_prefix")
+    if ledger is None or not isinstance(prefix, str) or not RUN_ID_RE.fullmatch(prefix):
+        return None
+    mine = {e[0] for e in ledger.values() if e[0].startswith(prefix)}
+    vs = {r for r in mine if re.fullmatch(re.escape(prefix) + r"[0-9]{2}-vsolve-[0-9]{2}", r)}
+    total, opened, _ = spend(ledger, mine)
+    return total, opened, spend(ledger, vs)[0]
+
+
+def totals(seeds, by_sweep=()):
     t = {"served": 0, "excluded": {"error": 0, "seeds": {}, "variants": {}},
          "hit_rate": {"num": 0, "den": 0}, "hit_rate_by_kind": {k: {"num": 0, "den": 0} for k in MATCH},
          "wrong_hit_rate": {"num": 0, "den": 0}, "beside": {"rounding": 0, "unparsed": 0, "unknown": 0},
@@ -580,12 +598,19 @@ def totals(seeds):
     scores = {k: [] for k in ("match", "near miss", "unrelated", "dev pass", "dev miss")}
     below = {k: [0, 0] for k in scores}
     refused, builds, hit_costs, fb_costs, vsolve, per_seed, total, opened = [], [], [], [], [], {}, 0, 0
+    by_sweep = list(by_sweep)
+    for i, figures in enumerate(by_sweep):  # a live sweep with a readable ledger: every paid step's id
+        if figures is not None:
+            total, opened, vsolve = total + figures[0], opened + figures[1], vsolve + [figures[2]]
     for s in seeds:
         ms = s.calibration["min_score"] if s.calibration else None
+        from_seeds = s.sweep >= len(by_sweep) or by_sweep[s.sweep] is None  # else the ledger's figures above
         if s.unknown is None and s.state != "not run":
             per_seed[s.name] = usd(s.cost["total"])
-            total += s.cost["total"]
-            opened += s.cost["open"]
+            if from_seeds:
+                total += s.cost["total"]
+                opened += s.cost["open"]
+                vsolve += [int(Decimal(v["solve_cost"]) / MICRO) for v in s.variants if v["solve_cost"] is not None]
             if s.cost["build"] is not None:
                 builds.append(s.cost["build"])
         if s.calibration and s.calibration["refused"]:
@@ -618,8 +643,6 @@ def totals(seeds):
             c = None if v["cost"] is None else int(Decimal(v["cost"]) / MICRO)
             if c is not None:
                 (hit_costs if is_hit else fb_costs).append(c)
-            if v["solve_cost"] is not None:
-                vsolve.append(int(Decimal(v["solve_cost"]) / MICRO))
             if cls == "match":
                 t["hit_rate"]["den"] += 1
                 t["hit_rate_by_kind"][v["kind"]]["den"] += 1
@@ -763,8 +786,8 @@ def cmd_report(args):
                      "dirty": doc.get("dirty") is True, "budget": clean(str(doc.get("budget")), base),
                      "stop": clean(json.dumps(doc.get("stop")), base), "cost_source": source,
                      "runner_spend": clean(json.dumps(doc.get("spend")), base)})
-    seeds = [Seed(sweeps[i][0], sweeps[i][0].path, name, entry, ledgers[i], base) for name, i, entry in chosen]
-    t, sc = totals(seeds)
+    seeds = [Seed(sweeps[i][0], sweeps[i][0].path, name, entry, ledgers[i], base, i) for name, i, entry in chosen]
+    t, sc = totals(seeds, [sweep_spend(doc, ledger) for (_, doc), ledger in zip(sweeps, ledgers)])
     os.makedirs(out, mode=0o700, exist_ok=True)
     doc = {"format": "arc-seed-sweep-summary", "version": 1, "sweeps": meta,
            "seeds": [seed_json(s, i) for s, (_, i, _) in zip(seeds, chosen)], "totals": t, "scores": sc}

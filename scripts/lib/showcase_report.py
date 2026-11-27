@@ -192,7 +192,9 @@ class Record:
                 row = dict(zip(head, line.split("\t")))
                 if not VARIANT_FILE_RE.match(row.get("file", "")):
                     raise Refused("inputs/variants.tsv has a row whose file is not variants/NN-name.txt")
-                rows[row.get("id", "")] = row
+                if not re.fullmatch(r"[0-9]{2}", row.get("id", "")) or row["id"] in rows:  # as check_variants
+                    raise Refused("inputs/variants.tsv has a row whose id is not two digits or is repeated")
+                rows[row["id"]] = row
         return rows
 
 

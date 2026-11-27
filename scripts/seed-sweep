@@ -10,9 +10,9 @@
 #   SEED_DIR...   the seeds, in the order given (default: every directory under demo/seeds/, by
 #                 name; at most 32, names unique). Before any step every seed passes
 #                 `scripts/showcase --check` in the sweep's mode and the worst cases are printed
-#   --replay DIR  free, the default: seed <name> replays from DIR/<name> (scripts/showcase
-#                 --replay) and its variant solves from DIR/<name>/solve-<id> (default
-#                 crates/arc-cli/tests/fixtures/seed-sweep). Reads no ledger: spend is 0
+#   --replay DIR  free, the default mode: seed <name> replays from DIR/<name> (scripts/showcase
+#                 --replay) and its variant solves from DIR/<name>/solve-<id>. DIR is required:
+#                 no recorded seed-sweep fixtures are committed yet. Reads no ledger: spend is 0
 #   --live        paid; needs --budget (above 0, at most 200), ARC_SHOWCASE_LIVE=1, ARC_LIVE=1,
 #                 ANTHROPIC_API_KEY and none of the showcase's refused variables
 #   --out DIR     a new directory: DIR/sweep.json (rewritten after every seed and variant solve),
@@ -20,8 +20,9 @@
 #                 DIR/<name>/solve-<id> (S's answer to a hit), DIR/summary.md and
 #                 DIR/summary.json at the end
 #   --budget USD  live: before each seed, its worst case (`cost`) must fit in USD minus what the
-#                 sweep has spent (the budget guard's ledger, by the sweep's run ids; if the ledger
-#                 cannot be read, every seed run so far at its worst case)
+#                 sweep has spent (the budget guard's ledger, every run id with the sweep's prefix;
+#                 if the ledger cannot be read, every seed started so far at the worst case
+#                 admitted for it at the pre-check)
 #   report        the summary over one or more sweeps (scripts/lib/sweep_report.py)
 #   cost          each seed's worst case and the total, free, no key needed
 #

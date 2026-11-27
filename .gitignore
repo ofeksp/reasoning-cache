@@ -28,3 +28,7 @@
 .vscode/
 *.swp
 .DS_Store
+
+# Python bytecode (M5/12 fix r2): never committed
+__pycache__/
+*.pyc

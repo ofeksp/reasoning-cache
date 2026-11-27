@@ -18,6 +18,7 @@ fails=0
 fail() { echo "FAIL $*"; fails=$((fails + 1)); }
 ok() { echo "ok   $*"; }
 lib="$root/scripts/lib/sweep_report.py"
+had_pycache=0; [[ ! -e "$root/scripts/lib/__pycache__" ]] || had_pycache=1
 home="$t/home"
 mkdir -p "$home" "$t/fx"
 rep() { env -i PATH="/usr/bin:/bin" HOME="$home" XDG_STATE_HOME="$home/.local/state" python3 -I "$lib" "$@"; }
@@ -119,13 +120,35 @@ check("B5f summary.json keeps the string as a JSON string (control replaced, cut
 check("B5 summary.md names the rates with their denominators", "8 / 9" in md and "1 / 10" in md)
 '
 
+# --- fix r2 rows 12-14: a missing trace, a deeply nested calibration.json, a bad variant id -------
+cp -Rp "$t/fx/a" "$t/fx/m"
+rm "$t/fx/m/alpha/run/steps/07-serve-03/stderr"
+perl -pi -e 's/^01\t/01\r\t/' "$t/fx/m/beta/run/inputs/variants.tsv"
+if rep report --out "$t/rm" "$t/fx/m" >"$t/rm.out" 2>&1; then
+  asserts "$t/rm" '
+check("B5c a hit whose serve stderr is missing has an unknown path, not hit fast (row 12)", v("alpha","03")["outcome"] == "hit unknown")
+check("B5f a variant id that is not two digits marks the seed unknown (row 14)", seeds["beta"]["unknown"] is not None and "\r" not in md)
+'
+else fail "report with a missing trace and a bad id:"; sed 's/^/     /' "$t/rm.out"; fi
+cp -Rp "$t/fx/b" "$t/fx/n"
+python3 -I -c 'import sys; open(sys.argv[1], "w").write("[" * 20000 + "]" * 20000)' "$t/fx/n/zeta/run/calibration.json"
+: >"$(echo "$t"/fx/n/zeta/run/steps/*-calibrate)/stdout" # as replay: the min_score is read from calibration.json
+if rep report --out "$t/rn" "$t/fx/n" >"$t/rn.out" 2>&1; then
+  asserts "$t/rn" '
+check("B5f a deeply nested replay calibration.json: min_score unknown, the summary still written (row 13)", seeds["zeta"]["unknown"] is None and seeds["zeta"]["calibration"]["min_score"] is None and "Seed zeta" in md)
+'
+else fail "report with a deeply nested calibration.json:"; sed 's/^/     /' "$t/rn.out"; fi
+if python3 -I -B -c 'import sys; sys.path.insert(0, sys.argv[1]); import sweep_report as r; t = r.md("a\rb\x1bc"); sys.exit(any(ord(c) < 32 for c in t))' "$root/scripts/lib"; then
+  ok "B5f md() replaces control characters in every displayed string (row 14)"
+else fail "B5f md() lets a control character through"; fi
+
 # --- two sweeps merged; a seed finished in both is refused -----------------------------------------
 if rep report --out "$t/r4" "$t/fx/d" >"$t/r4.out" 2>&1; then ok "report on sweep d"; else
   fail "report on sweep d:"; sed 's/^/     /' "$t/r4.out"; fi
 asserts "$t/r4" '
 check("B5c verdicts compare the raw answers: equal for 120 characters, then different, is unparsed", v("theta","02")["verdict"] == "unparsed")
 '
-if [[ "$(python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import sweep_report as r; print(r.verdict("1", "0." + "0" * 39 + "1"))' "$root/scripts/lib")" == wrong ]]; then ok "B5c rounding at any precision: 1 against 0.(39 zeros)1 is wrong, no crash"; else fail "B5c rounding at any precision"; fi
+if [[ "$(python3 -I -B -c 'import sys; sys.path.insert(0, sys.argv[1]); import sweep_report as r; print(r.verdict("1", "0." + "0" * 39 + "1"))' "$root/scripts/lib")" == wrong ]]; then ok "B5c rounding at any precision: 1 against 0.(39 zeros)1 is wrong, no crash"; else fail "B5c rounding at any precision"; fi
 if rep report --out "$t/r2" "$t/fx/a" "$t/fx/b" >"$t/r2.out" 2>&1; then ok "report merges sweeps a and b"; else
   fail "report on a and b:"; sed 's/^/     /' "$t/r2.out"; fi
 asserts "$t/r2" '
@@ -232,6 +255,12 @@ case "$out" in *'total $135.00 (15 seeds)'*) ok "B6b the committed seeds: \$135.
 mk_seed "$t/s/bad" "${std/SERVE_COUNT=7/SERVE_COUNT=13}" 1
 rc=0 && out="$(rep cost "$t/s/bad" 2>&1)" || rc=$?
 if ((rc == 2)); then ok "B6a a bad caps.env is refused (exit 2)"; else fail "B6a bad caps.env: exit $rc, $out"; fi
+
+# fix r2 row 26: no bytecode in git, none written next to the scripts by these tests
+if ((had_pycache)) || [[ ! -e "$root/scripts/lib/__pycache__" ]]; then ok "no __pycache__ written under scripts/lib"
+else fail "a test wrote scripts/lib/__pycache__ (python3 without -B before the module's own dont_write_bytecode)"; fi
+if [[ -z "$(git -C "$root" ls-files -- '*.pyc' '**/__pycache__/**' 2>/dev/null)" ]]; then ok "no Python bytecode is tracked by git"
+else fail "Python bytecode is tracked by git"; fi
 
 echo "sweep-report tests: $fails failed"
 ((fails == 0))

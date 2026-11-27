@@ -20,13 +20,17 @@ from decimal import Decimal, InvalidOperation
 sys.dont_write_bytecode = True  # no __pycache__ next to the scripts
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from showcase_report import Record, Refused, answer_of, write_new  # noqa: E402
-from sweep_report import (FUNC_RE, MAX_SEEDS, MICRO, REPO, RUN_ID_RE, SEED_NAME_RE, Unreadable,  # noqa: E402
-                          Usage, cmd_report, ledger_path, read_caps, read_ledger, small, spend, worst_case)
+from sweep_report import (FUNC_RE, MAX_SEEDS, MICRO, REPO, SEED_NAME_RE, Unreadable,  # noqa: E402
+                          Usage, cmd_report, ledger_path, read_caps, read_ledger, spend, worst_case)
 
 REFUSED_ENV = re.compile(r"ANTHROPIC_BASE_URL|ARC_MODEL_.*|ARC_EFFORT_.*|ARC_MAX_TOKENS_.*|ARC_RECORD|ARC_FIXTURES_DIR")
 BUDGET_RE = re.compile(r"[0-9]+(\.[0-9]{1,6})?")
 STREAM = 64 << 20  # a build's stderr (its trace) is read whole: the D66 summary is at its end
-GRACE = 20  # seconds between SIGTERM and SIGKILL of a child's group (a build cleans up)
+# Seconds between SIGTERM and SIGKILL of a child's group. Longer than arc's own cleanup after a
+# signal: `crates/arc-host/src/container.rs` `ContainerJobs::stop_all` waits up to its GRACE (30 s)
+# + 5 s = 35 s for the container runtime, whose CLI runs in its own process group (runner.rs), so
+# a SIGKILL before then could leave that cleanup running after the sweep exits (fix r2, row 9).
+GRACE = 45
 
 # Budget refusals, `crates/arc-llm/src/budget.rs` `BudgetError::WouldExceed`:
 #   "{cap} cap {limit} would be exceeded: spent {spent} + estimate {estimate}"
@@ -125,6 +129,8 @@ def build_result(stderr, status):
     """B4d: the reason a failed build is a result (`build failed`), or None (a stop)."""
     if MONTHLY_CAP_RE.search(stderr):
         return None
+    if re.search(r"^also: ", stderr, re.M):  # build.rs: "{failure}\nalso: {error}" (recording, run end)
+        return None  # checked before any result rule: a second failure is a stop (fix r2, row 6)
     if status == 3:
         return "the stop rule says stop (D66; cache saved, serves not run)"
     if status != 1:
@@ -153,8 +159,6 @@ def build_result(stderr, status):
         else:
             return None  # an unparsable summary
     if attempts == 0 or totals != 1 or not failed:
-        return None
-    if re.search(r"^also: ", stderr, re.M):  # build.rs: "{failure}\nalso: {error}" (recording, run end)
         return None
     return "the build's own checks failed (a function or the root validation; D66 summary)"
 
@@ -193,52 +197,40 @@ class Sweep:
     def __init__(self, a):
         self.a, self.out = a, a["out"]
         self.mode, self.budget = ("live" if a["live"] else "replay"), a["budget"]
-        self.entries = [{"name": n, "state": "not run", "reason": None, "variants": a["counts"].get(n)}
-                        for n, _ in a["seeds"]]
+        self.entries = [{"name": n, "state": "not run", "reason": None, "variants": a["counts"].get(n),
+                         "worst_case": str(a["worst"][n])} for n, _ in a["seeds"]]
         self.stop, self.spent = None, {"usd": "0.000000", "source": "replay (free)", "open": 0}
-        self.tag = f"sw-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{os.getpid()}"
+        # Every ledger run id of this sweep starts with "<tag>-": the showcase's steps
+        # (ARC_SHOWCASE_RUN_ID "<tag>-NN-") and the variant solves ("<tag>-NN-vsolve-<id>").
+        self.tag = f"sw-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{os.getpid()}-{os.urandom(3).hex()}"
         self.head = git("rev-parse", "HEAD") or "unknown"
         self.dirty = bool(git("status", "--porcelain"))
 
     def write(self):
         doc = {"format": "arc-seed-sweep", "version": 1, "mode": self.mode, "head": self.head, "dirty": self.dirty,
-               "budget": self.budget, "spend": self.spent, "stop": self.stop, "seeds": self.entries}
+               "budget": self.budget, "run_id_prefix": self.tag + "-", "spend": self.spent, "stop": self.stop,
+               "seeds": self.entries}
         tmp = os.path.join(self.out, "sweep.json.tmp")
         if os.path.lexists(tmp):
             os.unlink(tmp)
         write_new(tmp, (json.dumps(doc, indent=1) + "\n").encode("utf-8"))
         os.replace(tmp, os.path.join(self.out, "sweep.json"))
 
-    def run_ids(self):
-        ids = set()
-        for name, _ in self.a["seeds"]:
-            base = os.path.join(self.out, name)
-            dirs = [os.path.join(base, "run", "steps", s) for s in listdir(os.path.join(base, "run", "steps"))]
-            dirs += [os.path.join(base, s) for s in listdir(base) if s.startswith("solve-")]
-            for d in dirs:
-                f = os.path.join(d, "run_id")
-                if not os.path.lexists(f):
-                    continue  # a replay step, or one that never started
-                try:
-                    rid = small(f, 256).decode("utf-8", "replace").strip()
-                except Refused as e:
-                    raise Unreadable(f"a run id of the sweep cannot be read: {e}")
-                if not RUN_ID_RE.fullmatch(rid):
-                    raise Unreadable(f"a run id of the sweep is malformed: {f}")
-                ids.add(rid)
-        return ids
-
-    def spent_usd(self, ran):
-        """B4e: the ledger's figure over the sweep's run ids, or every seed that ran at its worst
-        case if the ledger cannot be read."""
+    def spent_usd(self):
+        """B4e: the ledger's figure over every run id the sweep assigned (all start with its tag, so
+        a step whose run_id file is missing or spoiled is still counted, fix r2 row 3), or, if the
+        ledger cannot be read, every started seed at the worst case admitted for it before it
+        started (never re-read from its source directory, fix r2 row 4)."""
         if self.mode == "replay":
             return Decimal(0)
         try:
-            micro, opened, _ = spend(read_ledger(ledger_path(os.environ, sys.platform)), self.run_ids())
+            entries = read_ledger(ledger_path(os.environ, sys.platform))
+            mine = {e[0] for e in entries.values() if e[0].startswith(self.tag + "-")}
+            micro, opened, _ = spend(entries, mine)
             usd = Decimal(micro) * MICRO
             self.spent = {"usd": str(usd.quantize(MICRO)), "source": "ledger", "open": opened}
         except Unreadable as e:
-            usd = sum((worst_case(d)[0] for d in ran), Decimal(0))
+            usd = sum((Decimal(x["worst_case"]) for x in self.entries if x["state"] != "not run"), Decimal(0))
             self.spent = {"usd": str(usd.quantize(MICRO)), "source": f"worst case (ledger unreadable: {e})", "open": 0}
         return usd
 
@@ -271,7 +263,10 @@ class Sweep:
         run = os.path.join(base, "run")
         rec = Record(run, strict=False)
         query = rec.read("inputs/query.txt", 32768)[0]
-        cap = read_caps(rec.text("inputs/caps.env", 65536))["SOLVE_CAP_USD"]
+        admitted = self.a["caps"][os.path.basename(base)]
+        if read_caps(rec.text("inputs/caps.env", 65536)) != admitted:  # the budget rule reserved these caps
+            raise Stop("the run's caps.env differs from the one the budget rule admitted")
+        cap = admitted["SOLVE_CAP_USD"]
         rows, done = rec.variants(), []
         for step in rec.steps:
             m = re.fullmatch(r"[0-9]{2}-serve-([0-9]{2})", step)
@@ -339,7 +334,7 @@ def listdir(path):
 
 def parse(argv):
     a = {"live": False, "replay": None, "out": None, "budget": None, "arc": os.path.join(REPO, "target", "release", "arc"),
-         "seeds": [], "counts": {}}
+         "seeds": [], "counts": {}, "worst": {}, "caps": {}}
     dirs, it = [], iter(argv)
     for x in it:
         if x == "--live":
@@ -375,8 +370,10 @@ def parse(argv):
         if not (os.environ.get("ARC_SHOWCASE_LIVE") == "1" and os.environ.get("ARC_LIVE") == "1"
                 and os.environ.get("ANTHROPIC_API_KEY")):
             raise Usage("live mode needs ARC_SHOWCASE_LIVE=1, ARC_LIVE=1 and ANTHROPIC_API_KEY")
-    else:
-        a["replay"] = os.path.abspath(a["replay"] or os.path.join(REPO, "crates", "arc-cli", "tests", "fixtures", "seed-sweep"))
+    else:  # no recorded seed fixtures are committed yet: replay names its directory (fix r2, row 15)
+        if not a["replay"]:
+            raise Usage("replay needs --replay DIR (no recorded seed-sweep fixtures are committed)")
+        a["replay"] = os.path.abspath(a["replay"])
     if not dirs:
         base = os.path.join(REPO, "demo", "seeds")
         dirs = [os.path.join(base, d) for d in listdir(base) if os.path.isdir(os.path.join(base, d))]
@@ -413,6 +410,7 @@ def precheck(a):
         if any(Decimal(caps[k]) < MICRO for k in ("BUILD_CAP_USD", "SOLVE_CAP_USD", "SERVE_CAP_USD")):
             raise Usage(f"seed {name}: every cap in caps.env must be at least $0.000001")
         a["counts"][name] = int(caps["SERVE_COUNT"])
+        a["worst"][name], a["caps"][name] = w, caps  # admitted once: the budget rule and fallback use these
         total += w
         print(f"seed-sweep: {name}: worst case ${w}")
     print(f"seed-sweep: {len(a['seeds'])} seeds, worst case ${total}, budget "
@@ -433,15 +431,15 @@ def main(argv):
         raise Usage(f"--out exists: {a['out']}")
     lock = os.path.join(a["out"], "lock")
     os.mkdir(lock)
-    sw, code, ran, current = Sweep(a), 0, [], None
+    sw, code, current = Sweep(a), 0, None
     try:
         sw.write()
         for i, (name, d) in enumerate(a["seeds"]):
             check_pending()
             current = None
             if a["budget"] is not None and sw.mode == "live":
-                left = Decimal(a["budget"]) - sw.spent_usd(ran)
-                w = worst_case(d)[0]
+                left = Decimal(a["budget"]) - sw.spent_usd()
+                w = a["worst"][name]
                 if w > left:
                     sw.stop = {"reason": f"budget: seed {name} worst case ${w} is more than the ${left.quantize(MICRO)} "
                                          f"left of ${a['budget']}", "exit": 4}
@@ -449,12 +447,12 @@ def main(argv):
                     break
             current = sw.entries[i]
             current.update(state="stopped", reason="in progress")
-            ran.append(d)
             sw.write()
             sw.seed(i, name, d)
             print(f"seed-sweep: {name}: {current['state']}" + (f" ({current['reason']})" if current["reason"] else ""))
             current = None
             sw.write()
+        check_pending()  # a signal after the last seed's last step: not an exit 0 (fix r2, row 21)
     except (Stop, Refused, OSError) as e:
         what = str(e) if isinstance(e, Stop) else f"the sweep could not go on: {e}"
         if current is not None:
@@ -472,15 +470,21 @@ def main(argv):
     finally:
         signal.signal(signal.SIGINT, signal.SIG_IGN)  # the record and summary are written whatever comes now
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
-        if sw.mode == "live":
-            sw.spent_usd(ran)
-        sw.write()
+        try:  # never raises out of here: the record, summary and lock release still happen (row 27)
+            sw.spent_usd()
+            sw.write()
+        except (Refused, OSError) as e:
+            print(f"seed-sweep: the record could not be written: {e}", file=sys.stderr)
+            code = code or 1
         try:
             cmd_report(["--out", a["out"], a["out"]])
         except (Refused, Usage, OSError) as e:
             print(f"seed-sweep: the summary could not be written: {e}", file=sys.stderr)
             code = code or 1
-        os.rmdir(lock)
+        try:
+            os.rmdir(lock)
+        except OSError as e:
+            print(f"seed-sweep: cannot remove {lock}: {e}", file=sys.stderr)
     if sw.stop:
         print(f"seed-sweep: stopped: {sw.stop['reason']}", file=sys.stderr)
     print(f"seed-sweep: summary {os.path.join(a['out'], 'summary.md')}")

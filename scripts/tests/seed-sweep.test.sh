@@ -41,7 +41,10 @@ else ledger="$t/home/.local/state/reasoning-cache/ledger.jsonl"; fi
 # lines instead of reserve+settle at $0.001000; RUNID replaced by ARC_RUN_ID; written first),
 # <key>.hold (write
 # held.pid and held.pgid, then wait for ctl/release, at most 30 s), <key>.badid (a build spoils its
-# saved run id). Each call: log/NNN/{argv,env}.
+# saved run id), <key>.noid (a build removes it), <key>.sigparent (SIGINT to the caller, then the
+# step ends: a variant solve's caller is the sweep), help.hook (a one-shot script run on the first
+# `--help` call: the showcase's live refusals, before its snapshot). <key>.err replaces the default
+# stderr. Each call: log/NNN/{argv,env}.
 cat >"$t/bin/arc" <<EOF
 #!/bin/bash
 T="$t" LEDGER="$ledger"
@@ -57,7 +60,10 @@ done >"$d/env"
 if [ -n "${ANTHROPIC_API_KEY+x}" ]; then echo "key set"; else echo "key unset"; fi >>"$d/env"
 arg() { local want="$1"; shift; while [ $# -gt 0 ]; do [ "$1" = "$want" ] && { echo "$2"; return; }; shift; done; }
 sub="${1:-}"
-[ "${2:-}" = --help ] || [ "$sub" = --help ] && exit 0
+if [ "${2:-}" = --help ] || [ "$sub" = --help ]; then
+  mv "$T/ctl/help.hook" "$T/ctl/help.hook.ran" 2>/dev/null && bash "$T/ctl/help.hook.ran"
+  exit 0
+fi
 case "$sub" in
   container-context) mkdir -p "$2"; echo "image arc-build:test"; echo "label sha256:00"; exit 0 ;;
   solve) o="$(arg --out "$@")"; seed="$(basename "$(dirname "$(dirname "$o")")")"
@@ -69,23 +75,24 @@ key="$seed.$step"; echo "$key" >"$d/key"
 if [ -e "$T/ctl/$key.badid" ]; then # spoil this build step's saved run id
   for f in "$(dirname "$(arg --store "$@")")"/steps/*-build/run_id; do echo 'bad id!' >"$f"; done
 fi
+if [ -e "$T/ctl/$key.noid" ]; then rm -f "$(dirname "$(arg --store "$@")")"/steps/*-build/run_id; fi
 if [ -n "${ARC_RUN_ID:-}" ]; then
   mkdir -p "$(dirname "$LEDGER")"
   if [ -f "$T/ctl/$key.ledger" ]; then sed "s/RUNID/$ARC_RUN_ID/g" "$T/ctl/$key.ledger"
   else
     r="r$n-$RANDOM"
-    printf '{"v":1,"ts":"t","kind":"reserve","reservation_id":"%s","run_id":"%s","role":"S","model":"m","estimate_micro_usd":2000}\n' "$r" "$ARC_RUN_ID"
-    printf '{"v":1,"ts":"t","kind":"settle","reservation_id":"%s","run_id":"%s","role":"S","model":"m","cost_micro_usd":1000,"by_model":{"m":1000}}\n' "$r" "$ARC_RUN_ID"
+    printf '{"v":1,"ts":"2026-11-27T10:00:00Z","kind":"reserve","reservation_id":"%s","run_id":"%s","role":"S","model":"m","estimate_micro_usd":2000}\n' "$r" "$ARC_RUN_ID"
+    printf '{"v":1,"ts":"2026-11-27T10:00:00Z","kind":"settle","reservation_id":"%s","run_id":"%s","role":"S","model":"m","cost_micro_usd":1000,"by_model":{"m":1000}}\n' "$r" "$ARC_RUN_ID"
   fi >>"$LEDGER"
 fi
 if [ -e "$T/ctl/$key.hold" ]; then
   echo $$ >"$T/held.pid"; ps -o pgid= -p $$ | tr -d ' ' >"$T/held.pgid"
   i=0; while [ ! -e "$T/ctl/release" ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i + 1)); done
 fi
+[ "$step" = build ] && printf 'build summary (D66):\n  function: attempt 1 total accepted after 1 try [accepted] in 5 ms\n  attempt 1: 50 ms; root validation passed at stage 1 in 2 ms\n  total: 60 ms\n  stop rule: continue (limits: x)\n' >"$d/stderr.default"
 case "$step" in
   solve|vsolve-*) echo "S transcript" >"$(arg --out "$@")"; echo "answer 42" ;;
-  build) mkdir -p "$(arg --store "$@")"; echo "function: total"
-         printf 'build summary (D66):\n  function: attempt 1 total accepted after 1 try [accepted] in 5 ms\n  attempt 1: 50 ms; root validation passed at stage 1 in 2 ms\n  total: 60 ms\n  stop rule: continue (limits: x)\n' >&2 ;;
+  build) mkdir -p "$(arg --store "$@")"; echo "function: total" ;;
   show) echo "functions: 1" ;;
   calibrate) echo '{"min_score":0.5}' >"$(arg --out "$@")"; printf 'pass 0.9 q\nmiss 0.2 q\nmin_score 0.5\n' ;;
   serve-06) printf 'outcome fallback reason=not-equivalent\nscores best=0.8 second=0.1\nanswer 42\ncost total=$0.000100 target=$0.000000\n' ;;
@@ -93,7 +100,8 @@ case "$step" in
   serve-*) printf 'outcome hit\nscores best=0.9 second=0.1\nanswer total = 42\ncost total=$0.000100 target=$0.000100\n' ;;
 esac >"$d/stdout.default"
 if [ -f "$T/ctl/$key.out" ]; then cat "$T/ctl/$key.out"; else cat "$d/stdout.default"; fi
-[ -f "$T/ctl/$key.err" ] && cat "$T/ctl/$key.err" >&2
+if [ -f "$T/ctl/$key.err" ]; then cat "$T/ctl/$key.err" >&2; elif [ -f "$d/stderr.default" ]; then cat "$d/stderr.default" >&2; fi
+[ -e "$T/ctl/$key.sigparent" ] && kill -INT "$PPID"
 exit "$(cat "$T/ctl/$key.rc" 2>/dev/null || echo 0)"
 EOF
 cat >"$t/bin/runtime" <<'EOF'
@@ -125,6 +133,7 @@ seeds=("$repo/demo/seeds/$A" "$repo/demo/seeds/$B")
 # st NAME: "state|reason" of seed NAME in $sw/sweep.json; js EXPR: a Python expression over doc
 st() { python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); s=[x for x in d["seeds"] if x["name"]==sys.argv[2]][0]; print(s["state"]+"|"+(s["reason"] or ""))' "$sw/sweep.json" "$1"; }
 js() { python3 -I -c 'import json,sys; doc=json.load(open(sys.argv[1])); print(eval(sys.argv[2]))' "$sw/sweep.json" "$1"; }
+sj() { python3 -I -c 'import json,sys; doc=json.load(open(sys.argv[1])); print(eval(sys.argv[2]))' "$sw/summary.json" "$1"; }
 keys() { local f; for f in "$t"/log/[0-9]*/key; do [[ -f "$f" ]] && cat "$f"; done; }
 called() { keys | grep -x -- "$1" >/dev/null; } # not -q: an early exit would SIGPIPE keys (pipefail)
 summary() { [[ -f "$sw/summary.md" && -f "$sw/summary.json" && ! -e "$sw/lock" ]]; }
@@ -164,6 +173,8 @@ refuse "ARC_RECORD in the live environment" "${live_env[@]}" ARC_RECORD=1 -- --l
 refuse "a seed named twice" -- --replay "$t/rp" --out "$t/sw/x5" "${seeds[0]}" "${seeds[0]}"
 refuse "--live with --replay" "${live_env[@]}" -- --live --replay "$t/rp" --budget 50 --out "$t/sw/x6" "${seeds[@]}"
 refuse "a replay seed without its replay directory" -- --replay "$t/home" --out "$t/sw/x7" "${seeds[@]}"
+refuse "a replay sweep without --replay (no committed seed fixtures; fix r2 row 15)" -- --out "$t/sw/x8" "${seeds[@]}"
+check "B4a the replay refusal names --replay DIR, not a missing default fixture directory" grep -q 'replay needs --replay DIR' "$t/out"
 
 # --- B4b: one bad seed refuses before any step --------------------------------------------------
 cp -R "$repo/demo/seeds/$A" "$repo/demo/seeds/bad-seed"
@@ -260,10 +271,14 @@ reset; echo 1 >"$t/ctl/$A.build.rc"; d66 failed ended >"$t/ctl/$A.build.err"
 stops "a build with root validation ended (a transport error), a function failed" build
 reset; echo 1 >"$t/ctl/$A.build.rc"; { d66 accepted failed; echo "arc build: root validation failed"; echo "also: the recording is incomplete: x"; } >"$t/ctl/$A.build.err"
 stops "a build whose root failed and whose recording is incomplete" build
+reset; echo 1 >"$t/ctl/$A.build.rc"; { echo "$runcap"; echo "also: the recording is incomplete: x"; } >"$t/ctl/$A.build.err"
+stops "a build refused by its run cap whose recording is incomplete (fix r2 row 6)" build
 reset; echo 143 >"$t/ctl/$A.show.rc"
 stops "a show ended by a signal" show
 reset; echo 1 >"$t/ctl/$A.build.rc"; echo "Error: transport" >"$t/ctl/$A.build.err"
 stops "a build with no summary" build
+check "B4d the no-summary build's stderr has no D66 block (fix r2 row 16)" \
+  test -n "$(grep -x 'Error: transport' "$sw/$A/run/steps/02-build/stderr")" -a -z "$(grep -F 'build summary (D66)' "$sw/$A/run/steps/02-build/stderr")"
 reset; echo 1 >"$t/ctl/$A.build.rc"; d66 accepted passed >"$t/ctl/$A.build.err"
 stops "a build exit 1 whose summary shows nothing failed" build
 reset; echo 1 >"$t/ctl/$A.build.rc"; d66 accepted failed | awk '{ print } /^  total:/ { print "  an odd line" }' >"$t/ctl/$A.build.err"
@@ -283,6 +298,8 @@ check "B4d after a failed serve no variant solve runs" test -z "$(solves $A)" -a
 reset; echo 1 >"$t/ctl/$A.vsolve-03.rc"
 stops "a failed variant solve" vsolve-03
 check "B4d after a failed variant solve no further one runs" test "$(solves $A)" = "solve-02 solve-03 "
+check "B5d a stopped seed's variant solves count in totals.cost (02 and 03, \$0.001 each; fix r2 row 8)" \
+  test "$(sj 'doc["totals"]["cost"]["variant_solves"]')" = 0.002000
 reset; echo 1 >"$t/ctl/$A.solve.rc"
 stops "a failed seed solve" solve
 reset; printf 'no answer here\n' >"$t/ctl/$A.solve.out"
@@ -292,11 +309,11 @@ stops "a seed solve without an answer (S said none)" solve
 # Each seed's worst case is $9.00. With --budget 18.5, seed B runs only if seed A spent at most $9.50.
 big() { # LEDGER-LINE-KIND...: seed A's build writes these (reserve + settle 9.6 | release | open)
   case "$1" in
-    settled) printf '%s\n%s\n' '{"v":1,"ts":"t","kind":"reserve","reservation_id":"big","run_id":"RUNID","role":"B","model":"m","estimate_micro_usd":9700000}' \
-      '{"v":1,"ts":"t","kind":"settle","reservation_id":"big","run_id":"RUNID","role":"B","model":"m","cost_micro_usd":9600000,"by_model":{"m":9600000}}' ;;
-    released) printf '%s\n%s\n' '{"v":1,"ts":"t","kind":"reserve","reservation_id":"big","run_id":"RUNID","role":"B","model":"m","estimate_micro_usd":9700000}' \
-      '{"v":1,"ts":"t","kind":"release","reservation_id":"big","run_id":"RUNID","role":"B","model":"m","cost_micro_usd":0}' ;;
-    open) printf '%s\n' '{"v":1,"ts":"t","kind":"reserve","reservation_id":"big","run_id":"RUNID","role":"B","model":"m","estimate_micro_usd":9600000}' ;;
+    settled) printf '%s\n%s\n' '{"v":1,"ts":"2026-11-27T10:00:00Z","kind":"reserve","reservation_id":"big","run_id":"RUNID","role":"B","model":"m","estimate_micro_usd":9700000}' \
+      '{"v":1,"ts":"2026-11-27T10:00:00Z","kind":"settle","reservation_id":"big","run_id":"RUNID","role":"B","model":"m","cost_micro_usd":9600000,"by_model":{"m":9600000}}' ;;
+    released) printf '%s\n%s\n' '{"v":1,"ts":"2026-11-27T10:00:00Z","kind":"reserve","reservation_id":"big","run_id":"RUNID","role":"B","model":"m","estimate_micro_usd":9700000}' \
+      '{"v":1,"ts":"2026-11-27T10:00:00Z","kind":"release","reservation_id":"big","run_id":"RUNID","role":"B","model":"m","cost_micro_usd":0}' ;;
+    open) printf '%s\n' '{"v":1,"ts":"2026-11-27T10:00:00Z","kind":"reserve","reservation_id":"big","run_id":"RUNID","role":"B","model":"m","estimate_micro_usd":9600000}' ;;
   esac >"$t/ctl/$A.build.ledger"
 }
 budget_stop() {
@@ -320,12 +337,67 @@ live --budget 17.99 "${seeds[@]}"
 budget_stop "an unreadable ledger counts seed $A at its worst case"
 check "B4e the summary record says the ledger was unreadable" grep -q 'worst case (ledger unreadable' "$sw/sweep.json"
 check "B4e the summary carries the runner's worst-case spend" grep -q 'worst case (ledger unreadable' "$sw/summary.md"
-reset; : >"$t/ctl/$A.build.badid"
+for f in badid noid; do # fix r2 row 3: the ledger lines carry the sweep's prefix, whatever the file says
+  reset; big settled; : >"$t/ctl/$A.build.$f"
+  live --budget 18.5 "${seeds[@]}"
+  budget_stop "a build whose run_id file is gone ($f) still counts its settled \$9.60"
+  check "B4e $f: the spend is the ledger's" test "$(js 'doc["spend"]["source"]')" = ledger -a "$(js 'doc["spend"]["usd"]')" = 9.614000
+done
+reset; printf '%s\n' '{"v":1,"ts":"t","kind":"reserve","reservation_id":"x","run_id":"RUNID","role":"S","model":"m","estimate_micro_usd":1}' \
+  '{"v":1,"ts":"t","kind":"release","reservation_id":"x","run_id":"RUNID","role":"S","model":"m","cost_micro_usd":0}' >"$t/ctl/$A.serve-07.ledger"
 live --budget 17.99 "${seeds[@]}"
-budget_stop "a spoiled run id counts seed $A at its worst case"
-reset; printf '%s' '{"v":1,"ts":"t","kind":"reserve"' >"$t/ctl/$A.vsolve-05.ledger" # the last ledger write of seed A
+budget_stop "a ledger line whose ts is not a timestamp is unreadable: $A at its worst case (fix r2 row 11)"
+reset; printf '%s\n' '{"v":true,"ts":"2026-11-27T10:00:00Z","kind":"reserve","reservation_id":"x","run_id":"RUNID","role":"S","model":"m","estimate_micro_usd":1}' >"$t/ctl/$A.serve-07.ledger"
+live --budget 17.99 "${seeds[@]}"
+budget_stop "a ledger line with v true is unreadable (fix r2 row 11)"
+reset; printf '%s' '{"v":1,"ts":"2026-11-27T10:00:00Z","kind":"reserve"' >"$t/ctl/$A.vsolve-05.ledger" # the last ledger write of seed A
 live --budget 17.99 "${seeds[@]}"
 check "B4e a trailing partial ledger line is ignored: $B runs" test "$(st $B)" = "done|"
+
+# --- fix r2 rows 4, 22, 27: the worst case admitted before a seed is the one that counts -------
+held_edit() { # SED-OR-mv: while seed A's build holds, edit (or remove) its source caps.env; unreadable ledger
+  reset; : >"$t/ctl/$A.build.hold"; printf '%s\n' 'not json' >"$t/ctl/$A.serve-07.ledger"
+  bg_live --budget 17.99 "${seeds[@]}"
+  i=0; while [[ ! -s "$t/held.pid" ]] && ((i < 200)); do sleep 0.1; i=$((i + 1)); done
+  sw="$t/sw/$((n + 1))"
+  if [[ "$1" == mv ]]; then mv "$repo/demo/seeds/$A/caps.env" "$t/caps.away"
+  else perl -pi -e "$1" "$repo/demo/seeds/$A/caps.env"; fi
+  touch "$t/ctl/release"; src=0; wait "$pid" || src=$?; n=$((n + 1))
+  [[ "$1" != mv ]] || mv "$t/caps.away" "$repo/demo/seeds/$A/caps.env"
+  git -C "$repo" checkout -q -- "demo/seeds/$A"
+}
+held_edit 's/^BUILD_CAP_USD=.*/BUILD_CAP_USD=0.1/'
+check "B4e a seed's source caps lowered after it started: the fallback still counts its admitted \$9.00 (exit 4)" \
+  test "$src" = 4 -a "$(st $B)" = "not run|" -a "$(js 'doc["spend"]["usd"]')" = 9.000000 -a "$(js 'doc["seeds"][0]["worst_case"]')" = 9.00
+held_edit mv
+check "B4e a started seed's caps.env gone, ledger unreadable: exit 4, record, summary, lock released, stop recorded" \
+  test "$src" = 4 -a -n "$(summary && echo y)" -a "$(js 'doc["stop"]["exit"]')" = 4 -a "$(st $A)" = "done|"
+# the security m3 race: the seed's caps change after the pre-check, before the showcase's snapshot
+reset; printf '%s\n' "perl -pi -e 's/^SOLVE_CAP_USD=.*/SOLVE_CAP_USD=0.25/' '$repo/demo/seeds/$A/caps.env'" >"$t/ctl/help.hook"
+live --budget 50 "${seeds[@]}"
+check "B4c a snapshot whose caps differ from the admitted ones: no variant solve, the sweep stops (exit 1)" \
+  test "$rc" = 1 -a -z "$(solves $A)" -a -n "$(grep -F 'differs from the one the budget rule admitted' "$sw/sweep.json")"
+git -C "$repo" checkout -q -- "demo/seeds/$A"
+# the budget rule uses the worst case admitted at the pre-check, not the source read again later
+reset; big settled; printf '%s\n' "perl -pi -e 's/^BUILD_CAP_USD=.*/BUILD_CAP_USD=0.1/' '$repo/demo/seeds/$B/caps.env'" >"$t/ctl/help.hook"
+live --budget 18.5 "${seeds[@]}"
+budget_stop "$B's source caps lowered after the pre-check: its admitted \$9.00 is the figure"
+git -C "$repo" checkout -q -- "demo/seeds/$B"
+
+# --- fix r2 row 21: a signal between seeds or after the last one --------------------------------
+reset; : >"$t/ctl/$A.vsolve-05.sigparent"
+live --budget 50 "${seeds[@]}"
+check "B4g a signal as seed $A's last step ends: exit 130, $B not run" test "$rc" = 130 -a "$(st $B)" = "not run|"
+reset; : >"$t/ctl/$B.vsolve-05.sigparent"
+live --budget 50 "${seeds[@]}"
+check "B4g a signal as the last seed's last step ends: exit 130, not 0" test "$rc" = 130 -a "$(js 'doc["stop"]["exit"]')" = 130
+
+# --- fix r2 row 9: the SIGKILL grace outlasts arc's container cleanup -----------------------------
+g="$(sed -n 's/^GRACE = \([0-9][0-9]*\)$/\1/p' "$root/scripts/lib/seed_sweep.py")"
+c="$(sed -n 's/^pub(crate) const GRACE: Duration = Duration::from_secs(\([0-9][0-9]*\));$/\1/p' "$root/crates/arc-host/src/container.rs")"
+check "B4g the sweep's grace ($g s) is longer than ContainerJobs::stop_all's deadline (GRACE $c s + 5 s)" \
+  test -n "$g" -a -n "$c" -a -n "$(grep -F 'checked_add(GRACE + Duration::from_secs(5))' "$root/crates/arc-host/src/container.rs")" \
+  -a "${g:-0}" -gt "$((${c:-99} + 5))"
 
 # --- B4f: sweep.json while seed B's build runs --------------------------------------------------
 reset; : >"$t/ctl/$B.build.hold"
@@ -356,9 +428,58 @@ for sig in INT TERM; do
   check "B4g SIG$sig: record and summary written, the showcase's run lock released, the sweep's lock gone" \
     test -n "$(summary && echo y)" -a ! -e "$sw/$A/run/lock"
   check "B4g SIG$sig: the open reservation counts at its estimate" test "$(js 'doc["spend"]["usd"]')" = 9.601000
-  check "B4g SIG$sig: the summary carries that spend" grep -q '9.601000' "$sw/summary.json"
+  check "B4g SIG$sig: totals.cost has the interrupted seed's spend and open reservation (fix r2 row 8)" \
+    test "$(sj 'doc["totals"]["cost"]["total"]')" = 9.601000 -a "$(sj 'doc["totals"]["cost"]["open"]')" = 1
   touch "$t/ctl/release"
 done
+
+# ===== reviewer-tests additions (PR #251 round 1; fix r2 rows 17-20) =====
+# K1: the budget rule before the FIRST seed (B4d 1): a budget below seed A worst case ($9.00)
+reset; live --budget 5 "${seeds[@]}"
+check "K1 B4d 1 a budget below the first seed worst case: exit 4, nothing run" \
+  test "$rc" = 4 -a "$(st $A)" = "not run|" -a -z "$(keys)" -a -n "$(summary && echo y)"
+# K2: exactly at the boundary: before seed B, left == worst case ($9.00) -> B runs (spec: "more than")
+reset; live --budget 9.015 "${seeds[@]}"
+check "K2 B4d 1 worst case equal to what is left is not more than it: $B runs" test "$(st $B)" = "done|"
+# K3/K4: a seed whose SOLVE_CAP_USD differs from SERVE_CAP_USD
+cp -R "$repo/demo/seeds/$A" "$repo/demo/seeds/cheap-solve"
+perl -pi -e "s/^SOLVE_CAP_USD=.*/SOLVE_CAP_USD=0.25/" "$repo/demo/seeds/cheap-solve/caps.env"
+commit cheap
+out="$("$repo/scripts/seed-sweep" cost "$repo/demo/seeds/cheap-solve")" || true
+check "K4 B6a worst case with SOLVE 0.25, SERVE 0.5, E = 1: 0.25 + 2 + 7 x 0.5 + 6 x 0.25 = \$7.25" grep -q "^worst case cheap-solve \$7.25 " <<<"$out"
+reset; live --budget 50 "$repo/demo/seeds/cheap-solve"
+v="$(logdir "cheap-solve.vsolve-03")"
+check "K3 B4c a variant solve runs under SOLVE_CAP_USD (0.25), not SERVE_CAP_USD (0.5)" \
+  test -n "$v" -a -n "$(grep -x "ARC_BUDGET_USD=0.25" "$v/env")" -a "$(awk "p{print;exit} \$0==\"--max-cost\"{p=1}" "$v/argv")" = 0.25
+# K5: a replay sweep started WITH a key: no variant solve sees it
+reset; sweep "ANTHROPIC_API_KEY=$keysent" -- --replay "$t/rp" --out "$t/sw/k5" "${seeds[@]}"
+v="$(logdir "$A.vsolve-02")"
+check "K5 B4c replay variant solve: the caller key is removed (key unset)" test "$rc" = 0 -a -n "$v" -a -n "$(grep -x "key unset" "$v/env")"
+# K6: a zero SOLVE_CAP_USD is refused by the pre-check like a zero SERVE_CAP_USD
+cp -R "$repo/demo/seeds/$A" "$repo/demo/seeds/zero-build"
+perl -pi -e "s/^SOLVE_CAP_USD=.*/SOLVE_CAP_USD=0/" "$repo/demo/seeds/zero-build/caps.env"
+commit zerob
+reset; live --budget 50 "${seeds[@]}" "$repo/demo/seeds/zero-build"
+check "K6 B4b a seed with SOLVE_CAP_USD=0 is exit 2 before any step" test "$rc" = 2 -a ! -e "$t/log"
+git -C "$repo" rm -rqf demo/seeds/zero-build && commit unzerob
+# K7: the calibrate refusal text with an exit other than 1 is a stop
+reset; echo 2 >"$t/ctl/$A.calibrate.rc"; echo "$cal1" >"$t/ctl/$A.calibrate.err"; : >"$t/ctl/$A.calibrate.out"
+live --budget 50 "${seeds[@]}"
+check "K7 B4d a calibrate exit 2 naming the non-separating scores stops (exit 1)" test "$rc" = 1 -a "$(st $B)" = "not run|"
+# K8: --budget 200 is accepted (at most 200)
+reset; sweep -- --replay "$t/rp" --budget 200 --out "$t/sw/k8" "${seeds[@]}"
+check "K8 B4a --budget 200 is accepted" test "$rc" = 0
+# K9: a D66 block without its total line is unparsable: a stop
+reset; echo 1 >"$t/ctl/$A.build.rc"; d66 accepted failed | grep -v "^  total:" >"$t/ctl/$A.build.err"
+live --budget 50 "${seeds[@]}"
+check "K9 B4d a build summary without its total line stops (exit 1)" test "$rc" = 1 -a "$(st $B)" = "not run|"
+# K10: sweep.json is rewritten after every variant solve (B4f): hold seed A's vsolve-03
+reset; : >"$t/ctl/$A.vsolve-03.hold"
+bg_live --budget 50 "${seeds[@]}"
+i=0; while [[ ! -s "$t/held.pid" ]] && ((i < 200)); do sleep 0.1; i=$((i + 1)); done
+sw="$t/sw/$((n + 1))"
+check "K10 B4f sweep.json after variant solve 02, while 03 runs, records it" test "$(st $A)" = "stopped|in progress (variant solves done: 02)"
+touch "$t/ctl/release"; wait "$pid" || true; n=$((n + 1))
 
 echo
 if ((fails)); then echo "$fails failed"; exit 1; fi
