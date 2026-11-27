@@ -9,7 +9,7 @@ secrets, money or `unsafe`: money and secrets (live mode handles the API key's e
 **Reviewers:** tests, codex, security (live-mode refusals, cap and stop paths) (manager's brief)
 **Size:** about 380-450 production lines: `--demo-dir` and the S-golden in `scripts/showcase`
 (~90, the handoff's estimate was "well over ~60"), the sweep runner `scripts/seed-sweep` (~150),
-the summary `scripts/lib/sweep_report.py` (~200). The seed set is data (about 15 × 9 small
+the summary `scripts/lib/sweep_report.py` (~200). The seed set is data (about 15 × 11 small
 files), not production lines, but costs the implementer context: two assignments (Sequencing).
 
 **One-way door:** no (demo data and scripts; the run record keeps `arc-showcase-run` version 1
@@ -31,7 +31,8 @@ paper's Build× and Savings× framing). The sweep observes them; it changes none
 ## Sequencing (two assignments, one PR)
 - **r1 (now):** the seed set (B1) and the summary generator (B5) tested on synthesized sweep
   directories; edits neither `scripts/showcase` nor `scripts/lib/showcase_report.py` (10b2 #245
-  edits both). Ends with a hand-off report after its `gate test` pass and push, no `ready`
+  edits both). B1h's `--check` half and B5c's path (`hit fast` / `hit equivalence`, 10b2's
+  `path_of`) wait for r1a; r1's tests cover the rest. Ends with a hand-off report after its `gate test` pass and push, no `ready`
   marker (round-1 work continues in r1a).
 - **r1a (after #245 merges; the lead says when):** `--demo-dir` and the S-golden in
   `scripts/showcase` (B2, B3), the runner (B4), the cost command (B6), the end-to-end script
@@ -51,7 +52,9 @@ paper's Build× and Savings× framing). The sweep observes them; it changes none
   and durations, simple combinatorics, rates or work, averages, and one small logic or string
   puzzle; at least 3 seeds whose solution has at least 3 named intermediate quantities, so a
   plan of 3 or more functions is the expected shape (as the showcase seed, 10 B2 "≥ 3
-  functions"). The question files hold only the question (they are the bytes the cache sees);
+  functions"). Combinatorics means products and sums of counts (menus, outfits, codes from
+  given counts), never "choose k of n"; the logic or string puzzle has at least two numerals,
+  like every seed, so the `new numbers` and `both` rows are defined. The question files hold only the question (they are the bytes the cache sees);
   `demo/seeds/README.md` lists each seed (one row: name, shape, why ≥ 3 functions if claimed,
   what the `subject` variant changes).
 - [ ] **B1c Question rules** (D68 d; 10 B2's "why this seed" list, applied to every seed and
@@ -96,7 +99,7 @@ paper's Build× and Savings× framing). The sweep observes them; it changes none
   far ($0.40 before M5/11; $0.14-0.16 after) and keeps a full sweep's worst case under the
   approval (B6).
 - [ ] **B1h Checked by a test.** A script test runs every seed through `scripts/showcase`'s
-  input check (B2c) and checks B1a, B1e's kinds and expected codes, B1f's counts and the
+  input check (B2c, r1a) and checks B1a, B1e's kinds and expected codes, B1f's counts and the
   no-overlap rule, B1g's values and B1c's numeral rules that a regular expression can decide
   (shortest form, no `%`, no repeated numeral in a query, no listed number word).
 
@@ -133,9 +136,11 @@ paper's Build× and Savings× framing). The sweep observes them; it changes none
   seed run alone reports no false mismatch.
 - [ ] **B3c Per-step ledger id.** Every paid step of a live run runs with its own `ARC_RUN_ID`,
   unique per step and per run (a resume included), never starting with `live-lite-`, and an
-  inherited `ARC_RUN_ID` never reaches a step (the per-run cap is keyed on the run id: shared
-  ids would let one step's spend refuse the next, `crates/arc-llm/src/budget.rs`). The id is
-  saved in the step directory. A caller may give a prefix (`ARC_SHOWCASE_RUN_ID`, the sweep's
+  inherited `ARC_RUN_ID` never reaches a step. The id is saved in the step directory before the
+  step starts (a killed step's id is still found). The reasons: the sweep attributes ledger
+  lines to its steps by id (B4e), and the per-run cap is keyed on the run id
+  (`crates/arc-llm/src/budget.rs`), so a caller's exported `ARC_RUN_ID` would make every step
+  one guard run whose spend refuses the next. A caller may give a prefix (`ARC_SHOWCASE_RUN_ID`, the sweep's
   per-seed prefix), checked against a fixed character class and length.
 
 ### B4 The sweep runner (`scripts/seed-sweep`)
@@ -162,33 +167,51 @@ paper's Build× and Savings× framing). The sweep observes them; it changes none
   1. **budget:** before a seed, its worst case (B6) is more than the budget minus what the
      sweep has spent (exit 4);
   2. **failed paid step:** a solve (the seed's or a variant's) fails, a serve exits non-zero,
-     the calibrate step fails, any step is refused by the monthly cap, or any step ends by a
-     signal (exit 1).
-  A build that ran to its end and failed is a **result, not a stop**: its stderr's build
-  summary shows the build ended (root validation failed or ended, or the stop rule said stop),
-  or the step was refused by its own per-run cap (`ARC_BUDGET_USD`, the seed's build cap). The
-  seed is recorded as `build failed` with the reason, its serves are not run, and the sweep
-  goes on. Any other build failure stops the sweep as in 2. (Interpretation of the manager's
-  "stop on the first failed paid step": a seed whose build fails is data the sweep exists to
-  collect; an error of the machinery or a money refusal above the seed's cap is not.)
+     any step is refused by the monthly cap, any step ends by a signal, or a build or
+     calibrate failure is not one of the two results below (exit 1).
+  Two failures are **results, not stops**; the seed is recorded with the reason, its serves
+  are not run, and the sweep goes on:
+  - `build failed`: the build exited 1 and either its stderr names a refusal by the **run** cap
+    (the guard's would-exceed error for the run cap, i.e. the seed's `BUILD_CAP_USD`; the exact
+    text cited from `crates/arc-llm/src/budget.rs`), or its D66 build summary is present and
+    parses, no function record is `interrupted`, no attempt's root validation `ended`, and at
+    least one function `failed` or one attempt's root validation `failed`. A missing or
+    unparsable summary, an `interrupted` function or an `ended` root validation without a
+    named run-cap refusal (a monthly cap, a transport error, cancellation) is a stop.
+  - `calibration refused`: `arc calibrate` refused because the scores do not separate the
+    labels (that exit and its stderr line, `crates/arc-cli/src/calibrate.rs`); the summary
+    keeps the lowest `pass` and highest `miss` scores that line names. Any other calibrate
+    failure is a stop. (Calibrate is free, local embedding; a failure other than this one
+    means the machinery is broken.)
+  (Interpretation of the manager's "stop on the first failed paid step", for the manager to
+  confirm: a seed whose build fails on its own judgements or its own cap, or whose dev scores
+  do not separate, is data the sweep exists to collect; an error of the machinery or a money
+  refusal above the seed's cap is not.)
 - [ ] **B4e Spend.** What the sweep has spent is read from the budget guard's ledger (the
   per-user JSONL file `crates/arc-llm/src/budget.rs` writes, at its default location): the sum,
   over the sweep's run ids, of each reservation's settled cost, 0 for a released one, and its
-  estimate for one still open (flagged in the summary). If the ledger cannot be read or holds
-  an invalid line, each finished seed counts at its worst case, the summary says so, and the
-  budget rule uses that figure.
+  estimate for one still open (flagged in the summary). A last line without its newline (a
+  writer mid-append; the ledger is shared with other `arc` processes) is ignored. If the
+  ledger cannot be read or holds another invalid line, each finished seed counts at its worst
+  case, the summary says so, and the budget rule uses that figure. Replay mode reads no ledger
+  (its steps run under a private `HOME` and are free): spend is 0.
 - [ ] **B4f Record.** `SWEEP_DIR/sweep.json` (format `arc-seed-sweep`, version 1): mode, head,
   dirty, budget, seeds in order with each one's state (`done`, `build failed`, `stopped`, `not
   run`), the stop reason if any; rewritten after every seed and every variant solve (as the
   showcase's `run.json`), so a killed sweep leaves a readable record. Exit 0 every seed ran
   (failed builds and mismatches included), 1 a failed paid step, 2 usage or a refused input, 4
   the budget rule.
-- [ ] **B4g Ctrl-C** stops the sweep after killing only the processes it started (by PID), and
-  still writes the record and the summary.
+- [ ] **B4g Ctrl-C** (SIGINT or SIGTERM to the sweep): when the sweep exits, no process it
+  started is still running, the showcase's `arc` children included (never a kill by name or
+  pattern); the seed in flight is `stopped` (not `build failed`, whatever its build summary
+  says), its open reservations count at their estimate, the showcase's run lock is released,
+  and the record and summary are written.
 
 ### B5 The summary (`scripts/lib/sweep_report.py`, written by the runner, also by hand)
 - [ ] **B5a Files.** `scripts/seed-sweep report --out DIR SWEEP_DIR...` (one or more sweeps,
-  e.g. batches) writes `DIR/summary.md` (tables a person reads) and `DIR/summary.json` (the
+  e.g. batches; a seed `done`, `build failed` or `calibration refused` in more than one of them
+  is refused, exit 2, naming it; a `stopped` or `not run` entry yields to the sweep where that
+  seed finished) writes `DIR/summary.md` (tables a person reads) and `DIR/summary.json` (the
   same figures, for the scorecard and later calibration); the runner writes both into
   `SWEEP_DIR` at its end. It reuses `scripts/lib/showcase_report.py`'s checked reader
   (`Record`), `answer_of`, `same_answer` and 10b2's path rule rather than copies; every byte from
@@ -199,22 +222,29 @@ paper's Build× and Savings× framing). The sweep observes them; it changes none
   stdout), and the seed's cost split into solve, build, serves and variant solves.
 - [ ] **B5c Per variant:** kind, outcome (`hit fast`, `hit equivalence`, `fallback <reason>`,
   `error`), IS1 best score, the answer, S's answer, the verdict and the cost. Verdict: on a hit,
-  `correct` (equal to S's answer as `same_answer` decides), `rounding` (both decimals, and the
-  cache's answer rounded to S's number of decimal places equals S's answer), `wrong`
-  (otherwise), or `unknown` (S's answer missing: its solve failed or said `none`); on a
-  fallback, `S` (the answer is S's by construction).
+  `correct` (equal to S's answer as `same_answer` decides), `rounding` (both plain decimals, and
+  the cache's answer rounded to S's number of decimal places equals S's answer), `wrong` (both
+  plain decimals, neither of the above), `unparsed` (not equal and at least one side is not a
+  plain decimal: `$437.50`, `437.5 dollars`, a text answer), or `unknown` (S's answer missing:
+  its solve failed or said `none`); on a fallback, `S` (the answer is S's by construction).
 - [ ] **B5d Totals,** with numerator and denominator for every rate:
+  - **served** variants are those with a serve outcome (hit or fallback); `error` variants and
+    the variants of seeds that were `build failed`, `calibration refused`, `stopped` or `not
+    run` are excluded from every rate and counted beside it;
   - **hit rate:** hits / served variants of the match class (`same`, `new numbers`,
     `reworded`, `both`, `subject`), also per kind (the `subject` row is the "she/he" figure);
-  - **wrong-hit rate:** `wrong` hits / all hits (`rounding` and `unknown` counted beside it);
-    hits on `near miss` or `unrelated` variants listed one by one;
+  - **wrong-hit rate:** `wrong` hits / all hits (`rounding`, `unparsed` and `unknown` counted
+    beside it, `unparsed` ones listed one by one); hits on `near miss` or `unrelated` variants
+    listed one by one;
   - **false-fallback rate:** fallbacks / served match-class variants, with the count per reason;
   - **cost:** total, per build (mean, min, max over builds that ran), per serve (mean for hits
     and for fallbacks), variant solves, and the cost per seed.
 - [ ] **B5e Score distributions** per class (match, near miss, unrelated; and the dev `pass` and
   `miss` rows pooled over seeds): count, min, quartiles, max and the sorted list, plus, per
-  class, how many scores fall below their own seed's calibrated `min_score`. These feed the
-  threshold calibration; the summary proposes no threshold.
+  class, how many scores fall below their own seed's calibrated `min_score`. A `calibration
+  refused` seed contributes its two named scores (lowest `pass`, highest `miss`) to a separate
+  list, not to the dev distributions. These feed the threshold calibration; the summary
+  proposes no threshold.
 - [ ] **B5f Untrusted text.** Answers, function names, reasons and every other string from a
   run reach `summary.md` only after control characters are replaced, Markdown's active
   characters (`|`, `` ` ``, `<`, `>`, `[`, `]`, `*`, `_`, `\`, `#` at a line start) are escaped
@@ -226,11 +256,15 @@ paper's Build× and Savings× framing). The sweep observes them; it changes none
 ### B6 Worst case and expected cost
 - [ ] **B6a** `scripts/seed-sweep cost [SEED_DIR...]` prints, free and without the API key, each
   seed's worst case and the total: **seed worst case = `SOLVE_CAP_USD` + `BUILD_CAP_USD` +
-  `SERVE_COUNT` × `SERVE_CAP_USD` + (`SERVE_COUNT` − 1) × `SOLVE_CAP_USD`** (every serve, then a
-  variant solve for every hit except the `same` variant), rounded up to the cent. The runner's
-  budget rule uses the same function.
+  `SERVE_COUNT` × `SERVE_CAP_USD` + (`SERVE_COUNT` − E) × `SOLVE_CAP_USD`**, where E is the
+  number of variant files byte-equal to `query.txt` (every serve, then a variant solve for every
+  hit except those, B4c), rounded up to the cent. The runner's budget rule uses the same
+  function. **Exception, outside the figure** (as 10's C3): a reply billed with a modifier the
+  request never asks for overshoots that one call's reservation; the guard stops that process
+  after the call, and the sweep stops (B4d 2: that build's failure is not a result).
 - [ ] **B6b The figure for this set** (recorded in the PR and the handoff, computed by B6a on
-  the committed seeds): per seed $0.50 + $2.00 + 7 × $0.50 + 6 × $0.50 = **$9.00**; **15 seeds
+  the committed seeds, each with E = 1): per seed $0.50 + $2.00 + 7 × $0.50 + 6 × $0.50 =
+  **$9.00**; **15 seeds
   $135.00** (12 seeds $108.00). The approval's remaining budget (~$187 after the live-run log's
   $1.08 and before 10c's ≤ $12) covers it; the runner's `--budget` is what holds the sweep to
   whatever the manager passes. **Expected:** per seed about $0.20-0.45 (S's solve $0.005-0.02,
@@ -256,7 +290,11 @@ The sweep parses `arc` output, which carries model text (S's answer, function na
 - `arc solve` stdout: the first `answer ` line; `answer none` is no answer.
 - `arc build` stdout/stderr: `function:` lines and D66's `build summary (D66):` block; tries
   `after <n> tr(y|ies)`, stage `before stage 1 | at stage 1 | at stage 2 round <n>`.
-- `arc calibrate` stdout: `pass|miss <score> <question>` lines and `min_score <f>`.
+- `arc calibrate` stdout: `pass|miss <score> <question>` lines and `min_score <f>`; on exit 1,
+  stderr's non-separating refusal with its two scores (B4d); anything else is a stop.
+- Budget refusals in a step's stderr: the guard's run-cap and monthly-cap would-exceed texts
+  (cited from `budget.rs`); a build stderr matching neither is not a run-cap refusal (B4d's
+  default is a stop).
 - Ledger lines: JSON objects with the fields `budget.rs`'s `Line` writes; kind, run id,
   reservation id and micro-dollar integers checked; any other shape is an invalid ledger (B4e).
 - All of them: decoded as UTF-8 with replacement, then B5f before display.
@@ -273,13 +311,17 @@ told. Each binding test is mutation-confirmed (a hand-made mutant named in the P
   answer; `answer none` stops before the build; `SOLVE_STEP=transcript` refused); per-step
   `ARC_RUN_ID` distinct and an inherited one not passed; answer `-` gives no mismatch line.
 - `seed-sweep.test.sh`: B4b (one bad seed refuses before any step); variant solves only on
-  hits, none for the `same` variant; budget stop before a seed whose worst case exceeds what is
+  hits, none for the `same` variant; `cost` with E = 0 and E = 1; budget stop before a seed whose worst case exceeds what is
   left (spend from stub ledger lines: settled, released, open); unreadable ledger counts at
-  worst case; a build that ended with root validation failed continues, a build refused by the
-  monthly cap stops (exit 1), a serve exit 1 stops; `sweep.json` after each seed; Ctrl-C (a
-  stub that waits, then SIGINT to the sweep) leaves the record and summary and no stub process.
+  worst case, a trailing partial line is ignored; a build with root validation `failed`
+  continues, a build refused by the run cap continues, a build with root validation `ended`
+  and a monthly-cap refusal stops (exit 1), a build with no summary stops, a calibration
+  refused for non-separating scores continues, a serve exit 1 stops; `sweep.json` after each
+  seed; Ctrl-C (a stub `arc`, started by the showcase, that records its PID and waits; SIGINT to
+  the sweep) leaves the record and summary, the seed `stopped`, and no stub process.
 - `sweep-report.test.sh` (r1, synthesized sweep dirs): every B5c verdict (`correct`,
-  `rounding`, `wrong`, `unknown`, `S`), the B5d rates with their denominators, B5e's quartiles
+  `rounding`, `wrong`, `unparsed`, `unknown`, `S`), the excluded-variant counts, two sweeps
+  merged and a seed finished in both refused, the B5d rates with their denominators, B5e's quartiles
   and below-`min_score` counts, B5f escaping (a `|`, a backtick, a newline, a terminal escape
   and a long answer in a function name and an answer), a seed with a malformed file marked
   `unknown`, `cost` arithmetic (B6a) including rounding up to the cent.
@@ -313,4 +355,13 @@ the ledger rather than stdout (`arc solve` prints no cost and a failed build pri
 `spent:` line).
 
 ## Spec review
-(pending)
+`reviewer-spec` on this file at `5f5b5e8c95e75a116d555ab1f52c382a74403782`:
+https://github.com/ofeksp/reasoning-cache/pull/251#issuecomment-7220364813 (0 blockers, 5 major,
+6 minor; all taken). Changed: M1 B4d's build-as-result narrowed to run-cap refusals and
+pipeline judgements (an `ended` root validation or `interrupted` function stops); M2 a
+calibration refused for non-separating scores is a seed result; M3 B6a counts E byte-equal
+variants instead of assuming one; M4 B4g states the no-surviving-`arc` behaviour and the
+in-flight seed's class; M5 an `unparsed` verdict; m1 r1/r1a split of B1h and the path; m2 the
+C3 exception restated; m3 B3c's reasons corrected; m4 combinatorics and puzzle defined; m5
+file count; m6 report merging, rate denominators, partial ledger line, replay reads no ledger.
+B4d's interpretation goes to the manager for confirmation before r1a.
