@@ -26,6 +26,7 @@ import stat
 import sys
 from decimal import ROUND_CEILING, ROUND_HALF_UP, Decimal
 
+sys.dont_write_bytecode = True  # no __pycache__ next to the scripts
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from showcase_report import NUM_RE, Record, Refused, answer_of, open_owned, same_answer, write_new  # noqa: E402
 

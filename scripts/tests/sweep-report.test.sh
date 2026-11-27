@@ -26,6 +26,8 @@ case "$(uname -s)" in Darwin) ledger="$home/Library/Application Support/reasonin
   *) ledger="$home/.local/state/reasoning-cache/ledger.jsonl" ;; esac
 good_ledger="$t/ledger.good"
 cp "$ledger" "$good_ledger"
+complete="$t/ledger.complete" # without the trailing partial line
+sed '$d' "$good_ledger" >"$complete"
 
 # asserts OUT_DIR CHECKS: runs the python CHECKS on OUT_DIR/summary.json (as `s`) and
 # OUT_DIR/summary.md (as `md`); each `check(name, cond)` prints ok/FAIL. CHECKS is python source
@@ -135,7 +137,7 @@ else
 fi
 
 # --- the ledger: invalid line, 64 MiB cap, spend, locations ----------------------------------------
-{ cat "$good_ledger"; printf '\n{"v":1,"ts":"x","kind":"settle"}\n'; } >"$ledger"
+{ cat "$complete"; printf '{"v":1,"ts":"x","kind":"settle"}\n'; } >"$ledger"
 if rep report --out "$t/r4" "$t/fx/a" >"$t/r4.out" 2>&1; then
   asserts "$t/r4" '
 check("B4e an invalid ledger line: costs fall back to what arc reported, the summary says so", s["sweeps"][0]["cost_source"].startswith("reported (ledger unreadable") and seeds["alpha"]["cost"]["serves"] == "0.004900" and seeds["alpha"]["cost"]["build"] == "0.150000")
@@ -155,11 +157,19 @@ if out="$(rep spend sw-alpha-solve 2>&1)"; then fail "a ledger over 64 MiB is re
 elif [[ "$out" == *"ledger unreadable"*"64 MiB"* ]]; then ok "B4e a ledger over 64 MiB is unreadable"
 else fail "B4e over-cap ledger: $out"; fi
 cp "$good_ledger" "$ledger"
-{ cat "$good_ledger"; printf '{"v":1,"ts":"2026-11-27T10:00:00Z","kind":"settle","reservation_id":"r1","run_id":"sw-alpha-solve","role":"S","model":"m","cost_micro_usd":1,"by_model":{"m":1}}\n'; } >"$ledger"
+{ cat "$complete"; printf '{"v":1,"ts":"2026-11-27T10:00:00Z","kind":"settle","reservation_id":"r1","run_id":"sw-alpha-solve","role":"S","model":"m","cost_micro_usd":1,"by_model":{"m":1}}\n'; } >"$ledger"
 if out="$(rep spend sw-alpha-solve 2>&1)"; then fail "a second settle of one reservation is accepted: $out"
 else ok "B4e a settle without an open reservation makes the ledger unreadable"; fi
 cp "$good_ledger" "$ledger"
-paths="$(python3 -I - "$lib" <<'EOF'
+{ cat "$complete"; printf '{"v":1,"ts":"2026-11-27T10:00:00Z","kind":"reserve","reservation_id":"zz","run_id":"q","role":"S","model":"m","estimate_micro_usd":9}\n{"v":1,"ts":"2026-11-27T10:00:00Z","kind":"settle","reservation_id":"zz","run_id":"q","role":"S","model":"m","cost_micro_usd":5,"by_model":{"m":5}}\n'; } >"$ledger"
+out="$(rep spend q 2>&1)" || true
+if [[ "$out" == 'spend $0.000005 open 0 (estimate $0.000000)' ]]; then ok "B4e a consistent settle after the complete ledger is read"
+else fail "B4e consistent settle: $out"; fi
+{ cat "$complete"; printf '{"v":1,"ts":"2026-11-27T10:00:00Z","kind":"reserve","reservation_id":"zz","run_id":"q","role":"S","model":"m","estimate_micro_usd":9}\n{"v":1,"ts":"2026-11-27T10:00:00Z","kind":"settle","reservation_id":"zz","run_id":"q","role":"S","model":"m","cost_micro_usd":5,"by_model":{"m":4}}\n'; } >"$ledger"
+if out="$(rep spend q 2>&1)"; then fail "a settle whose by_model does not sum to its cost is accepted: $out"
+else ok "B4e a settle whose by_model does not sum to its cost makes the ledger unreadable"; fi
+cp "$good_ledger" "$ledger"
+paths="$(python3 -I -B - "$lib" <<'EOF'
 import importlib.util, sys
 spec = importlib.util.spec_from_file_location("sweep_report", sys.argv[1])
 m = importlib.util.module_from_spec(spec)

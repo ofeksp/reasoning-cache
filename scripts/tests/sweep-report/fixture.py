@@ -134,7 +134,7 @@ make_run(a, "beta", "live", "Tom has 3 bags of 4 apples. How many?", [
     (hit("20", "0.4"), 0, "v04", None),
     (hit("12", "0.92"), 0, "v05", (0, "answer 12\n")),
     (fallback("not-equivalent", "0.5", "7"), 0, "v06", None),
-    (hit("3", "0.5"), 0, "v07", (0, "answer 3\n")),
+    (hit("3", "0.45"), 0, "v07", (0, "answer 3\n")),  # exactly min_score: not below
 ], solve=dict(stdout="answer none\n", run_id="sw-beta-solve"),
    build=dict(stdout=OUTCOME.format("$0.120000"), stderr=D66_SMALL, run_id="sw-beta-build"),
    calibrate=dict(stdout="pass 0.8 a\npass 0.7 b\nmiss 0.2 c\nmiss 0.1 d\nmin_score 0.45\n"))
