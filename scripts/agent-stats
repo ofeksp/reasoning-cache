@@ -1,0 +1,606 @@
+#!/usr/bin/env bash
+# Orchestration statistics from local subagent transcripts and GitHub (slice tooling/07; rules:
+# docs/ORCHESTRATION.md, Context budget and Milestone end). Read-only: it writes nothing, calls no
+# model and no paid API, and its only network use is `gh` reads (`gh pr list`, `gh pr view`).
+# It prints numbers, dates, agent ids, PR numbers, valid tokens, transcript paths and fixed labels,
+# never transcript, brief, tool or comment text. See --help for options and definitions.
+# Only bash and python3 (standard library), as scripts/context-budget.
+set -uo pipefail
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "agent-stats: python3 not found" >&2
+  exit 1
+fi
+
+read -r -d '' PY <<'PY'
+import datetime as dt, glob, json, os, re, subprocess, sys
+
+LINE_CAP = 16 * 1024 * 1024  # a transcript line longer than this is an error (spec Bounds)
+META_CAP = 64 * 1024  # bytes of agent-<id>.meta.json read; a larger one counts as absent
+LIST_LIMIT = 1000  # gh pr list --limit; a result this long is refused (A12)
+TOKEN = re.compile(r"r[0-9]+[a-z]?")  # the assignment token pattern (mark-ready, wait-pr)
+ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
+ROLE = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
+DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+FIELDS = ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
+SOURCES = ("codex", "triage", "gate", "spec", "tests", "rust", "security")
+TYPES = ("spec", "tests", "rust", "security")
+LABELS = ("spec", "tests", "rust", "security", "codex", "codex-pre-ready", "other")
+DISPS = ("fix", "dismiss", "defer", "other")
+TRIAGE_HEADER = "| # | Source | Finding | Disposition |"
+# A Bash tool call naming a PR (A4): the first number after these commands.
+PR_CMDS = [re.compile(p) for p in (
+    r"scripts/mark-ready\s+([0-9]+)\b", r"scripts/wait-pr\s+([0-9]+)\b",
+    r"scripts/review-copy\s+([0-9]+)\b", r"scripts/codex-review\s+pr\s+([0-9]+)\b",
+    r"\bgh\s+pr\s+[a-z][a-z-]*\s+([0-9]+)\b")]
+MARK_READY = re.compile(r"scripts/mark-ready\s+[0-9]+\s+(\S+)")
+MARKER = re.compile(r"ready [0-9a-f]{40} (\S+)")
+
+HELP = """usage: scripts/agent-stats --since <YYYY-MM-DD> [--until <YYYY-MM-DD>]
+       scripts/agent-stats --pr <n> [--pr <m> ...]
+       scripts/agent-stats --compare <from>..<to> <from>..<to>
+
+Orchestration statistics from local subagent transcripts and GitHub. Read-only: writes nothing,
+calls no model and no paid API; its only network use is `gh pr list` and `gh pr view`. Output is
+numbers, dates, agent ids, PR numbers, tokens matching ^r[0-9]+[a-z]?$, transcript paths and the
+fixed labels below; never transcript, brief, tool or comment text.
+
+  --since/--until   agents whose first user/assistant record falls in the range, and PRs merged
+                    in it (UTC days, inclusive; --until defaults to today, UTC). One
+                    `gh pr list --state merged --limit 1000`; a result of 1000 PRs is refused
+                    (range too large), never truncated.
+  --pr <n>          those PRs (merged or not) and the agents attributed to them.
+  --compare A B     the totals of two ranges (each <from>..<to>) side by side: a, b, diff = b - a.
+
+Sections (key=value lines; "-" = no data, never 0):
+  per agent         agent role pr peak final turns wall_min mark_ready
+    role: the agentType of agent-<id>.meta.json, else "unknown".
+    pr: the PR its own Bash tool calls name most often in scripts/mark-ready <n>,
+        scripts/wait-pr <n>, scripts/review-copy <n>, scripts/codex-review pr <n> or
+        gh pr <verb> <n> (ties: the lowest number; gh pr create without a number counts nothing).
+    context = input_tokens + cache_read_input_tokens + cache_creation_input_tokens of an
+        assistant record's message.usage (as scripts/context-budget); peak = largest, final =
+        last. turns = distinct assistant message ids. wall_min = first to last user/assistant
+        record timestamp, minutes.
+    mark_ready: <token>@<context> for each scripts/mark-ready <n> <token> call, the context of the
+        assistant turn that made it; a token outside the pattern prints as "?".
+  per PR            pr markers last_marker_to_merge_min gate_s triage_rows_skipped, then one line
+                    per marker: minutes from it to the first report of each source posted after
+                    it and before the next marker.
+    marker: a comment whose whole body is `ready <40-hex sha> <token>`.
+    gate_s: the `total <s>s` of the phase times in the `**gate-pr:**` comment that says PASSED on
+        the merged PR's headRefOid.
+    A comment's source is read from its first line, after stripping leading #, * and spaces,
+    case-insensitively: starts with "codex review" -> codex; "lead triage" -> triage;
+    "gate-pr:" -> gate; else contains reviewer-<type> or <type>-reviewer -> <type>; else starts
+    with an optional round-<n> word, then "<type> review" ("test review" -> tests); <type> is
+    spec, tests, rust or security. Other comments are ignored.
+  per finding source  source raised only fix dismiss defer other, from the PRs' "Lead triage"
+                    comments: tables whose header row is exactly
+                    | # | Source | Finding | Disposition |
+    The Source cell is split on commas outside parentheses; each part: starts with
+    "codex (pre-ready)" -> codex-pre-ready, else its first word if spec, tests, rust, security or
+    codex, else other. Labels are de-duplicated per row; only = the row has one label. The
+    disposition is the first word of its cell without * and _: fix*, dismiss*/reject*, defer*,
+    else other. A row with other than 4 cells is skipped and counted (skipped_rows, stderr).
+  totals per role   per role and for all: agents, median/p75/max peak, median turns and wall_min;
+                    over the PRs: median markers, median and p75 last_marker_to_merge_min, median
+                    gate_s, median marker-to-report minutes per source. Median and p75 interpolate
+                    linearly between the sorted values (p75 at position 0.75 * (n - 1)).
+
+Transcripts: $CLAUDE_CONFIG_DIR/projects/<dir>/*/subagents/agent-<id>.jsonl (CLAUDE_CONFIG_DIR
+defaults to ~/.claude), for every <dir> equal to the main checkout's key (its path with every
+character other than an ASCII letter or digit replaced by '-', as Claude Code names project
+dirs) or starting with that key followed by "--claude-worktrees-". ARC_STATS_PROJECTS, a
+colon-separated list of project directories, replaces that set.
+Transcripts are streamed line by line. Format drift exits non-zero before any table, naming the
+transcript, line and field: a usage record missing one of the three token fields, a user or
+assistant record without a parseable timestamp, a line that is not JSON or is over 16 MiB. A
+transcript's last line that is not JSON (still being written) is skipped with a warning. A gh
+failure exits non-zero naming the PR. Exit codes: 0 done, 1 error, 64 usage.
+"""
+
+
+class Fail(Exception):
+    pass
+
+
+class Usage(Exception):
+    pass
+
+
+# ---------------------------------------------------------------- transcripts
+def project_key(path):
+    """The Claude Code project dir name of a checkout path (scripts/context-budget's rule)."""
+    return "".join(c if re.fullmatch(r"[A-Za-z0-9]", c) else "-" * (2 if ord(c) > 0xFFFF else 1) for c in path)
+
+
+def project_dirs():
+    env = os.environ.get("ARC_STATS_PROJECTS")
+    if env:
+        return [d for d in env.split(":") if d]
+    try:
+        common = subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                                capture_output=True, text=True, check=True).stdout.strip()
+    except (OSError, subprocess.CalledProcessError):
+        raise Fail("not in a git checkout (or set ARC_STATS_PROJECTS)")
+    key = project_key(os.path.dirname(os.path.realpath(common)))
+    base = os.path.join(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(os.path.expanduser("~"), ".claude"), "projects")
+    try:
+        names = sorted(os.listdir(base))
+    except OSError:
+        return []
+    return [os.path.join(base, n) for n in names if n == key or n.startswith(key + "--claude-worktrees-")]
+
+
+def transcripts():
+    out = []
+    for d in project_dirs():
+        out.extend(glob.glob(os.path.join(glob.escape(d), "*", "subagents", "agent-*.jsonl")))
+    return sorted(set(out))
+
+
+def role_of(path):
+    try:
+        with open(path[: -len(".jsonl")] + ".meta.json", "rb") as f:
+            raw = f.read(META_CAP + 1)
+        m = json.loads(raw) if len(raw) <= META_CAP else {}
+    except (OSError, ValueError, RecursionError):
+        return "unknown"
+    r = m.get("agentType") if isinstance(m, dict) else None
+    return r if isinstance(r, str) and ROLE.fullmatch(r) else "unknown"
+
+
+def parse_ts(v):
+    if not isinstance(v, str):
+        return None
+    try:
+        t = dt.datetime.fromisoformat(v[:-1] + "+00:00" if v.endswith("Z") else v)
+    except ValueError:
+        return None
+    return t if t.tzinfo else t.replace(tzinfo=dt.timezone.utc)
+
+
+def lines_of(path):
+    """(number, bytes, is_last) for each line, streamed with one line of look-ahead."""
+    with open(path, "rb") as f:
+        prev, n = None, 0
+        while True:
+            line = f.readline(LINE_CAP + 1)
+            if len(line) > LINE_CAP:
+                raise Fail("%s: line %d: longer than 16 MiB (not read further)" % (path, n + 1))
+            if not line:
+                break
+            if prev is not None:
+                yield n, prev, False
+            prev, n = line, n + 1
+        if prev is not None:
+            yield n, prev, True
+
+
+def agent(path, warnings):
+    base = os.path.basename(path)
+    aid = base[len("agent-"): -len(".jsonl")]
+    a = {"id": aid if ID.fullmatch(aid) else "?", "role": role_of(path), "path": path, "first": None,
+         "last": None, "peak": None, "final": None, "ids": set(), "prs": {}, "marks": []}
+    try:
+        for n, raw, last in lines_of(path):
+            if not raw.strip():
+                continue
+            try:
+                r = json.loads(raw)
+            except (ValueError, RecursionError):
+                if last and not raw.endswith(b"\n"):
+                    warnings.append(path)
+                    continue
+                raise Fail("%s: line %d: not JSON" % (path, n))
+            if not isinstance(r, dict) or r.get("type") not in ("user", "assistant"):
+                continue
+            t = parse_ts(r.get("timestamp"))
+            if t is None:
+                raise Fail("%s: line %d: missing or unparseable field timestamp" % (path, n))
+            a["first"] = t if a["first"] is None else min(a["first"], t)
+            a["last"] = t if a["last"] is None else max(a["last"], t)
+            if r["type"] != "assistant":
+                continue
+            msg = r.get("message") if isinstance(r.get("message"), dict) else {}
+            if isinstance(msg.get("id"), str):
+                a["ids"].add(msg["id"])
+            ctx = None
+            u = msg.get("usage")
+            if isinstance(u, dict):
+                for k in FIELDS:
+                    v = u.get(k)
+                    if isinstance(v, bool) or not isinstance(v, int):
+                        raise Fail("%s: line %d: usage lacks field %s" % (path, n, k))
+                ctx = sum(u[k] for k in FIELDS)
+                a["peak"] = ctx if a["peak"] is None else max(a["peak"], ctx)
+                a["final"] = ctx
+            content = msg.get("content")
+            for c in content if isinstance(content, list) else []:
+                if not (isinstance(c, dict) and c.get("type") == "tool_use" and c.get("name") == "Bash"):
+                    continue
+                cmd = c.get("input", {}).get("command") if isinstance(c.get("input"), dict) else None
+                if not isinstance(cmd, str):
+                    continue
+                for rx in PR_CMDS:
+                    for m in rx.finditer(cmd):
+                        p = int(m.group(1))
+                        a["prs"][p] = a["prs"].get(p, 0) + 1
+                for m in MARK_READY.finditer(cmd):
+                    tok = m.group(1)
+                    a["marks"].append((tok if TOKEN.fullmatch(tok) else "?", ctx))
+    except OSError as e:
+        raise Fail("cannot read transcript %s: %s" % (path, e.strerror))
+    a["pr"] = min(a["prs"], key=lambda p: (-a["prs"][p], p)) if a["prs"] else None
+    return a
+
+
+def load_agents():
+    warnings, out = [], []
+    for p in transcripts():
+        a = agent(p, warnings)
+        if a["first"] is not None:
+            out.append(a)
+    for p in warnings:
+        sys.stderr.write("agent-stats: warning: incomplete last line skipped in %s\n" % p)
+    return out
+
+
+# ---------------------------------------------------------------- GitHub
+def gh(args, what):
+    try:
+        r = subprocess.run(["gh"] + args, capture_output=True, text=True)
+    except OSError:
+        raise Fail("gh not found (%s)" % what)
+    if r.returncode != 0:
+        raise Fail("gh failed (%s)" % what)  # gh's own message is not printed: it can echo text
+    try:
+        return json.loads(r.stdout)
+    except ValueError:
+        raise Fail("gh returned no JSON (%s)" % what)
+
+
+def merged_in(since, until):
+    rows = gh(["pr", "list", "--state", "merged", "--limit", str(LIST_LIMIT),
+               "--search", "merged:%s..%s" % (since, until), "--json", "number,mergedAt"],
+              "gh pr list for %s..%s" % (since, until))
+    if not isinstance(rows, list):
+        raise Fail("gh pr list returned no list")
+    if len(rows) >= LIST_LIMIT:
+        raise Fail("range %s..%s too large: gh pr list reached its limit of %d PRs" % (since, until, LIST_LIMIT))
+    out = []
+    for r in rows:
+        t = parse_ts(r.get("mergedAt")) if isinstance(r, dict) else None
+        if t and isinstance(r.get("number"), int) and since <= t.date() <= until:
+            out.append(r["number"])
+    return sorted(set(out))
+
+
+def source(body):
+    first = body.split("\n", 1)[0]
+    s = re.sub(r"^[#* ]+", "", first).lower()
+    if s.startswith("codex review"):
+        return "codex"
+    if s.startswith("lead triage"):
+        return "triage"
+    if s.startswith("gate-pr:"):
+        return "gate"
+    m = re.search(r"reviewer-(spec|tests|rust|security)\b|\b(spec|tests|rust|security)-reviewer", s)
+    if m:
+        return m.group(1) or m.group(2)
+    m = re.match(r"(?:round-[0-9]+\s+)?(spec|tests?|rust|security) review", s)
+    if m:
+        return "tests" if m.group(1) == "test" else m.group(1)
+    return None
+
+
+def cells(row):
+    """The cells of a Markdown table row (split on unescaped |), or None if it is not a row."""
+    row = row.strip()
+    if not row.startswith("|"):
+        return None
+    parts = re.split(r"(?<!\\)\|", row[1:-1] if row.endswith("|") and len(row) > 1 else row[1:])
+    return [p.strip() for p in parts]
+
+
+def label(part):
+    p = part.strip().lower()
+    if p.startswith("codex (pre-ready)"):
+        return "codex-pre-ready"
+    m = re.match(r"[*_`]*([a-z]+)", p)
+    return m.group(1) if m and m.group(1) in ("spec", "tests", "rust", "security", "codex") else "other"
+
+
+def split_sources(cell):
+    parts, depth, cur = [], 0, ""
+    for ch in cell:
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth = max(0, depth - 1)
+        if ch == "," and depth == 0:
+            parts.append(cur); cur = ""
+        else:
+            cur += ch
+    parts.append(cur)
+    return [p for p in parts if p.strip()]
+
+
+def disposition(cell):
+    m = re.match(r"\s*([a-z]+)", re.sub(r"[*_]", "", cell).lower())
+    w = m.group(1) if m else ""
+    if w.startswith("fix"):
+        return "fix"
+    if w.startswith("dismiss") or w.startswith("reject"):
+        return "dismiss"
+    if w.startswith("defer"):
+        return "defer"
+    return "other"
+
+
+def triage_rows(body):
+    """(rows, skipped): the [labels, disposition] of each data row of the body's triage tables."""
+    rows, skipped, on = [], 0, False
+    for line in body.split("\n"):
+        if line.strip() == TRIAGE_HEADER:
+            on = True
+            continue
+        if not on:
+            continue
+        c = cells(line)
+        if c is None:
+            on = False
+            continue
+        if all(re.fullmatch(r":?-+:?", x) for x in c):
+            continue
+        if len(c) != 4:
+            skipped += 1
+            continue
+        rows.append((sorted({label(p) for p in split_sources(c[1])}), disposition(c[3])))
+    return rows, skipped
+
+
+def pr_stats(n):
+    v = gh(["pr", "view", str(n), "--json", "number,state,mergedAt,headRefOid,comments"], "PR #%d" % n)
+    if not isinstance(v, dict):
+        raise Fail("gh returned no PR object (PR #%d)" % n)
+    comments = []
+    for c in v.get("comments") or []:
+        t = parse_ts(c.get("createdAt")) if isinstance(c, dict) else None
+        if t is None or not isinstance(c.get("body"), str):
+            raise Fail("gh returned a comment without createdAt or body (PR #%d)" % n)
+        comments.append((t, c["body"]))
+    comments.sort(key=lambda x: x[0])
+    merged = parse_ts(v.get("mergedAt")) if v.get("state") == "MERGED" else None
+    head = v.get("headRefOid") if isinstance(v.get("headRefOid"), str) else None
+    markers = []
+    for t, b in comments:
+        m = MARKER.fullmatch(b.strip())
+        if m:
+            markers.append((t, m.group(1) if TOKEN.fullmatch(m.group(1)) else "?"))
+    per_marker = []
+    for i, (t, tok) in enumerate(markers):
+        end = markers[i + 1][0] if i + 1 < len(markers) else None
+        first = {}
+        for ct, b in comments:
+            if ct <= t or (end is not None and ct >= end):
+                continue
+            s = source(b)
+            if s and s not in first:
+                first[s] = (ct - t).total_seconds() / 60
+        per_marker.append((tok, first))
+    gate = None
+    rows, skipped = [], 0
+    for ct, b in comments:
+        s = source(b)
+        if s == "gate" and merged and head:
+            fl = b.split("\n", 1)[0]
+            m = re.search(r"total ([0-9]+(?:\.[0-9]+)?)s", b)
+            if "PASSED" in fl and head in fl and m:
+                gate = float(m.group(1))
+        elif s == "triage":
+            r, k = triage_rows(b)
+            rows += r
+            skipped += k
+    if skipped:
+        sys.stderr.write("agent-stats: PR #%d: %d triage table row(s) skipped (wrong number of cells)\n" % (n, skipped))
+    return {"n": n, "markers": per_marker,
+            "to_merge": (merged - markers[-1][0]).total_seconds() / 60 if merged and markers else None,
+            "gate": gate, "rows": rows, "skipped": skipped}
+
+
+# ---------------------------------------------------------------- statistics and output
+def q(vals, p):
+    vals = sorted(v for v in vals if v is not None)
+    if not vals:
+        return None
+    pos = p * (len(vals) - 1)
+    lo = int(pos)
+    hi = min(lo + 1, len(vals) - 1)
+    return vals[lo] + (vals[hi] - vals[lo]) * (pos - lo)
+
+
+def num(x):
+    if x is None:
+        return "-"
+    return "%d" % x if float(x).is_integer() else "%.1f" % x
+
+
+def mins(x):
+    return "-" if x is None else "%.1f" % x
+
+
+def wall(a):
+    return (a["last"] - a["first"]).total_seconds() / 60
+
+
+def totals(agents, prs):
+    """[(key, value, kind)]: kind 'n' (count/token), 'm' (minutes or seconds, one decimal)."""
+    out = []
+    roles = sorted({a["role"] for a in agents})
+    for role in roles + ["all"]:
+        g = [a for a in agents if role == "all" or a["role"] == role]
+        pk = [a["peak"] for a in g]
+        out += [("role.%s.agents" % role, len(g), "n"), ("role.%s.peak_median" % role, q(pk, .5), "n"),
+                ("role.%s.peak_p75" % role, q(pk, .75), "n"),
+                ("role.%s.peak_max" % role, max([p for p in pk if p is not None], default=None), "n"),
+                ("role.%s.turns_median" % role, q([len(a["ids"]) for a in g], .5), "n"),
+                ("role.%s.wall_min_median" % role, q([wall(a) for a in g], .5), "m")]
+    tm = [p["to_merge"] for p in prs]
+    out += [("pr.prs", len(prs), "n"), ("pr.markers_median", q([len(p["markers"]) for p in prs], .5), "n"),
+            ("pr.last_marker_to_merge_min_median", q(tm, .5), "m"),
+            ("pr.last_marker_to_merge_min_p75", q(tm, .75), "m"),
+            ("pr.gate_s_median", q([p["gate"] for p in prs], .5), "m")]
+    for s in SOURCES:
+        out.append(("pr.marker_to_report_min_median.%s" % s,
+                    q([f.get(s) for p in prs for _, f in p["markers"]], .5), "m"))
+    return out
+
+
+def fmt(v, kind):
+    return num(v) if kind == "n" else mins(v)
+
+
+def print_report(agents, prs):
+    agents = sorted(agents, key=lambda a: (a["first"], a["id"]))
+    print("== per agent ==")
+    for a in agents:
+        marks = ",".join("%s@%s" % (t, num(c)) for t, c in a["marks"]) or "-"
+        print("agent=%s role=%s pr=%s peak=%s final=%s turns=%d wall_min=%s mark_ready=%s" % (
+            a["id"], a["role"], a["pr"] if a["pr"] is not None else "-", num(a["peak"]), num(a["final"]),
+            len(a["ids"]), mins(wall(a)), marks))
+    print("== per PR ==")
+    for p in prs:
+        print("pr=%d markers=%d last_marker_to_merge_min=%s gate_s=%s triage_rows_skipped=%d" % (
+            p["n"], len(p["markers"]), mins(p["to_merge"]), mins(p["gate"]), p["skipped"]))
+        for i, (tok, first) in enumerate(p["markers"], 1):
+            print("pr=%d marker=%d token=%s %s" % (p["n"], i, tok, " ".join("%s=%s" % (s, mins(first.get(s))) for s in SOURCES)))
+    print("== per finding source ==")
+    for lab in LABELS:
+        raised = only = 0
+        d = dict.fromkeys(DISPS, 0)
+        for p in prs:
+            for labels, disp in p["rows"]:
+                if lab in labels:
+                    raised += 1
+                    only += len(labels) == 1
+                    d[disp] += 1
+        if raised:
+            print("source=%s raised=%d only=%d %s" % (lab, raised, only, " ".join("%s=%d" % (k, d[k]) for k in DISPS)))
+    for p in prs:
+        if p["skipped"]:
+            print("skipped_rows pr=%d count=%d" % (p["n"], p["skipped"]))
+    print("== totals per role ==")
+    t = {k: (v, kind) for k, v, kind in totals(agents, prs)}
+    for role in sorted({a["role"] for a in agents}) + ["all"]:
+        print("role=%s %s" % (role, " ".join("%s=%s" % (s, fmt(*t["role.%s.%s" % (role, s)])) for s in (
+            "agents", "peak_median", "peak_p75", "peak_max", "turns_median", "wall_min_median"))))
+    print("prs=%s %s" % (fmt(*t["pr.prs"]), " ".join("%s=%s" % (s, fmt(*t["pr." + s])) for s in (
+        "markers_median", "last_marker_to_merge_min_median", "last_marker_to_merge_min_p75", "gate_s_median"))))
+    print("marker_to_report_min_median %s" % " ".join(
+        "%s=%s" % (s, fmt(*t["pr.marker_to_report_min_median." + s])) for s in SOURCES))
+
+
+def print_compare(ta, tb):
+    a = {k: (v, kind) for k, v, kind in ta}
+    b = {k: (v, kind) for k, v, kind in tb}
+    keys = [k for k, _, _ in ta] + [k for k, _, _ in tb if k not in a]
+    # A role present in only one range: its count is 0 in the other, its statistics "-".
+    def get(d, k, kind):
+        return d.get(k, (0 if k.endswith(".agents") else None, kind))
+    print("== compare ==")
+    for k in sorted(keys, key=lambda k: (not k.startswith("role."), k.startswith("role.all."), k)):
+        kind = (a.get(k) or b.get(k))[1]
+        va, vb = get(a, k, kind)[0], get(b, k, kind)[0]
+        diff = None if va is None or vb is None else vb - va
+        print("%s a=%s b=%s diff=%s" % (k, fmt(va, kind), fmt(vb, kind), fmt(diff, kind)))
+
+
+# ---------------------------------------------------------------- CLI
+def day(s):
+    if not DATE.fullmatch(s or ""):
+        raise Usage("not a date (YYYY-MM-DD): %r" % s)
+    try:
+        return dt.date.fromisoformat(s)
+    except ValueError:
+        raise Usage("not a date (YYYY-MM-DD): %r" % s)
+
+
+def span(s):
+    a, sep, b = s.partition("..")
+    if not sep:
+        raise Usage("not a range <from>..<to>: %r" % s)
+    lo, hi = day(a), day(b)
+    if lo > hi:
+        raise Usage("range starts after it ends: %r" % s)
+    return lo, hi
+
+
+def in_range(a, lo, hi):
+    return lo <= a["first"].astimezone(dt.timezone.utc).date() <= hi
+
+
+def parse(args):
+    since = until = None
+    prs, compare = [], None
+    i = 0
+    while i < len(args):
+        o = args[i]
+        if o in ("--since", "--until", "--pr") and i + 1 < len(args):
+            v = args[i + 1]
+            if o == "--since":
+                since = day(v)
+            elif o == "--until":
+                until = day(v)
+            else:
+                if not re.fullmatch(r"[0-9]{1,9}", v):
+                    raise Usage("--pr needs a PR number: %r" % v)
+                prs.append(int(v))
+            i += 2
+        elif o == "--compare" and i + 2 < len(args):
+            compare = (span(args[i + 1]), span(args[i + 2]))
+            i += 3
+        else:
+            raise Usage("unknown or incomplete argument %r (see --help)" % o)
+    modes = (since is not None or until is not None) + bool(prs) + (compare is not None)
+    if modes != 1 or (until is not None and since is None):
+        raise Usage("give exactly one of --since [--until], --pr, --compare (see --help)")
+    if since is not None:
+        until = until or dt.datetime.now(dt.timezone.utc).date()
+        if since > until:
+            raise Usage("--since is after --until")
+    return since, until, sorted(set(prs)), compare
+
+
+def main(args):
+    if args in (["-h"], ["--help"]):
+        sys.stdout.write(HELP)
+        return 0
+    try:
+        since, until, prs, compare = parse(args)
+    except Usage as e:
+        sys.stderr.write("agent-stats: %s\n" % e)
+        return 64
+    try:
+        agents = load_agents()
+        if compare:
+            out = []
+            for lo, hi in compare:
+                nums = merged_in(lo, hi)
+                out.append(totals([a for a in agents if in_range(a, lo, hi)], [pr_stats(n) for n in nums]))
+            print_compare(*out)
+        elif prs:
+            print_report([a for a in agents if a["pr"] in prs], [pr_stats(n) for n in prs])
+        else:
+            nums = merged_in(since, until)
+            print_report([a for a in agents if in_range(a, since, until)], [pr_stats(n) for n in nums])
+    except Fail as e:
+        sys.stderr.write("agent-stats: %s\n" % e)
+        return 1
+    return 0
+
+
+sys.exit(main(sys.argv[1:]))
+PY
+
+exec python3 -I -c "$PY" "$@"
