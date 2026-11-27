@@ -79,8 +79,9 @@ read_caps() { # $1: caps.env; sets the seven values or exits 2
   done <"$1"
   ((n == 7)) || die 2 "caps.env: expected the seven keys, got $n"
 }
-check_variants() { # $1: inputs dir
+check_variants() { # $1: inputs dir; sets variants ("id<TAB>file" per validated row, in order)
   local id file kind exp path ans why ids=" " n=0 first=1
+  variants=()
   while IFS=$'\t' read -r id file kind exp path ans why || [[ -n "$id" ]]; do
     if ((first)); then
       [[ "$id $file $kind $exp $path $ans $why" == "id file kind expected path answer why" ]] ||
@@ -93,6 +94,7 @@ check_variants() { # $1: inputs dir
       die 2 "variants.tsv: row $id names no question file"
     [[ "$exp" =~ ^(hit|fallback\ reason=[a-z-]+)$ ]] || die 2 "variants.tsv: row $id has a bad expected code"
     ids="$ids$id " n=$((n + 1))
+    variants+=("$id"$'\t'"$file")
   done <"$1/variants.tsv"
   ((n == SERVE_COUNT)) || die 2 "variants.tsv has $n rows; caps.env's SERVE_COUNT is $SERVE_COUNT"
 }
@@ -100,7 +102,7 @@ src="$repo/demo/showcase"
 [[ -n "$serves_only" ]] && src="$(abspath "$serves_only")/inputs"
 read_caps "$src/caps.env"
 check_variants "$src"
-build_cap="${ARC_SHOWCASE_BUILD_CAP:-$BUILD_CAP_USD}"
+build_cap="${ARC_SHOWCASE_BUILD_CAP-$BUILD_CAP_USD}" # set but empty is refused, not defaulted
 [[ "$build_cap" =~ ^[0-9]+(\.[0-9]{1,6})?$ ]] &&
   awk -v a="$build_cap" -v b="$BUILD_CAP_USD" 'BEGIN { exit !(a > 0 && a <= b) }' ||
   die 2 "ARC_SHOWCASE_BUILD_CAP must be a dollar amount above 0 and at most $BUILD_CAP_USD"
@@ -108,7 +110,11 @@ solve=1
 [[ "$SOLVE_STEP" == transcript || -n "$transcript" || -n "$serves_only" ]] && solve=0
 [[ "$SOLVE_STEP" == transcript && -z "$transcript" && -z "$serves_only" ]] &&
   die 2 "caps.env says SOLVE_STEP=transcript: --transcript FILE is required"
-[[ -n "$transcript" && ! -f "$transcript" ]] && die 2 "--transcript: no file $transcript"
+small_file() { # PATH MAX: a regular file (no symlink) of at most MAX bytes
+  [[ -f "$1" && ! -L "$1" ]] && (($(wc -c <"$1") <= $2))
+}
+[[ -z "$transcript" ]] || small_file "$transcript" 131072 ||
+  die 2 "--transcript: not a regular file of at most 128 KiB: $transcript"
 
 # --- live refusals (exit 2, nothing run) ------------------------------------------------------
 if [[ "$mode" == live ]]; then
@@ -124,7 +130,7 @@ if [[ "$mode" == live ]]; then
     [[ -n "$out" ]] || die 2 "live mode needs --out naming a new directory"
     [[ -e "$out" || -L "$out" ]] && die 2 "--out exists: $out"
   fi
-  "$arc" calibrate --help >/dev/null 2>&1 || die 2 "live mode needs \`arc calibrate\` (10b2)"
+  env -u ANTHROPIC_API_KEY "$arc" calibrate --help >/dev/null 2>&1 || die 2 "live mode needs \`arc calibrate\` (10b2)"
 else
   replay="$(abspath "${replay:-crates/arc-cli/tests/fixtures/mvp}")"
   [[ -d "$replay" ]] || die 2 "no replay directory: $replay"
@@ -137,25 +143,39 @@ if [[ -n "$serves_only" ]]; then
   listed="$(py steps "$run")" || exit 1
   steps=()
   for s in $listed; do steps+=("$s"); done # names match the step pattern: no spaces
+  old="$(py meta "$run")" || exit 1 # mode head dirty of the run being resumed
+  [[ "${old%% *}" == "$mode" ]] || die 2 "--serves-only: $run is a ${old%% *} run; resume it in that mode"
 else
   out="$(abspath "${out:-runs/showcase-$(date -u +%Y%m%dT%H%M%SZ)}")"
   [[ -e "$out" || -L "$out" ]] && die 2 "--out exists: $out"
   mkdir -p "$(dirname "$out")" && mkdir "$out" && run="$(cd "$out" && pwd -P)"
   mkdir "$run/steps" "$run/home"
-  cp -R "$repo/demo/showcase" "$run/inputs"
+  mkdir -p "$run/inputs/variants" # the snapshot: the named inputs only, never the whole folder
+  for f in caps.env query.txt golden.txt variants.tsv dev.tsv; do
+    small_file "$src/$f" 65536 || die 2 "demo/showcase/$f: not a regular file of at most 64 KiB"
+    cp "$src/$f" "$run/inputs/$f"
+  done
+  for v in "${variants[@]}"; do
+    small_file "$src/${v#*$'\t'}" 32768 || die 2 "demo/showcase/${v#*$'\t'}: not a regular file of at most 32 KiB"
+    cp "$src/${v#*$'\t'}" "$run/inputs/${v#*$'\t'}"
+  done
   read_caps "$run/inputs/caps.env" && check_variants "$run/inputs" # the run uses the snapshot
   steps=()
 fi
 in="$run/inputs"
-head="$(git -C "$repo" rev-parse HEAD 2>/dev/null || echo unknown)"
-dirty=false
-[[ -n "$(git -C "$repo" status --porcelain 2>/dev/null)" ]] && dirty=true
+if [[ -n "$serves_only" ]]; then # the record keeps the build's provenance
+  read -r _ head dirty <<<"$old"
+else
+  head="$(git -C "$repo" rev-parse HEAD 2>/dev/null || echo unknown)"
+  dirty=false
+  [[ -n "$(git -C "$repo" status --porcelain 2>/dev/null)" ]] && dirty=true
+fi
 record() { py record "$run" "$mode" "$head" "$dirty" "${replay:--}" ${steps[@]+"${steps[@]}"}; }
 
 # --- live preflight (exit 1, nothing sent) ----------------------------------------------------
-preflight() {
-  local g rt img f
-  "$arc" --help >/dev/null 2>&1 || die 1 "preflight: $arc does not run"
+preflight() { # no preflight command sees the key
+  local g rt img label have f tmp ctx
+  env -u ANTHROPIC_API_KEY "$arc" --help >/dev/null 2>&1 || die 1 "preflight: $arc does not run"
   g="${ARC_GEMMA_DIR:-models/embeddinggemma-300m}"
   for f in model.safetensors tokenizer.json dense1.safetensors dense2.safetensors config.json \
     pooling.json dense1.json dense2.json; do
@@ -163,17 +183,19 @@ preflight() {
   done
   rt="${ARC_CONTAINER_RUNTIME:-$(command -v docker || command -v podman || true)}"
   [[ -n "$rt" ]] || die 1 "preflight: no container runtime (docker or podman)"
-  "$arc" container-context "$run/preflight-context" >"$run/preflight.out" 2>/dev/null ||
-    die 1 "preflight: arc container-context failed"
-  img="$(sed -n 's/^image //p' "$run/preflight.out")"
-  rm -rf "$run/preflight-context" "$run/preflight.out"
-  [[ -n "$img" ]] && "$rt" image inspect "$img" >/dev/null 2>&1 ||
-    die 1 "preflight: the build image is missing (scripts/container-image)"
+  tmp="$(mktemp -d)"
+  ctx="$(env -u ANTHROPIC_API_KEY "$arc" container-context "$tmp/context" 2>/dev/null)" || ctx=""
+  rm -rf "$tmp"
+  img="$(sed -n 's/^image //p' <<<"$ctx")" label="$(sed -n 's/^label //p' <<<"$ctx")"
+  [[ -n "$img" && -n "$label" ]] || die 1 "preflight: arc container-context printed no image and label"
+  have="$(env -u ANTHROPIC_API_KEY "$rt" image inspect --format '{{index .Config.Labels "org.reasoning-cache.inputs"}}' \
+    "$img" 2>/dev/null)" || have=""
+  [[ "$have" == "$label" ]] || die 1 "preflight: the build image is missing or stale (scripts/container-image)"
   for f in query.txt golden.txt dev.tsv variants.tsv; do [[ -r "$in/$f" ]] || die 1 "preflight: cannot read $f"; done
   perl -e '@s = stat shift; exit(@s && $s[4] == $< && !($s[2] & 022) ? 0 : 1)' "$(dirname "$run")" ||
     die 1 "preflight: $(dirname "$run") is not yours or is group or world writable"
   if [[ "$SERVE_RECORD" == fixtures ]]; then
-    "$arc" serve --help 2>/dev/null | grep -q -- --record-fixtures ||
+    env -u ANTHROPIC_API_KEY "$arc" serve --help 2>/dev/null | grep -q -- --record-fixtures ||
       die 1 "preflight: SERVE_RECORD=fixtures needs \`arc serve --record-fixtures\` (B7)"
   fi
 }
@@ -182,7 +204,7 @@ if [[ "$mode" == live ]]; then
   bound="$(awk -v s="$SOLVE_CAP_USD" -v b="$build_cap" -v n="$SERVE_COUNT" -v c="$SERVE_CAP_USD" \
     -v so="$solve" -v bo="$([[ -n $serves_only ]] && echo 0 || echo 1)" \
     -v sk="$([[ $SERVE_RECORD == skip ]] && echo 1 || echo 0)" \
-    'BEGIN { printf "%.2f", (so ? s : 0) + (bo ? b : 0) + (sk ? 0 : n * c) }')"
+    'BEGIN { x = ((so ? s : 0) + (bo ? b : 0) + (sk ? 0 : n * c)) * 1000000; k = int(x / 10000); if (k * 10000 < x - 0.5) k++; printf "%.2f", k / 100 }')" # up to the cent
   echo "showcase: live run, hard bound \$$bound (caps.env, SOLVE_STEP=$SOLVE_STEP, SERVE_RECORD=$SERVE_RECORD)"
 fi
 
@@ -197,8 +219,7 @@ run_step() {
   while [[ "$1" != -- ]]; do envs+=("$1"); shift; done
   shift
   dir="$run/steps/$(printf '%02d' $((${#steps[@]} + 1)))-$name"
-  mkdir "$dir"
-  printf '%s\n' "$@" >"$dir/argv"
+  mkdir "$dir" && printf '%s\n' "$@" >"$dir/argv" || die 1 "cannot write the step record $dir"
   if [[ "$mode" == replay ]]; then
     envs+=("HOME=$run/home" "XDG_STATE_HOME=$run/home/.local/state" "XDG_DATA_HOME=$run/home/.local/share"
       "RUSTUP_HOME=$rustup_home" "CARGO_HOME=$cargo_home")
@@ -206,10 +227,9 @@ run_step() {
   fi
   t0="$(now_ms)"
   env "${unset[@]}" ${envs[@]+"${envs[@]}"} "$@" >"$dir/stdout" 2>"$dir/stderr" </dev/null || rc=$?
-  echo $(($(now_ms) - t0)) >"$dir/ms"
-  if ((rc > 128)); then echo "signal $((rc - 128))" >"$dir/status"; else echo "$rc" >"$dir/status"; fi
+  echo $(($(now_ms) - t0)) >"$dir/ms" && echo "$rc" >"$dir/status" || die 1 "cannot write the step record $dir"
   steps+=("${dir##*/}")
-  record
+  record || die 1 "cannot write $run/run.json" # stops the run: no paid step without its record
   ((rc == 0)) || { failed=1; echo "showcase: step ${dir##*/} exited $rc" >&2; }
   return "$rc"
 }
@@ -235,7 +255,7 @@ if [[ -z "$serves_only" ]]; then
     py golden "$run" "${steps[0]}" || { echo "showcase: S's answer is missing or differs from golden.txt" >&2; finish 1; }
     source_model=(--source-model claude-opus-5-5) # S's default model; live refuses ARC_MODEL_*
   else
-    cp "$transcript" "$run/transcript.txt" && cp "$transcript" "$in/transcript.txt"
+    cp "$transcript" "$run/transcript.txt" && cp "$run/transcript.txt" "$in/transcript.txt"
     source_model=()
   fi
   build=("$arc" build --query "$in/query.txt" --transcript "$run/transcript.txt" --golden "$in/golden.txt"
@@ -259,13 +279,19 @@ else
   done
   steps=(${kept[@]+"${kept[@]}"})
   [[ ! -e "$run/calibration.json" ]] || mv "$run/calibration.json" "$run/superseded/$k/"
+  for f in "$run"/fixtures/calibrate "$run"/fixtures/serve-*; do # recordings need fresh namespaces
+    [[ ! -e "$f" ]] || { mkdir -p "$run/superseded/$k/fixtures" && mv "$f" "$run/superseded/$k/fixtures/"; }
+  done
 fi
 
 if [[ "$mode" == live ]]; then
+  mkdir -p "$run/fixtures/calibrate/embeddings"
   run_step calibrate -- "$arc" calibrate --store "$run/store" --dev "$in/dev.tsv" --out "$run/calibration.json" \
     --embedder gemma --record-embeddings "$run/fixtures/calibrate/embeddings" || finish 1
 else
-  run_step calibrate -- cp "$replay/calibration.json" "$run/calibration.json" || finish 1
+  cal="$replay/calibration.json"
+  small_file "$cal" 65536 || cal="$replay/calibration.json: not a regular file of at most 64 KiB"
+  run_step calibrate -- cp "$cal" "$run/calibration.json" || finish 1
   chmod 600 "$run/calibration.json"
 fi
 
@@ -273,8 +299,8 @@ if [[ "$mode" == live && "$SERVE_RECORD" == skip ]]; then
   echo "showcase: serves skipped (SERVE_RECORD=skip)"
   finish "$failed"
 fi
-while IFS=$'\t' read -r id file _; do
-  [[ "$id" =~ ^[0-9]{2}$ ]] || continue
+for v in "${variants[@]}"; do # exactly the rows validated (and counted in the bound) above
+  id="${v%%$'\t'*}" file="${v#*$'\t'}"
   serve=("$arc" serve --question "$in/$file" --store "$run/store" --calibration "$run/calibration.json" --trace info)
   if [[ "$mode" == replay ]]; then
     run_step "serve-$id" -- "${serve[@]}" --replay "$replay/serve-$id" || true
@@ -286,6 +312,6 @@ while IFS=$'\t' read -r id file _; do
   else
     run_step "serve-$id" "ARC_BUDGET_USD=$SERVE_CAP_USD" -- "${serve[@]}" --max-serve-cost "$SERVE_CAP_USD" || finish 1
   fi
-done <"$in/variants.tsv"
+done
 py summary "$run" || exit 1
 finish "$failed"

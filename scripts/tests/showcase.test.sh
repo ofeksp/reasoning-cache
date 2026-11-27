@@ -114,7 +114,14 @@ rm -f "$T/stdout.tmp"
 [ -f "$T/ctl/$key.err" ] && cat "$T/ctl/$key.err" >&2
 exit "$(cat "$T/ctl/rc-$key" 2>/dev/null || echo 0)"
 EOF
-printf '#!/bin/bash\n[ -e "%s/ctl/no-image" ] && exit 1\nexit 0\n' "$t" >"$t/bin/runtime"
+# The stub runtime: `image inspect --format …` prints the inputs label (ctl/image-label, default the
+# stub arc's), fails with ctl/no-image, and notes whether it saw the key in $t/rtkey.
+cat >"$t/bin/runtime" <<EOF
+#!/bin/bash
+if [ -n "\${ANTHROPIC_API_KEY+x}" ]; then echo "key set" >>"$t/rtkey"; else echo "key unset" >>"$t/rtkey"; fi
+[ -e "$t/ctl/no-image" ] && exit 1
+cat "$t/ctl/image-label" 2>/dev/null || echo sha256:00
+EOF
 chmod +x "$t/bin/arc" "$t/bin/runtime"
 
 serve_outs() { # canned serve outputs that match variants.tsv (02 as 680.0: a decimal compare)
@@ -284,7 +291,7 @@ for v in ANTHROPIC_BASE_URL=https://example.invalid ARC_MODEL_SOURCE=x ARC_EFFOR
   ARC_MAX_TOKENS_BUILDER=1 ARC_RECORD=1 ARC_FIXTURES_DIR=/tmp/x ARC_RECORD=; do
   refuse "$v in the environment" "${live_env[@]}" "$v" -- --live --out "$t/runs/l"
 done
-for cap in 9 0 abc 8.0000001; do
+for cap in 9 0 abc 8.0000001 ""; do
   refuse "ARC_SHOWCASE_BUILD_CAP=$cap" "${live_env[@]}" "ARC_SHOWCASE_BUILD_CAP=$cap" -- --live --out "$t/runs/l"
 done
 refuse "--transcript while SOLVE_STEP=solve" "${live_env[@]}" -- --live --out "$t/runs/l" --transcript "$t/transcript.txt"
@@ -313,6 +320,9 @@ preflight_fails "no Gemma weights" ARC_SHOWCASE_LIVE=1 ARC_LIVE=1 "ANTHROPIC_API
 reset
 touch "$t/ctl/no-image"
 preflight_fails "no build image" "${live_env[@]}" -- --live --out "$t/runs/p2"
+reset
+echo sha256:11 >"$t/ctl/image-label"
+preflight_fails "a stale build image (inputs label differs)" "${live_env[@]}" -- --live --out "$t/runs/p2b"
 reset
 touch "$t/ctl/arc-broken"
 preflight_fails "arc does not run" "${live_env[@]}" -- --live --out "$t/runs/p3"
@@ -366,9 +376,10 @@ check "live serves (SERVE_RECORD=off): cap 0.5 and --max-serve-cost 0.5, no reco
 check "live run record says mode live, replay null" python3 -I -c '
 import json, sys; j = json.load(open(sys.argv[1])); assert j["mode"] == "live" and j["replay"] is None' "$run/run.json"
 reset
-sc "${live_env[@]}" ARC_SHOWCASE_BUILD_CAP=5.25 -- --live --out "$t/runs/lc"
-check "ARC_SHOWCASE_BUILD_CAP=5.25 is the build's ARC_BUDGET_USD and in the bound (\$9.25)" bash -c '
-  [[ $1 == 0 ]] && grep -qx "ARC_BUDGET_USD=5.25" "$2/env" && grep -q "hard bound \$9.25" "$3"' _ "$rc" "$(call_of build)" "$t/out"
+rm -f "$t/rtkey"
+sc "${live_env[@]}" ARC_SHOWCASE_BUILD_CAP=5.254 -- --live --out "$t/runs/lc"
+check "ARC_SHOWCASE_BUILD_CAP=5.254 is the build's ARC_BUDGET_USD; the bound rounds up (\$9.26)" bash -c '
+  [[ $1 == 0 ]] && grep -qx "ARC_BUDGET_USD=5.254" "$2/env" && grep -q "hard bound \$9.26" "$3"' _ "$rc" "$(call_of build)" "$t/out"
 for step in solve build serve-02; do
   reset
   echo 3 >"$t/ctl/rc-$step"
@@ -409,6 +420,31 @@ assert len(os.listdir(f"{r}/superseded/1")) == 9 and os.path.isfile(f"{r}/supers
 EOF
 sc -- --replay "$t/fx" --serves-only "$t/runs/fg"
 check "--serves-only refuses a run with no saved store" test "$rc" = 2
+reset
+sc "${live_env[@]}" -- --live --serves-only "$t/runs/r2"
+check "--serves-only refuses a replay run in live mode (exit 2, nothing paid)" test "$rc" = 2 -a -z "$(paid_calls)"
+reset
+touch "$t/ctl/record-fixtures"
+sc "${live_env[@]}" -- --live --serves-only "$t/runs/lf"
+check "live --serves-only: old recordings move aside, calibration records into a fresh namespace" bash -c '
+  [[ $1 == 0 ]] && [[ -d "$2/superseded/1/fixtures/calibrate" ]] && [[ -d "$2/superseded/1/fixtures/serve-01" ]] &&
+  [[ -d "$2/fixtures/calibrate/embeddings" ]] &&
+  [[ "$(python3 -I -c "import json,sys; print(json.load(open(sys.argv[1]))[\"mode\"])" "$2/run.json")" == live ]]' _ "$rc" "$t/runs/lf"
+check "preflight commands never see the key (runtime saw it unset)" bash -c '[[ -s "$1" ]] && ! grep -q "key set" "$1"' _ "$t/rtkey"
+
+# --- the snapshot and the variant list ---------------------------------------------------------
+reset
+printf 'ANTHROPIC_API_KEY=%s\n' "$keysent" >"$repo/demo/showcase/.env"
+printf 'stray' >"$repo/demo/showcase/variants/99-stray.txt"
+head -c "$(($(wc -c <"$repo/demo/showcase/variants.tsv") - 1))" "$repo/demo/showcase/variants.tsv" >"$t/v.nonl"
+cp "$t/v.nonl" "$repo/demo/showcase/variants.tsv"
+sc -- --replay "$t/fx" --out "$t/runs/snap"
+check "the snapshot holds the named inputs only; a last row without newline still serves" bash -c '
+  [[ $1 == 0 ]] && [[ ! -e "$2/inputs/.env" && ! -e "$2/inputs/variants/99-stray.txt" ]] &&
+  [[ "$(ls "$2/inputs" | tr "\n" " ")" == "caps.env dev.tsv golden.txt query.txt transcript.txt variants variants.tsv " ]] &&
+  [[ $(grep -c "^serve" <<<"$3") == 7 ]]' _ "$rc" "$t/runs/snap" "$(calls)"
+rm -f "$repo/demo/showcase/.env" "$repo/demo/showcase/variants/99-stray.txt"
+git -C "$repo" checkout -q -- demo
 
 # --- python3 missing ----------------------------------------------------------------------------
 reset; mkdir -p "$t/nopy"
@@ -491,6 +527,14 @@ fresh() { rm -rf "$t/runs/rr"; cp -R "$t/runs/r2" "$t/runs/rr"; chmod 700 "$t/ru
 echo "secret-file-content" >"$t/elsewhere"
 fresh; rm "$t/runs/rr/steps/03-show/stdout"; ln -s "$t/elsewhere" "$t/runs/rr/steps/03-show/stdout"
 report_refused "a symlinked stream" "$t/runs/rr"
+fresh; python3 -I -c 'import json,sys; p=sys.argv[1]; j=json.load(open(p)); j["steps"] = []; json.dump(j, open(p,"w"))' "$t/runs/rr/run.json"
+report_refused "an empty step list with step directories" "$t/runs/rr"
+fresh; rm "$t/runs/rr/steps/03-show/stdout"; ln "$t/elsewhere" "$t/runs/rr/steps/03-show/stdout"
+report_refused "a hard-linked stream" "$t/runs/rr"
+fresh; rm "$t/runs/rr/report.html"; ln "$t/elsewhere" "$t/runs/rr/report.html"
+rc=0; env -i PATH="$PATH" HOME="$t/home" "$repo/scripts/showcase" report "$t/runs/rr" >"$t/out" 2>&1 || rc=$?
+check "a hard-linked report.html is replaced, not written through" bash -c '
+  [[ $1 == 0 ]] && [[ "$(cat "$2")" == secret-file-content ]] && grep -q "<html" "$3/report.html"' _ "$rc" "$t/elsewhere" "$t/runs/rr"
 fresh; mkdir "$t/runs/rr/steps/12-serve-08"
 report_refused "an unlisted step directory" "$t/runs/rr"
 fresh; python3 -I -c 'import json,sys; p=sys.argv[1]; j=json.load(open(p)); j["steps"].append("../../etc"); json.dump(j, open(p,"w"))' "$t/runs/rr/run.json"

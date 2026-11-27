@@ -3,6 +3,7 @@ run as `python3 -I`; no network. Commands (all called by scripts/showcase):
 
   record RUN_DIR MODE HEAD DIRTY REPLAY STEP...  write RUN_DIR/run.json (REPLAY "-" is null)
   steps RUN_DIR                                  print the listed steps, one per line
+  meta RUN_DIR                                   print "mode head dirty" (for --serves-only)
   golden RUN_DIR STEP                            exit 0 if STEP's answer line equals the golden
   summary RUN_DIR                                one line per serve step (B3's summary)
   report RUN_DIR [OUT.html]                      the self-contained page (default report.html)
@@ -67,19 +68,27 @@ class Record:
         if len(set(steps)) != len(steps):
             raise Refused("run.json lists a step twice")
         self.run, self.steps = run, steps
-        if steps:
-            listed = set(steps)
-            for name in os.listdir(self.open_dir("steps")):
-                if name not in listed:
+        dfd = self.open_dir("steps")
+        try:
+            for name in os.listdir(dfd):
+                if name not in steps:
                     raise Refused("steps/ holds an entry run.json does not list")
+        finally:
+            os.close(dfd)
 
     def open_dir(self, rel):
+        """A new descriptor of RUN_DIR/rel, no component followed if a symlink; the caller
+        closes it (intermediate ones are closed here)."""
         fd = self.fd
         for part in rel.split("/"):
             try:
-                fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                nfd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
             except OSError as e:
                 raise Refused(f"cannot open directory {rel}: {e.strerror}")
+            finally:
+                if fd != self.fd:
+                    os.close(fd)
+            fd = nfd
         return fd
 
     def read(self, rel, cap=READ_CAP):
@@ -90,10 +99,13 @@ class Record:
             fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
         except OSError as e:
             raise Refused(f"cannot open {rel}: {e.strerror}")
+        finally:
+            if dfd != self.fd:
+                os.close(dfd)
         try:
             st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode):
-                raise Refused(f"{rel} is not a regular file")
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                raise Refused(f"{rel} is not a regular file with one link")
             chunks, n = [], 0
             while n < cap:
                 b = os.read(fd, min(cap - n, 1 << 20))
@@ -143,7 +155,6 @@ def answer_of(stdout):
 
 def same_answer(a, b):
     """Decimal compare when both sides are plain decimals (680 == 680.0), else byte for byte."""
-    a, b = a.strip(), b.strip()
     if NUM_RE.match(a) and NUM_RE.match(b):
         return Decimal(a) == Decimal(b)
     return a == b
@@ -158,8 +169,10 @@ def summary_lines(rec):
         row = rows.get(vid, {})
         outcome, answer = answer_of(rec.text(f"steps/{step}/stdout", 1 << 20))
         exp, exp_answer = row.get("expected", "?"), row.get("answer", "?")
-        line = f"variant {vid} {row.get('kind', '?')}: expected {exp}, got {outcome}, answer {answer}"
         ok = outcome == exp and same_answer(answer, exp_answer)
+        shown = answer if len(answer) <= 256 else answer[:256] + " [cut]"
+        outcome = outcome if len(outcome) <= 256 else outcome[:256] + " [cut]"
+        line = f"variant {vid} {row.get('kind', '?')}: expected {exp}, got {outcome}, answer {shown}"
         out.append((step, line if ok else f"{line} mismatch (expected answer {exp_answer})", ok))
     return out
 
@@ -311,9 +324,13 @@ def build_page(rec):
 
 
 def write_new(path, data):
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    """Writes a new private file next to `path` and renames it over `path`, so an existing
+    name (a symlink or a hard link) is replaced, never written through."""
+    tmp = f"{path}.tmp-{os.getpid()}"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "wb") as f:
         f.write(data)
+    os.replace(tmp, path)
 
 
 def main(argv):
@@ -330,9 +347,15 @@ def main(argv):
     rec = Record(run_dir)
     if cmd == "steps":
         print("\n".join(rec.steps))
+    elif cmd == "meta":
+        run = rec.run
+        mode, head = str(run.get("mode")), str(run.get("head"))
+        if not re.fullmatch(r"replay|live", mode) or not re.fullmatch(r"[0-9a-f]{40}|unknown", head):
+            raise Refused("run.json has no valid mode and head")
+        print(mode, head, "true" if run.get("dirty") is True else "false")
     elif cmd == "golden":
         _, answer = answer_of(rec.text(f"steps/{rest[0]}/stdout", 1 << 20))
-        return 0 if same_answer(answer, rec.text("inputs/golden.txt", 4096)) else 1
+        return 0 if same_answer(answer, rec.text("inputs/golden.txt", 4096).rstrip("\n")) else 1
     elif cmd == "summary":
         for _, line, _ in summary_lines(rec):
             print(line)
