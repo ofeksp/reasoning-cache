@@ -428,6 +428,22 @@ impl BuildBudget {
         reply.map(|r| self.prices.cost(&r.usage, &r.model).total())
     }
 
+    /// What one settled call charges and reports, as `(charge, report)` (M5/08f2; the one
+    /// rule for phase calls and primitive calls, 08f2 r4 C5): the report is what the guard
+    /// settled for `outcome` ([`guard_settled`]); the charge is the reply's cost, else the
+    /// estimate, raised to the report when the guard settled more (a reply over its
+    /// estimate), so the cap's accounting is never below the report nor below what it
+    /// charged before.
+    fn settlement(
+        &self,
+        estimate: MicroUsd,
+        outcome: &Result<MessagesResponse, LlmError>,
+    ) -> (MicroUsd, MicroUsd) {
+        let report = guard_settled(outcome, &self.prices, estimate);
+        let charge = self.actual(outcome.as_ref().ok()).unwrap_or(estimate);
+        (charge.max(report), report)
+    }
+
     /// Ends one reservation: `estimate` leaves the in-flight sum, `actual` (else `estimate`)
     /// is charged (D43 c) and `report` (else `estimate`) is reported.
     fn release(&self, estimate: MicroUsd, actual: Option<MicroUsd>, report: Option<MicroUsd>) {
@@ -507,16 +523,11 @@ impl Reservation<'_> {
         }
     }
 
-    /// [`Self::settle`] on the call's `outcome`, reporting what the guard settled for it
-    /// ([`guard_settled`]) beside the charge, which stays the estimate on any error.
-    /// The charge is today's (the reply's cost, else the estimate), raised to the report when
-    /// the guard settled more (a reply over its estimate), so the cap's accounting is never
-    /// below the report nor below what it charged before.
+    /// [`Self::settle`] on the call's `outcome`: charged and reported as
+    /// [`BuildBudget::settlement`] says.
     pub(crate) fn settle_outcome(mut self, outcome: &Result<MessagesResponse, LlmError>) {
-        let report = guard_settled(outcome, &self.budget.prices, self.estimate);
-        let charge = self.budget.actual(outcome.as_ref().ok());
-        self.actual = Some(charge.unwrap_or(self.estimate).max(report));
-        self.report = Some(report);
+        let (charge, report) = self.budget.settlement(self.estimate, outcome);
+        (self.actual, self.report) = (Some(charge), Some(report));
         if let Ok(reply) = outcome {
             self.budget.received(reply);
         }
@@ -594,14 +605,11 @@ struct Ticket {
 }
 
 impl MeterTicket for Ticket {
-    /// As [`Reservation::settle_outcome`] (M5/08f2 r3, A2): the report is what the guard
-    /// settled for the client's `outcome`, the charge today's (the reply's cost, else the
-    /// estimate) raised to the report.
+    /// As [`Reservation::settle_outcome`] (M5/08f2 r3, A2): charged and reported as
+    /// [`BuildBudget::settlement`] says for the client's `outcome`.
     fn settle(mut self: Box<Self>, outcome: &Result<MessagesResponse, LlmError>) {
-        let report = guard_settled(outcome, &self.budget.prices, self.estimate);
-        let charge = self.budget.actual(outcome.as_ref().ok());
-        self.actual = Some(charge.unwrap_or(self.estimate).max(report));
-        self.report = Some(report);
+        let (charge, report) = self.budget.settlement(self.estimate, outcome);
+        (self.actual, self.report) = (Some(charge), Some(report));
     }
 }
 

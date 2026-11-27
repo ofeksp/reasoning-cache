@@ -3,9 +3,7 @@
 //! shares. The paper's `serve` runs on a cache already in memory; how it is opened, and what
 //! is refused at open, is this project's policy. Opening sends nothing.
 
-use std::path::Path;
-#[cfg(test)]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use arc_build::{
@@ -156,11 +154,31 @@ impl ServeSession {
     /// # Errors
     /// Every [`OpenError`].
     pub async fn open(
+        store: CacheStore,
+        env: ServeEnv,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Result<Self, OpenError> {
+        Self::open_in(store, env, lookup, std::env::current_dir).await
+    }
+
+    /// [`Self::open`] with the working directory read through `current_dir` (called at most
+    /// once, and only when the session logs and the log directory or the store is relative),
+    /// so tests can bind relative paths against a temporary root without changing the
+    /// process's working directory (08f2 r4, C6, C8).
+    pub(crate) async fn open_in(
         mut store: CacheStore,
         mut env: ServeEnv,
         lookup: impl Fn(&str) -> Option<String>,
+        current_dir: impl FnOnce() -> std::io::Result<PathBuf>,
     ) -> Result<Self, OpenError> {
         if let Some(setting) = env.log.as_mut() {
+            // An empty path names no directory; joined to the working directory it would
+            // silently select it (08f2 r4, C2).
+            for (dir, which) in [(setting.log.dir(), "log directory"), (store.dir(), "store")] {
+                if dir.as_os_str().is_empty() {
+                    return Err(OpenError::LogStore(StorePathError::Empty { which }));
+                }
+            }
             // The log and the store are bound to their absolute paths first, against the same
             // working directory, so the directories checked are the ones written and loaded
             // even if the working directory changes later (Codex r1b; 08f2 r3, A4).
@@ -171,11 +189,13 @@ impl ServeSession {
                 })
             };
             // The working directory is read once, for both (Codex r3 #3).
-            let relative = setting.log.dir().is_relative() || store.dir().is_relative();
-            let cwd = if relative {
-                Some(std::env::current_dir().map_err(|e| unresolved(store.dir(), e))?)
-            } else {
-                None
+            // A failure names the path that needed it (08f2 r4, C6).
+            let needs_cwd = [store.dir(), setting.log.dir()]
+                .into_iter()
+                .find(|dir| dir.is_relative());
+            let cwd = match needs_cwd {
+                Some(dir) => Some(current_dir().map_err(|e| unresolved(dir, e))?),
+                None => None,
             };
             let absolute = |dir: &Path| {
                 let joined = match &cwd {

@@ -5,9 +5,8 @@
 
 use super::opened::{self, private_tempdir};
 use super::*;
-use std::os::unix::fs::PermissionsExt as _;
-use std::path::PathBuf;
 
+use crate::StorePathError;
 use crate::flow::{Matching, Trace};
 use crate::record::{Context, error_record, scores_fields, serve_record};
 use crate::select::Score;
@@ -849,33 +848,203 @@ async fn a_33_entry_serve_logs_all_66_scores_in_registration_order() {
     assert!(near(&rec["margin"], 0.01), "{rec}");
 }
 
-/// A4 (Codex B2): a relative store is bound to its absolute path at open, beside the log, so
-/// the store checked against the log is the one loaded and served.
+/// `apples`' signed cache built by `client`'s roles (S declared, no primitives) on `e`.
+fn signed_on(client: &Arc<LlmClient>, e: &ServeEnv) -> opened::Signed {
+    let built = Provenance::new(Some(S_MODEL), client, client, &identity(), false).unwrap();
+    opened::signed(apples(), e, &built)
+}
+
+/// A4 (Codex B2), C8 (tests r2 n1): a relative store is bound to its absolute path against
+/// the working directory at open, beside the log, so the store checked against the log is the
+/// one loaded and served. The working directory given is the test's own temporary root, so
+/// nothing is created in the crate directory; the store exists only there, so the open also
+/// shows the load used the bound path.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_relative_store_is_bound_absolute_at_open() {
     let fake = Arc::new(FakeTransport::new());
     let client = free_client(&fake);
-    let e = opened::opened_env(&client, roomy());
-    let built = Provenance::new(Some(S_MODEL), &client, &client, &identity(), false).unwrap();
-    let signed = opened::signed(apples(), &e, &built);
-    // A copy of the store in a private directory under the working directory, named
-    // relative to it (a store path with `..` is refused outright).
-    let mut builder = tempfile::Builder::new();
-    builder.permissions(std::fs::Permissions::from_mode(0o700));
-    let here = builder
-        .prefix("target-08f2-store-")
-        .tempdir_in(".")
-        .unwrap();
-    let rel = PathBuf::from(here.path().file_name().unwrap());
+    let mut e = opened::opened_env(&client, roomy());
+    let signed = signed_on(&client, &e);
+    let root = private_tempdir();
+    let rel = Path::new("target-08f2-store");
+    std::fs::create_dir(root.path().join(rel)).unwrap();
     for file in std::fs::read_dir(signed.store.dir()).unwrap() {
         let file = file.unwrap();
-        std::fs::copy(file.path(), rel.join(file.file_name())).unwrap();
+        let to = root.path().join(rel).join(file.file_name());
+        std::fs::copy(file.path(), to).unwrap();
     }
-    let store = CacheStore::new(&rel, signed.store.key().clone());
-    let mut e = e;
+    assert!(
+        !rel.exists(),
+        "no such store under the process's working directory"
+    );
+    let store = CacheStore::new(rel, signed.store.key().clone());
     let tmp = logging(&mut e);
-    let s = ServeSession::open(store, e, |_| None).await.unwrap();
-    assert!(s.store_dir.is_absolute(), "{:?}", s.store_dir);
-    assert_eq!(s.store_dir, std::env::current_dir().unwrap().join(&rel));
+    let cwd = root.path().to_owned();
+    let s = ServeSession::open_in(store, e, |_| None, move || Ok(cwd))
+        .await
+        .unwrap();
+    assert_eq!(s.store_dir, root.path().join(rel));
     drop(tmp);
+}
+
+// ---- 08f2 r4, round-2 cleanup ----
+
+/// C2 (Codex r2 M2): an empty log directory or store path names no directory; joined to the
+/// working directory it would silently select it, so open refuses either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn open_rejects_empty_log_and_store_paths() {
+    let fake = Arc::new(FakeTransport::new());
+    let client = free_client(&fake);
+    let signed = signed_on(&client, &opened::opened_env(&client, roomy()));
+    // Control: the same store and a real log open.
+    let mut e = opened::opened_env(&client, roomy());
+    let tmp = logging(&mut e);
+    ServeSession::open(signed.store.clone(), e, |_| None)
+        .await
+        .unwrap();
+    // An empty log directory.
+    let mut e = opened::opened_env(&client, roomy());
+    e.log = Some(LogSetting {
+        log: ServeLog::in_dir(""),
+        raw: false,
+    });
+    let err = ServeSession::open(signed.store.clone(), e, |_| None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            OpenError::LogStore(StorePathError::Empty {
+                which: "log directory"
+            })
+        ),
+        "{err:?}"
+    );
+    // An empty store path.
+    let mut e = opened::opened_env(&client, roomy());
+    let tmp2 = logging(&mut e);
+    let store = CacheStore::new("", signed.store.key().clone());
+    let err = ServeSession::open(store, e, |_| None).await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            OpenError::LogStore(StorePathError::Empty { which: "store" })
+        ),
+        "{err:?}"
+    );
+    drop((tmp, tmp2));
+}
+
+/// C3 (Codex r2 M3): an empty row of a table contributes no leaves, so the kind observed in
+/// the other rows is logged beside the row's D3 refusal.
+#[test]
+fn empty_table_row_preserves_observed_leaf_kind() {
+    use crate::check::ValueCheck;
+    let kind = |v: Value| crate::record::observed_kind(&v);
+    assert_eq!(kind(json!([[1], []])), Some(Kind::Integer));
+    assert_eq!(kind(json!([[], [2.5]])), Some(Kind::Number));
+    assert_eq!(kind(json!({"a": [], "b": "x"})), Some(Kind::Text));
+    // Nothing observed at all, or a null leaf anywhere: absent.
+    assert_eq!(kind(json!([[], []])), None);
+    assert_eq!(kind(json!([[1], [], [null]])), None);
+    let trace = Trace {
+        values: Some(json!([[[1], []]])),
+        value_checks: vec![ValueCheck {
+            d3: false,
+            d4: None,
+        }],
+        ..Trace::default()
+    };
+    let rec = written(&trace);
+    assert_eq!(rec["values"][0]["kind"], json!("integer"), "{rec}");
+    assert_eq!(rec["values"][0]["d3"], json!(false), "{rec}");
+}
+
+/// C7 (tests r2 m1): a JSON integer above `i64::MAX` (`serde_json`'s u64 arm) is over 2^53: a
+/// number, not an integer.
+#[test]
+fn a_u64_above_i64_max_is_a_number() {
+    let kind = |v: Value| crate::record::observed_kind(&v);
+    assert_eq!(kind(json!(u64::MAX)), Some(Kind::Number));
+    assert_eq!(
+        kind(json!(9_223_372_036_854_775_808_u64)),
+        Some(Kind::Number)
+    );
+}
+
+/// C7 (tests r2 m2): an answer-kind refusal is logged as `answer_check` `answer-kind`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_kind_refusal_logs_its_answer_check() {
+    let fake = Arc::new(FakeTransport::new());
+    let small = contract(Kind::Integer, Shape::Scalar, Some(0), Some(10));
+    let f = apples_with(small, "the sum of the numbers");
+    let (_store, s) = opened::opened(f, &free_client(&fake)).await;
+    let t = [extraction(json!([7, 4]))];
+    let reason = fallback_on(&s, &fake, REWORDED, &t).await.0;
+    assert_eq!(reason, Reason::AnswerKind);
+    let rec = s.record();
+    assert_eq!(rec["answer_check"], json!("answer-kind"), "{rec}");
+}
+
+/// C6 (rust r2 n1): when the working directory cannot be read, the error names the path that
+/// needed it: the relative log directory beside an absolute store, the relative store beside
+/// an absolute log directory.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cwd_failure_names_the_relative_path() {
+    let fake = Arc::new(FakeTransport::new());
+    let client = free_client(&fake);
+    let signed = signed_on(&client, &opened::opened_env(&client, roomy()));
+    let gone = || Err(std::io::Error::other("no working directory"));
+    let unresolved = |r: Result<ServeSession, OpenError>| match r.unwrap_err() {
+        OpenError::LogStore(StorePathError::Unresolved { path, .. }) => path,
+        other => panic!("{other:?}"),
+    };
+    // A relative log directory, an absolute store.
+    let mut e = opened::opened_env(&client, roomy());
+    e.log = Some(LogSetting {
+        log: ServeLog::in_dir("relative-serve-log"),
+        raw: false,
+    });
+    let r = ServeSession::open_in(signed.store.clone(), e, |_| None, gone).await;
+    assert_eq!(unresolved(r), Path::new("relative-serve-log"));
+    // A relative store, an absolute log directory.
+    let mut e = opened::opened_env(&client, roomy());
+    let tmp = logging(&mut e);
+    let store = CacheStore::new("relative-store", signed.store.key().clone());
+    let r = ServeSession::open_in(store, e, |_| None, gone).await;
+    assert_eq!(unresolved(r), Path::new("relative-store"));
+    drop(tmp);
+}
+
+/// C8 (A11 partial, tests m7): each non-exec host fault's class.
+#[tokio::test]
+async fn each_non_exec_fault_has_its_class() {
+    use arc_build::HostFault;
+    use arc_host::HostError;
+
+    use crate::check::FaultClass;
+    use crate::run::fault_class;
+    let host = || HostError::InvalidComponent;
+    assert_eq!(fault_class(&HostFault::Build(host())), FaultClass::Build);
+    let registry = arc_core::RegistryError::Duplicate {
+        description: String::new(),
+    };
+    let registry = HostFault::Registry(registry);
+    assert_eq!(fault_class(&registry), FaultClass::Registry);
+    let narration = HostFault::Narration(arc_build::NarrationError::Internal);
+    assert_eq!(fault_class(&narration), FaultClass::Narration);
+    let context = arc_core::ContextError::NotFound {
+        query: String::new(),
+    };
+    let context = HostFault::Context(context);
+    assert_eq!(fault_class(&context), FaultClass::Context);
+    let task = tokio::spawn(std::future::pending::<()>());
+    task.abort();
+    let join = task.await.unwrap_err();
+    assert_eq!(fault_class(&HostFault::Task(join)), FaultClass::Task);
+    let environment = HostFault::Environment {
+        candidate: Box::new(host()),
+        probe: Box::new(host()),
+    };
+    assert_eq!(fault_class(&environment), FaultClass::Host);
 }

@@ -86,14 +86,24 @@ pub fn error_record(
 /// The kind of a value T extracted, as F1 logs it per value (08f2 r3: the value's kind, not
 /// its slot's; the slot's kind is in the entry): `integer` for a number with no fractional
 /// part within ±2^53, else `number`; `text`; `boolean`; a list, table or record by its
-/// leaves: their one kind, `number` for integers beside other numbers, else `mixed`. `None`
-/// (the field is absent) for `null`, an empty container or one with a `null` leaf. Money and
-/// percent leaves are plain numbers in JSON: `number` or `integer`.
+/// leaves: their one kind, `number` for integers beside other numbers, else `mixed`; an empty
+/// container inside contributes no leaves (08f2 r4, C3: `[[1], []]` is `integer`). `None`
+/// (the field is absent) for `null`, a container with no leaves or one with a `null` leaf.
+/// Money and percent leaves are plain numbers in JSON: `number` or `integer`.
 pub(crate) fn observed_kind(value: &Value) -> Option<Kind> {
-    match value {
-        Value::Null => None,
-        Value::Bool(_) => Some(Kind::Boolean),
-        Value::String(_) => Some(Kind::Text),
+    observed(value).ok().flatten()
+}
+
+/// A `null` leaf: the observed kind is absent ([`observed_kind`]).
+struct NullLeaf;
+
+/// [`observed_kind`], telling a value with no leaves (`Ok(None)`, an empty container) from
+/// one with a `null` leaf (`Err`).
+fn observed(value: &Value) -> Result<Option<Kind>, NullLeaf> {
+    Ok(Some(match value {
+        Value::Null => return Err(NullLeaf),
+        Value::Bool(_) => Kind::Boolean,
+        Value::String(_) => Kind::Text,
         Value::Number(n) => {
             // Exact for JSON integers (an `f64` would round 2^53 + 1 down to 2^53).
             let whole = match (n.as_i64(), n.as_u64(), n.as_f64()) {
@@ -102,11 +112,11 @@ pub(crate) fn observed_kind(value: &Value) -> Option<Kind> {
                 (None, None, Some(f)) => f.fract() == 0.0 && f.abs() <= SAFE_F64,
                 (None, None, None) => false,
             };
-            Some(if whole { Kind::Integer } else { Kind::Number })
+            if whole { Kind::Integer } else { Kind::Number }
         }
-        Value::Array(items) => leaves_kind(items.iter()),
-        Value::Object(fields) => leaves_kind(fields.values()),
-    }
+        Value::Array(items) => return leaves_kind(items.iter()),
+        Value::Object(fields) => return leaves_kind(fields.values()),
+    }))
 }
 
 /// 2^53: the largest magnitude an `integer` value may have (D67 a).
@@ -115,11 +125,13 @@ const MAX_SAFE_INTEGER: u64 = 1 << 53;
 /// [`MAX_SAFE_INTEGER`] as an `f64` (exact).
 const SAFE_F64: f64 = 9_007_199_254_740_992.0;
 
-/// The one kind of `leaves` ([`observed_kind`]).
-fn leaves_kind<'a>(leaves: impl Iterator<Item = &'a Value>) -> Option<Kind> {
+/// The one kind of `leaves` ([`observed`]); a leaf with no leaves of its own adds nothing.
+fn leaves_kind<'a>(leaves: impl Iterator<Item = &'a Value>) -> Result<Option<Kind>, NullLeaf> {
     let mut kind = None;
     for leaf in leaves {
-        let k = observed_kind(leaf)?;
+        let Some(k) = observed(leaf)? else {
+            continue;
+        };
         kind = Some(match (kind, k) {
             (None, k) => k,
             (Some(a), b) if a == b => a,
@@ -127,7 +139,7 @@ fn leaves_kind<'a>(leaves: impl Iterator<Item = &'a Value>) -> Option<Kind> {
             _ => Kind::Mixed,
         });
     }
-    kind
+    Ok(kind)
 }
 
 /// What the session contributes to a record.
