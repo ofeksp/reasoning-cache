@@ -1,0 +1,514 @@
+#!/usr/bin/env bash
+# gate-weight: 20
+# Tests for scripts/showcase and scripts/lib/showcase_report.py (slice M5/10b1: B2, B3, B3q, B3r,
+# B4, B4r, B4i, B3t). The script runs from a throwaway copy of the repository (so editing its
+# demo/showcase/ is safe) with a stub `arc` on --arc that records its argv, a fixed list of
+# environment values and only whether ANTHROPIC_API_KEY is set, and prints canned output. Every
+# run is under `env -i` with synthetic values; nothing is sent, no Rust is built.
+# Run: scripts/tests/showcase.test.sh
+set -euo pipefail
+. "$(dirname "$0")/../lib/env-reset.sh" && gate_env_reset || exit 1
+here="$(cd "$(dirname "$0")" && pwd)"
+root="$(cd "$here/../.." && pwd -P)"
+t="$(cd "$(mktemp -d)" && pwd -P)"
+trap 'chmod -R u+rwx "$t" 2>/dev/null; rm -rf "$t"' EXIT
+fails=0
+fail() { echo "FAIL $*"; fails=$((fails + 1)); }
+ok() { echo "ok   $*"; }
+check() { local what="$1"; shift; if "$@"; then ok "$what"; else fail "$what"; fi; }
+sentinel="zq-unrelated-sentinel-7731"
+keysent="sk-test-keysentinel-4410"
+
+# --- B2: the seed and the variants, on the real files ------------------------------------------
+d="$root/demo/showcase"
+b2() {
+  python3 -I - "$d" <<'EOF'
+import os, re, sys
+d = sys.argv[1]
+def rd(p): return open(os.path.join(d, p), "rb").read()
+q = rd("query.txt")
+assert rd("golden.txt") == b"437.5"
+caps = dict(l.split("=", 1) for l in rd("caps.env").decode().splitlines() if l and not l.startswith("#"))
+assert caps == {"BUILD_CAP_USD": "8", "SERVE_CAP_USD": "0.5", "SOLVE_CAP_USD": "0.5", "SERVE_COUNT": "7",
+                "SOLVE_STEP": "solve", "JUDGE_COMMITTEE": "2", "SERVE_RECORD": "off"}, caps
+nums = re.findall(rb"[0-9]+(?:\.[0-9]+)?", q)
+assert nums == [b"5", b"45", b"1.5", b"20", b"2.5", b"30"], nums
+for n in nums:
+    assert re.fullmatch(rb"(0|[1-9][0-9]*)(\.[0-9]*[1-9])?", n), n
+assert len(set(nums)) == len(nums)
+assert b"," not in b"".join(nums)
+rows = [l.split("\t") for l in rd("variants.tsv").decode("utf-8").split("\n") if l]
+assert rows[0] == ["id", "file", "kind", "expected", "path", "answer", "why"]
+rows = rows[1:]
+assert len(rows) == int(caps["SERVE_COUNT"]) and len({r[0] for r in rows}) == len(rows)
+assert [r[0] for r in rows] == ["01", "02", "03", "04", "05", "06", "07"]
+assert [r[3] for r in rows] == ["hit"] * 4 + ["fallback reason=unexplained-number",
+    "fallback reason=not-equivalent", "fallback reason=below-threshold"]
+assert [r[5] for r in rows] == ["437.5", "680", "437.5", "181.5", "387.5", "587.5", "90"]
+assert [r[4] for r in rows] == ["fast", "fast", "equivalence", "equivalence", "-", "equivalence", "-"]
+qs = {}
+for r in rows:
+    b = rd(r[1]); qs[r[0]] = b
+    assert len(b) <= 32768 and not b.endswith(b"\n") and b"\r" not in b and b.decode("utf-8"), r[1]
+assert qs["01"] == q
+assert len(q) <= 32768 and not q.endswith(b"\n") and b"\r" not in q
+dev = [l.split("\t") for l in rd("dev.tsv").decode("utf-8").split("\n") if l]
+assert dev[0] == ["label", "question"] and len(dev) == 11
+assert [r[0] for r in dev[1:]] == ["pass"] * 6 + ["miss"] * 4
+assert not {r[1].encode() for r in dev[1:]} & set(qs.values())
+for f in ("variants.tsv", "dev.tsv", "caps.env"):
+    assert b"\r" not in rd(f)
+EOF
+}
+check "B2 seed, variants, dev set and caps are as specified" b2
+
+# --- a throwaway repository with the script and its inputs -------------------------------------
+repo="$t/repo"
+mkdir -p "$repo/scripts/lib" "$repo/demo" "$t/home" "$t/tmp" "$t/bin" "$t/ctl" "$t/gemma" "$t/fx"
+cp "$root/scripts/showcase" "$repo/scripts/"
+cp "$root/scripts/lib/showcase_report.py" "$repo/scripts/lib/"
+cp -R "$root/demo/showcase" "$repo/demo/"
+git -C "$repo" init -q
+git -C "$repo" add -A
+git -C "$repo" -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false commit -qm init
+for f in model.safetensors tokenizer.json dense1.safetensors dense2.safetensors config.json \
+  pooling.json dense1.json dense2.json; do : >"$t/gemma/$f"; done
+echo '{"format":"test"}' >"$t/fx/calibration.json"
+cp "$here/showcase/transcript.txt" "$t/transcript.txt"
+
+# The stub arc. ctl files: rc-<sub> / rc-serve-NN (exit code), <sub>.out / serve-NN.out (stdout),
+# serve-NN.err (stderr), no-calibrate (calibrate --help fails), record-fixtures (serve --help
+# lists it). Each call: $t/log/NNN/{argv,env}.
+cat >"$t/bin/arc" <<EOF
+#!/bin/bash
+T="$t"
+EOF
+cat >>"$t/bin/arc" <<'EOF'
+mkdir -p "$T/log"
+n=$(( $(cat "$T/log/n" 2>/dev/null || echo 0) + 1 )); echo "$n" >"$T/log/n"
+d="$T/log/$(printf %03d "$n")"; mkdir "$d"
+printf '%s\n' "$@" >"$d/argv"
+for v in ARC_BUDGET_USD ARC_RECORD ARC_FIXTURES_DIR HOME RUSTUP_HOME CARGO_HOME; do
+  if [ -n "${!v+x}" ]; then echo "$v=${!v}"; else echo "$v unset"; fi
+done >"$d/env"
+if [ -n "${ANTHROPIC_API_KEY+x}" ]; then echo "key set"; else echo "key unset"; fi >>"$d/env"
+arg() { local want="$1"; shift; while [ $# -gt 0 ]; do [ "$1" = "$want" ] && { echo "$2"; return; }; shift; done; }
+sub="${1:-}"
+[ "${2:-}" = --help ] || [ "$sub" = --help ] && {
+  [ "$sub" = calibrate ] && [ -e "$T/ctl/no-calibrate" ] && exit 2
+  [ "$sub" = serve ] && [ -e "$T/ctl/record-fixtures" ] && echo "  --record-fixtures"
+  [ "$sub" = --help ] && [ -e "$T/ctl/arc-broken" ] && exit 1
+  exit 0; }
+key="$sub"
+case "$sub" in
+  solve) out="$(arg --out "$@")"; cp "$T/transcript.txt" "$out"; echo "answer 437.5" ;;
+  build) mkdir -p "$(arg --store "$@")"; echo "build: saved"; echo "trace: info span" >&2 ;;
+  show) echo "functions: 1" ;;
+  calibrate) echo '{"format":"cal"}' >"$(arg --out "$@")"; echo "calibrated" ;;
+  serve) q="$(arg --question "$@")"; key="serve-$(basename "$q" | cut -c1-2)"
+         printf 'outcome hit\nanswer profit = 437.5\n' ;;
+  container-context) mkdir -p "$2"; echo "image arc-build:test"; echo "label sha256:00" ;;
+esac >"$T/stdout.tmp"
+if [ -f "$T/ctl/$key.out" ]; then cat "$T/ctl/$key.out"; else cat "$T/stdout.tmp"; fi
+rm -f "$T/stdout.tmp"
+[ -f "$T/ctl/$key.err" ] && cat "$T/ctl/$key.err" >&2
+exit "$(cat "$T/ctl/rc-$key" 2>/dev/null || echo 0)"
+EOF
+printf '#!/bin/bash\n[ -e "%s/ctl/no-image" ] && exit 1\nexit 0\n' "$t" >"$t/bin/runtime"
+chmod +x "$t/bin/arc" "$t/bin/runtime"
+
+serve_outs() { # canned serve outputs that match variants.tsv (02 as 680.0: a decimal compare)
+  printf 'outcome hit\nanswer profit = 680.0\n' >"$t/ctl/serve-02.out"
+  printf 'outcome hit\nanswer profit = 181.5\n' >"$t/ctl/serve-04.out"
+  printf 'outcome fallback reason=unexplained-number\nanswer 387.5\n' >"$t/ctl/serve-05.out"
+  printf 'outcome fallback reason=not-equivalent\nanswer 587.5\n' >"$t/ctl/serve-06.out"
+  printf 'outcome fallback reason=below-threshold\nanswer 90\n' >"$t/ctl/serve-07.out"
+}
+reset() { rm -rf "$t/log" "$t/ctl"; mkdir -p "$t/ctl" "$t/runs"; serve_outs; } # run dirs stay: each test names its own
+live_env=(ARC_SHOWCASE_LIVE=1 ARC_LIVE=1 "ANTHROPIC_API_KEY=$keysent" "ARC_GEMMA_DIR=$t/gemma"
+  "ARC_CONTAINER_RUNTIME=$t/bin/runtime")
+# sc [VAR=VALUE...] -- ARGS...: the script under env -i; stdout+stderr in $t/out, status in $rc.
+sc() {
+  local envs=()
+  while [[ "$1" != -- ]]; do envs+=("$1"); shift; done
+  shift
+  rc=0
+  env -i PATH="$PATH" HOME="$t/home" TMPDIR="$t/tmp" SHOWCASE_UNRELATED="$sentinel" \
+    ${envs[@]+"${envs[@]}"} "$repo/scripts/showcase" --arc "$t/bin/arc" "$@" >"$t/out" 2>&1 || rc=$?
+}
+calls() { local f; for f in "$t"/log/[0-9]*/argv; do [[ -f "$f" ]] && head -n 1 "$f"; done; }
+paid_calls() { # calls that are not --help, container-context or show
+  local f; for f in "$t"/log/[0-9]*/argv; do
+    [[ -f "$f" ]] || continue
+    grep -qx -- --help "$f" && continue
+    case "$(head -n 1 "$f")" in container-context|show) ;; *) head -n 1 "$f" ;; esac
+  done
+}
+call_of() { # the log dir of the Nth call whose argv has line $1 first (N = $2, default 1)
+  local f n=0; for f in "$t"/log/[0-9]*/argv; do
+    [[ -f "$f" && "$(head -n 1 "$f")" == "$1" ]] && ! grep -qx -- --help "$f" || continue
+    n=$((n + 1)); ((n == ${2:-1})) && { dirname "$f"; return; }
+  done
+}
+has_arg() { grep -qxF -- "$2" "$1/argv"; }
+arg_after() { awk -v k="$2" 'p { print; exit } $0 == k { p = 1 }' "$1/argv"; }
+envv() { grep -x -- "$2" "$1/env" >/dev/null; }
+
+# --- replay: default directory and its error ---------------------------------------------------
+reset
+sc -- --out "$t/runs/r0"
+check "replay default: missing crates/arc-cli/tests/fixtures/mvp is exit 2 naming it" \
+  test "$rc" = 2 -a -n "$(grep 'crates/arc-cli/tests/fixtures/mvp' "$t/out")" -a ! -e "$t/log" -a ! -e "$t/runs/r0"
+mkdir -p "$repo/crates/arc-cli/tests/fixtures/mvp"
+cp "$t/fx/calibration.json" "$repo/crates/arc-cli/tests/fixtures/mvp/"
+git -C "$repo" add -A
+git -C "$repo" -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false commit -qm mvp
+reset
+sc -- --out "$t/runs/r1"
+run="$t/runs/r1" mvp="$repo/crates/arc-cli/tests/fixtures/mvp"
+check "replay default run exits 0" test "$rc" = 0
+check "replay default: steps replay from crates/arc-cli/tests/fixtures/mvp/<step>" \
+  test "$(arg_after "$(call_of build)" --replay)" = "$mvp/build" -a "$(arg_after "$(call_of solve)" --replay)" = "$mvp/solve" \
+  -a "$(arg_after "$(call_of serve 7)" --replay)" = "$mvp/serve-07"
+
+# --- replay: a full run with an explicit directory ---------------------------------------------
+reset
+sc RUSTUP_HOME=/opt/rustup -- --replay "$t/fx" --out "$t/runs/r2"
+run="$t/runs/r2"
+check "replay run exits 0" test "$rc" = 0
+check "step order: solve, build, show, serves" test "$(calls | tr '\n' ' ')" = \
+  "solve build show serve serve serve serve serve serve serve "
+s="$(call_of solve)" b="$(call_of build)" sh="$(call_of show)" s1="$(call_of serve 1)" s7="$(call_of serve 7)"
+check "solve: the snapshot's query, transcript into RUN_DIR, replay namespace" test \
+  "$(cat "$s/argv" | tr '\n' ' ')" = "solve --question $run/inputs/query.txt --out $run/transcript.txt --replay $t/fx/solve "
+check "build argv: snapshot inputs, source model, store, trace, print-tests, committee 2, replay" test \
+  "$(cat "$b/argv" | tr '\n' ' ')" = "build --query $run/inputs/query.txt --transcript $run/transcript.txt --golden $run/inputs/golden.txt --source-model claude-opus-5-5 --store $run/store --trace info --print-tests --judge-committee 2 --replay $t/fx/build "
+check "arc show gets --store alone (no --replay)" test "$(cat "$sh/argv" | tr '\n' ' ')" = "show --store $run/store "
+check "serve argv: question, store, calibration, trace, replay namespace" test \
+  "$(cat "$s1/argv" | tr '\n' ' ')" = "serve --question $run/inputs/variants/01-same.txt --store $run/store --calibration $run/calibration.json --trace info --replay $t/fx/serve-01 "
+check "serve 07 reads variant 07" has_arg "$s7" "$run/inputs/variants/07-unrelated.txt"
+check "replay: private HOME, toolchain homes kept, no key, no caps, no recording" bash -c '
+  for d in "$@"; do grep -qx "HOME='"$run"'/home" "$d/env" && grep -qx "RUSTUP_HOME=/opt/rustup" "$d/env" &&
+    grep -qx "CARGO_HOME='"$t"'/home/.cargo" "$d/env" && grep -qx "key unset" "$d/env" &&
+    grep -qx "ARC_BUDGET_USD unset" "$d/env" && grep -qx "ARC_RECORD unset" "$d/env" || exit 1; done' _ "$s" "$b" "$sh" "$s1"
+check "replay calibration copies DIR/calibration.json (0600)" bash -c \
+  'cmp -s "$1/calibration.json" "$2/calibration.json" && [[ "$(stat -f %Lp "$1/calibration.json" 2>/dev/null || stat -c %a "$1/calibration.json")" == 600 ]]' _ "$run" "$t/fx"
+check "run record: run.json and one directory per step with argv, stdout, stderr, status, ms" python3 -I - "$run" <<'EOF'
+import json, os, re, sys
+r = sys.argv[1]
+j = json.load(open(f"{r}/run.json"))
+want = ["01-solve", "02-build", "03-show", "04-calibrate"] + [f"{i + 5:02d}-serve-{i + 1:02d}" for i in range(7)]
+assert j["format"] == "arc-showcase-run" and j["version"] == 1 and j["mode"] == "replay", j
+assert re.fullmatch(r"[0-9a-f]{40}", j["head"]) and j["dirty"] is False and j["replay"].endswith("/fx"), j
+assert j["steps"] == want, j["steps"]
+assert sorted(os.listdir(f"{r}/steps")) == want
+for s in want:
+    assert sorted(os.listdir(f"{r}/steps/{s}")) == ["argv", "ms", "status", "stderr", "stdout"], s
+    assert open(f"{r}/steps/{s}/status").read() == "0\n" and re.fullmatch(r"[0-9]+\n", open(f"{r}/steps/{s}/ms").read())
+assert os.path.getsize(f"{r}/run.json") <= 65536
+for dp, dn, fn in os.walk(r):
+    assert os.stat(dp).st_mode & 0o077 == 0, dp
+assert os.path.isfile(f"{r}/report.html")
+EOF
+check "summary: one line per variant, decimal compare (680 = 680.0), no mismatch" bash -c '
+  grep -qx "variant 01 same: expected hit, got hit, answer 437.5" "$1" &&
+  grep -qx "variant 02 new numbers: expected hit, got hit, answer 680.0" "$1" &&
+  grep -qx "variant 07 unrelated: expected fallback reason=below-threshold, got fallback reason=below-threshold, answer 90" "$1" &&
+  ! grep -q mismatch "$1" && [[ $(grep -c "^variant " "$1") == 7 ]]' _ "$t/out"
+
+# --- summary mismatches and a failed serve in replay -------------------------------------------
+reset
+printf 'outcome hit\nanswer profit = 437.5\n' >"$t/ctl/serve-05.out"   # a false hit
+printf 'outcome hit\nanswer profit = 437\n' >"$t/ctl/serve-03.out"     # a wrong answer
+echo 1 >"$t/ctl/rc-serve-04"
+sc -- --replay "$t/fx" --out "$t/runs/r3"
+check "summary flags the outcome and the answer mismatches" bash -c '
+  grep -qx "variant 05 near miss, extra quantity: expected fallback reason=unexplained-number, got hit, answer 437.5 mismatch (expected answer 387.5)" "$1" &&
+  grep -qx "variant 03 reworded: expected hit, got hit, answer 437 mismatch (expected answer 437.5)" "$1" &&
+  [[ $(grep -c "^variant .* mismatch" "$1") == 2 ]]' _ "$t/out"
+check "replay: a failed serve does not stop the run, exit 1 at the end" test "$rc" = 1 -a "$(calls | grep -c serve)" = 7
+check "the report shows a mismatch banner" grep -q 'class="banner">variant 05' "$t/runs/r3/report.html"
+
+# --- --transcript and the switches -------------------------------------------------------------
+reset
+sc -- --replay "$t/fx" --out "$t/runs/r4" --transcript "$t/transcript.txt"
+check "--transcript (replay): no solve step, the file is the build's transcript, no source model" bash -c '
+  [[ $1 == 0 ]] && ! grep -qx solve <<<"$2" && cmp -s "$3/transcript.txt" "$4" && cmp -s "$3/inputs/transcript.txt" "$4" &&
+  ! grep -qx -- --source-model "$5/argv"' _ "$rc" "$(calls)" "$t/runs/r4" "$t/transcript.txt" "$(call_of build)"
+set_cap() { sed -i.bak "s/^$1=.*/$1=$2/" "$repo/demo/showcase/caps.env" && rm "$repo/demo/showcase/caps.env.bak"; }
+set_cap SOLVE_STEP transcript
+reset
+sc -- --replay "$t/fx" --out "$t/runs/r5"
+check "SOLVE_STEP=transcript: --transcript required (exit 2, nothing run)" test "$rc" = 2 -a ! -e "$t/log"
+sc -- --replay "$t/fx" --out "$t/runs/r5" --transcript "$t/transcript.txt"
+check "SOLVE_STEP=transcript: no solve step in replay" test "$rc" = 0 -a "$(calls | head -n 1)" = build
+reset
+sc "${live_env[@]}" -- --live --out "$t/runs/r5l"
+check "SOLVE_STEP=transcript: --transcript required in live mode too" test "$rc" = 2 -a -z "$(paid_calls)"
+reset
+sc "${live_env[@]}" -- --live --out "$t/runs/r5m" --transcript "$t/transcript.txt"
+check "SOLVE_STEP=transcript live: no solve, the hard bound drops SOLVE_CAP_USD (\$11.50)" bash -c '
+  [[ $1 == 0 ]] && [[ "$(head -n 1 <<<"$2")" == build ]] && grep -q "hard bound \$11.50" "$3"' _ "$rc" "$(paid_calls)" "$t/out"
+set_cap SOLVE_STEP solve
+set_cap JUDGE_COMMITTEE 1
+reset
+sc -- --replay "$t/fx" --out "$t/runs/r6"
+check "JUDGE_COMMITTEE=1: no --judge-committee flag" bash -c '! grep -q judge-committee "$1/argv" && [[ $2 == 0 ]]' _ "$(call_of build)" "$rc"
+set_cap JUDGE_COMMITTEE 2
+for bad in "SOLVE_STEP=both" "JUDGE_COMMITTEE=3" "SERVE_RECORD=on" "BUILD_CAP_USD=8;touch x" "EXTRA_KEY=1" \
+  "SERVE_COUNT=7 " "BUILD_CAP_USD=1e3"; do
+  cp "$repo/demo/showcase/caps.env" "$t/caps.keep"
+  key="${bad%%=*}"
+  if grep -q "^$key=" "$t/caps.keep"; then grep -v "^$key=" "$t/caps.keep" >"$repo/demo/showcase/caps.env"; fi
+  printf '%s\n' "$bad" >>"$repo/demo/showcase/caps.env"
+  reset
+  sc -- --replay "$t/fx" --out "$t/runs/bad"
+  check "caps.env line '$bad' refused (exit 2, nothing run)" test "$rc" = 2 -a ! -e "$t/log" -a ! -e "$t/x" -a ! -e "$t/runs/bad"
+  cp "$t/caps.keep" "$repo/demo/showcase/caps.env"
+done
+
+# --- live refusals: exit 2, the stub never called ----------------------------------------------
+refuse() { # what, then env assignments, then --, then args
+  local what="$1"; shift
+  reset
+  sc "$@"
+  check "live refused: $what (exit 2, stub never called)" test "$rc" = 2 -a ! -e "$t/log"
+}
+refuse "no ARC_SHOWCASE_LIVE" ARC_LIVE=1 "ANTHROPIC_API_KEY=$keysent" -- --live --out "$t/runs/l"
+refuse "no ARC_LIVE" ARC_SHOWCASE_LIVE=1 "ANTHROPIC_API_KEY=$keysent" -- --live --out "$t/runs/l"
+refuse "no ANTHROPIC_API_KEY" ARC_SHOWCASE_LIVE=1 ARC_LIVE=1 -- --live --out "$t/runs/l"
+mkdir -p "$t/exists"
+refuse "an existing --out" "${live_env[@]}" -- --live --out "$t/exists"
+refuse "no --out" "${live_env[@]}" -- --live
+for v in ANTHROPIC_BASE_URL=https://example.invalid ARC_MODEL_SOURCE=x ARC_EFFORT_JUDGE=low \
+  ARC_MAX_TOKENS_BUILDER=1 ARC_RECORD=1 ARC_FIXTURES_DIR=/tmp/x ARC_RECORD=; do
+  refuse "$v in the environment" "${live_env[@]}" "$v" -- --live --out "$t/runs/l"
+done
+for cap in 9 0 abc 8.0000001; do
+  refuse "ARC_SHOWCASE_BUILD_CAP=$cap" "${live_env[@]}" "ARC_SHOWCASE_BUILD_CAP=$cap" -- --live --out "$t/runs/l"
+done
+refuse "--transcript while SOLVE_STEP=solve" "${live_env[@]}" -- --live --out "$t/runs/l" --transcript "$t/transcript.txt"
+cp "$repo/demo/showcase/variants.tsv" "$t/variants.keep"
+printf '08\tvariants/07-unrelated.txt\textra\thit\t-\t1\tan eighth row\n' >>"$repo/demo/showcase/variants.tsv"
+refuse "an eighth variant" "${live_env[@]}" -- --live --out "$t/runs/l"
+cp "$t/variants.keep" "$repo/demo/showcase/variants.tsv"
+printf '01\tvariants/07-unrelated.txt\tdup\thit\t-\t1\tx\n' >"$t/v.tsv"
+{ head -n 7 "$t/variants.keep"; cat "$t/v.tsv"; } >"$repo/demo/showcase/variants.tsv"
+refuse "a repeated variant id" "${live_env[@]}" -- --live --out "$t/runs/l"
+cp "$t/variants.keep" "$repo/demo/showcase/variants.tsv"
+reset
+touch "$t/ctl/no-calibrate"
+sc "${live_env[@]}" -- --live --out "$t/runs/l"
+check "live refused while arc calibrate --help fails (exit 2, nothing paid)" test "$rc" = 2 -a -z "$(paid_calls)" -a ! -e "$t/runs/l"
+
+# --- live preflight: exit 1, nothing paid ------------------------------------------------------
+preflight_fails() {
+  local what="$1"; shift
+  sc "$@"
+  check "live preflight refuses: $what (exit 1, nothing paid)" test "$rc" = 1 -a -z "$(paid_calls)"
+}
+reset
+preflight_fails "no Gemma weights" ARC_SHOWCASE_LIVE=1 ARC_LIVE=1 "ANTHROPIC_API_KEY=$keysent" \
+  "ARC_GEMMA_DIR=$t/nogemma" "ARC_CONTAINER_RUNTIME=$t/bin/runtime" -- --live --out "$t/runs/p1"
+reset
+touch "$t/ctl/no-image"
+preflight_fails "no build image" "${live_env[@]}" -- --live --out "$t/runs/p2"
+reset
+touch "$t/ctl/arc-broken"
+preflight_fails "arc does not run" "${live_env[@]}" -- --live --out "$t/runs/p3"
+reset
+mkdir -p "$t/gw" && chmod 777 "$t/gw"
+preflight_fails "a group or world writable RUN_DIR parent" "${live_env[@]}" -- --live --out "$t/gw/run"
+set_cap SERVE_RECORD fixtures
+reset
+preflight_fails "SERVE_RECORD=fixtures without arc serve --record-fixtures" "${live_env[@]}" -- --live --out "$t/runs/p4"
+
+# --- live runs (stub): caps, recording, HOME, stop rule ----------------------------------------
+reset
+touch "$t/ctl/record-fixtures"
+sc "${live_env[@]}" -- --live --out "$t/runs/lf"
+run="$t/runs/lf"
+v3="$(call_of serve 3)"
+check "SERVE_RECORD=fixtures: each serve records into its own namespace with --record-fixtures" bash -c '
+  [[ $1 == 0 ]] && grep -qx -- --record-fixtures "$2/argv" && grep -qx "ARC_RECORD=1" "$2/env" &&
+  grep -qx "ARC_FIXTURES_DIR=$3/fixtures/serve-03" "$2/env" && grep -qx "$3/fixtures/serve-03/embeddings" "$2/argv" &&
+  grep -qx "ARC_BUDGET_USD=0.5" "$2/env"' _ "$rc" "$v3" "$run"
+set_cap SERVE_RECORD skip
+reset
+sc "${live_env[@]}" -- --live --out "$t/runs/ls"
+check "SERVE_RECORD=skip: no live serve, calibration runs, summary says skipped, bound \$8.50" bash -c '
+  [[ $1 == 0 ]] && [[ "$(tr "\n" " " <<<"$2")" == "solve build calibrate " ]] && grep -q "serves skipped" "$3" &&
+  grep -q "hard bound \$8.50" "$3"' _ "$rc" "$(paid_calls)" "$t/out"
+set_cap SERVE_RECORD off
+reset
+sc "${live_env[@]}" ARC_BUDGET_USD=100 RUSTUP_HOME=/opt/rustup -- --live --out "$t/runs/lv"
+run="$t/runs/lv"
+s="$(call_of solve)" b="$(call_of build)" c="$(call_of calibrate)" v1="$(call_of serve 1)" v7="$(call_of serve 7)"
+check "live run exits 0 and prints the hard bound \$12.00 first" bash -c \
+  '[[ $1 == 0 ]] && [[ "$(grep -n "hard bound \$12.00" "$2" | cut -d: -f1)" == 1 ]]' _ "$rc" "$t/out"
+check "live order: solve, build, show, calibrate, 7 serves" test "$(calls | grep -vx -- --help | grep -v container-context | tr '\n' ' ')" = \
+  "calibrate solve build show calibrate serve serve serve serve serve serve serve "
+check "live solve: cap 0.5 from caps.env, its own fixture namespace, the key set, HOME kept" bash -c '
+  grep -qx "ARC_BUDGET_USD=0.5" "$1/env" && grep -qx "ARC_RECORD=1" "$1/env" && grep -qx "ARC_FIXTURES_DIR=$2/fixtures/solve" "$1/env" &&
+  grep -qx "key set" "$1/env" && grep -qx "HOME=$3/home" "$1/env" && grep -qx -- --max-cost "$1/argv" && grep -qx 0.5 "$1/argv" &&
+  ! grep -qx -- --replay "$1/argv"' _ "$s" "$run" "$t"
+check "live build: ARC_BUDGET_USD=8 whatever the caller exported, recording, embeddings, no replay" bash -c '
+  grep -qx "ARC_BUDGET_USD=8" "$1/env" && grep -qx "ARC_FIXTURES_DIR=$2/fixtures/build" "$1/env" &&
+  grep -qx "$2/fixtures/build/embeddings" "$1/argv" && grep -qx -- --record-embeddings "$1/argv" &&
+  grep -qx "HOME=$3/home" "$1/env" && grep -qx "RUSTUP_HOME=/opt/rustup" "$1/env" && ! grep -qx -- --replay "$1/argv" &&
+  grep -qx -- --judge-committee "$1/argv" && grep -qx -- --print-tests "$1/argv"' _ "$b" "$run" "$t"
+check "live calibrate: gemma, records embeddings in its own namespace, writes RUN_DIR/calibration.json" test \
+  "$(cat "$c/argv" | tr '\n' ' ')" = "calibrate --store $run/store --dev $run/inputs/dev.tsv --out $run/calibration.json --embedder gemma --record-embeddings $run/fixtures/calibrate/embeddings "
+check "live serves (SERVE_RECORD=off): cap 0.5 and --max-serve-cost 0.5, no recording variable or flag" bash -c '
+  for d in "$1" "$2"; do grep -qx "ARC_BUDGET_USD=0.5" "$d/env" && grep -qx "ARC_RECORD unset" "$d/env" &&
+    grep -qx "ARC_FIXTURES_DIR unset" "$d/env" && grep -qx -- --max-serve-cost "$d/argv" && grep -qx 0.5 "$d/argv" &&
+    ! grep -q record "$d/argv" && grep -qx -- --trace "$d/argv" || exit 1; done' _ "$v1" "$v7"
+check "live run record says mode live, replay null" python3 -I -c '
+import json, sys; j = json.load(open(sys.argv[1])); assert j["mode"] == "live" and j["replay"] is None' "$run/run.json"
+reset
+sc "${live_env[@]}" ARC_SHOWCASE_BUILD_CAP=5.25 -- --live --out "$t/runs/lc"
+check "ARC_SHOWCASE_BUILD_CAP=5.25 is the build's ARC_BUDGET_USD and in the bound (\$9.25)" bash -c '
+  [[ $1 == 0 ]] && grep -qx "ARC_BUDGET_USD=5.25" "$2/env" && grep -q "hard bound \$9.25" "$3"' _ "$rc" "$(call_of build)" "$t/out"
+for step in solve build serve-02; do
+  reset
+  echo 3 >"$t/ctl/rc-$step"
+  sc "${live_env[@]}" -- --live --out "$t/runs/stop-$step"
+  case "$step" in
+    solve) want="solve" ;; build) want="solve build" ;; serve-02) want="solve build calibrate serve serve" ;;
+  esac
+  check "live stop rule: a failing $step ends the run (exit 1, no later paid step)" \
+    test "$rc" = 1 -a "$(paid_calls | tr '\n' ' ')" = "$want "
+done
+reset
+echo 1 >"$t/ctl/rc-build"
+sc -- --replay "$t/fx" --out "$t/runs/fb"
+check "a failed build stops the run after its record (no show, no serve; report written)" bash -c '
+  [[ $1 == 1 ]] && [[ "$(tr "\n" " " <<<"$2")" == "solve build " ]] && [[ -f "$3/steps/02-build/status" ]] &&
+  [[ "$(cat "$3/steps/02-build/status")" == 1 ]] && [[ -f "$3/report.html" ]] &&
+  grep -q "\"02-build\"" "$3/run.json"' _ "$rc" "$(calls)" "$t/runs/fb"
+reset
+echo "answer 436" >"$t/ctl/solve.out"
+sc -- --replay "$t/fx" --out "$t/runs/fg"
+check "S's answer differing from golden.txt stops before the build" test "$rc" = 1 -a "$(calls | tr '\n' ' ')" = "solve "
+reset
+rm "$t/fx/calibration.json"
+sc -- --replay "$t/fx" --out "$t/runs/fc"
+check "a failed calibration ends the run before any serve" test "$rc" = 1 -a -z "$(calls | grep serve || true)"
+echo '{"format":"test"}' >"$t/fx/calibration.json"
+
+# --- --serves-only ------------------------------------------------------------------------------
+reset
+sc -- --replay "$t/fx" --serves-only "$t/runs/r2"
+check "--serves-only: calibration and serves only, appended; old ones moved to superseded/1" python3 -I - "$t/runs/r2" "$rc" "$(calls | tr '\n' ' ')" <<'EOF'
+import json, os, sys
+r, rc, calls = sys.argv[1:]
+assert rc == "0" and calls == "serve " * 7, (rc, calls)
+j = json.load(open(f"{r}/run.json"))
+assert j["steps"] == ["01-solve", "02-build", "03-show", "04-calibrate"] + [f"{i + 5:02d}-serve-{i + 1:02d}" for i in range(7)], j
+assert len(os.listdir(f"{r}/superseded/1")) == 9 and os.path.isfile(f"{r}/superseded/1/calibration.json")
+EOF
+sc -- --replay "$t/fx" --serves-only "$t/runs/fg"
+check "--serves-only refuses a run with no saved store" test "$rc" = 2
+
+# --- python3 missing ----------------------------------------------------------------------------
+reset; mkdir -p "$t/nopy"
+for tool in bash dirname env; do ln -s "$(command -v "$tool")" "$t/nopy/$tool"; done
+rc=0
+env -i PATH="$t/nopy" HOME="$t/home" "$repo/scripts/showcase" --arc "$t/bin/arc" >"$t/out" 2>&1 || rc=$?
+check "no python3: exit 2 before any step" bash -c '[[ $1 == 2 ]] && grep -q python3 "$2" && [[ ! -e "$3/log" ]]' _ "$rc" "$t/out" "$t"
+
+# --- the report: escaping, cuts, paths (B4) ----------------------------------------------------
+reset
+python3 -I - "$t/ctl" "$repo" "$t/home" <<'EOF'
+import sys
+ctl, repo, home = sys.argv[1:]
+hostile = (b"functions: 1\nfunction 1:\n  source: 3 lines\n    1 | fn run() {\n    2 |   narrate(\"<script>alert(1)</script>\");\n"
+           b"    3 | }\n  narration sites: 1\n    line 2 |   narrate(...)\n"
+           b"x\"><img src=x onerror=alert(1)> &amp; nul:\x00: bad:\xff\xfe: " + repo.encode() + b"/a " + home.encode() + b"/b\n")
+open(f"{ctl}/show.out", "wb").write(hostile)
+open(f"{ctl}/serve-02.out", "wb").write(b"a" * (5 << 20))
+open(f"{ctl}/serve-03.err", "wb").write(b"&" * (2 << 20))
+EOF
+run="$t/runs/rep"
+printf '%s\n' "$run/steps" >"$t/ctl/build.err"
+sc -- --replay "$t/fx" --out "$run"
+check "hostile run exits 0 (mismatches are findings)" test "$rc" = 0
+check "report: only the fixed tags and attributes, escaped, cut, paths rewritten, CSP" python3 -I - "$run/report.html" "$run" "$repo" "$t/home" <<'EOF'
+import html.parser, re, sys
+page_path, run, repo, home = sys.argv[1:]
+raw = open(page_path, "rb").read()
+page = raw.decode("utf-8")  # strict: the page is valid UTF-8
+allowed = {"html": {"lang"}, "head": set(), "meta": {"charset", "http-equiv", "content"}, "title": set(),
+           "style": set(), "body": set(), "h1": set(), "h2": set(), "h3": set(), "h4": set(), "section": set(),
+           "pre": {"class"}, "p": {"class"}, "div": {"class"}, "mark": set()}
+classes = {"stream", "code", "cut", "banner", "ok"}
+seen = set()
+class P(html.parser.HTMLParser):
+    def handle_starttag(self, tag, attrs):
+        assert tag in allowed, tag
+        for k, v in attrs:
+            assert k in allowed[tag], (tag, k)
+            if k == "class":
+                assert v in classes, v
+            seen.add((tag, k, v if k != "content" else "csp"))
+        seen.add((tag, None, None))
+    handle_startendtag = handle_starttag
+P().feed(page)
+assert ("meta", "http-equiv", "Content-Security-Policy") in seen
+assert "content=\"default-src 'none'; style-src 'unsafe-inline'\"" in page
+for t in ("mark", "section", "pre", "div"):
+    assert (t, None, None) in seen, t
+assert "\x00" not in page and "�" in page
+assert "&lt;script&gt;alert(1)&lt;/script&gt;" in page and "&quot;&gt;&lt;img src=x onerror=alert(1)&gt;" in page
+assert "&amp;amp;" in page
+assert run not in page and repo not in page and home not in page, "local path on the page"
+assert "&lt;repo&gt;/a" in page and "~/b" in page
+assert "<mark>    2 |   narrate(" in page
+assert "cut: 4194304 more bytes" in page, "5 MiB stream"
+assert "cut: 1887437 more bytes" in page, "all-& stream"
+for block in re.findall(r'<div class="stream">(.*?)</div>', page, re.S):
+    body = re.sub(r'<p class="cut">[^<]*</p>|</?pre( class="code")?>|</?mark>', "", block)
+    assert len(body.encode()) <= 1 << 20, len(body.encode())
+assert len(raw) < 6 << 20
+EOF
+check "nothing from a stream reaches the page unescaped (no <script or <img anywhere)" bash -c \
+  '! grep -q "<script\|<img" "$1"' _ "$run/report.html"
+cp "$run/report.html" "$t/report.before"
+printf 'edited' >"$repo/demo/showcase/query.txt"
+printf 'edited' >"$repo/demo/showcase/variants/03-reworded.txt"
+rc=0; env -i PATH="$PATH" HOME="$t/home" "$repo/scripts/showcase" report "$run" "$t/report.after" >"$t/out" 2>&1 || rc=$?
+check "editing demo/showcase after a run does not change its report" bash -c '[[ $1 == 0 ]] && cmp -s "$2" "$3"' _ "$rc" "$t/report.before" "$t/report.after"
+git -C "$repo" checkout -q -- demo
+
+# --- the report's read rules (B4r): refused before any output ----------------------------------
+report_refused() { # what; the run dir is $1 after the mutation
+  local what="$1" r="$2"
+  rm -f "$t/r.html"
+  rc=0; env -i PATH="$PATH" HOME="$t/home" "$repo/scripts/showcase" report "$r" "$t/r.html" >"$t/out" 2>&1 || rc=$?
+  check "report refuses $what (exit 1, no output written)" test "$rc" = 1 -a ! -e "$t/r.html"
+}
+fresh() { rm -rf "$t/runs/rr"; cp -R "$t/runs/r2" "$t/runs/rr"; chmod 700 "$t/runs/rr"; }
+echo "secret-file-content" >"$t/elsewhere"
+fresh; rm "$t/runs/rr/steps/03-show/stdout"; ln -s "$t/elsewhere" "$t/runs/rr/steps/03-show/stdout"
+report_refused "a symlinked stream" "$t/runs/rr"
+fresh; mkdir "$t/runs/rr/steps/12-serve-08"
+report_refused "an unlisted step directory" "$t/runs/rr"
+fresh; python3 -I -c 'import json,sys; p=sys.argv[1]; j=json.load(open(p)); j["steps"].append("../../etc"); json.dump(j, open(p,"w"))' "$t/runs/rr/run.json"
+report_refused "a step name outside the pattern" "$t/runs/rr"
+fresh; mv "$t/runs/rr/steps/03-show" "$t/runs/rr/show-real"; ln -s "$t/runs/rr/show-real" "$t/runs/rr/steps/03-show"
+report_refused "a symlinked step directory" "$t/runs/rr"
+fresh; rm "$t/runs/rr/inputs/query.txt"; ln -s "$t/elsewhere" "$t/runs/rr/inputs/query.txt"
+report_refused "a symlinked input" "$t/runs/rr"
+fresh; chmod 770 "$t/runs/rr"
+report_refused "a group-writable run directory" "$t/runs/rr"
+fresh; python3 -I -c 'import json,sys; p=sys.argv[1]; j=json.load(open(p)); j["steps"] += ["%02d-serve-%02d" % (i, i) for i in range(20, 26)]; json.dump(j, open(p,"w"))' "$t/runs/rr/run.json"
+report_refused "more than 16 steps" "$t/runs/rr"
+fresh; rm "$t/runs/rr/steps/05-serve-01/stderr"; mkfifo "$t/runs/rr/steps/05-serve-01/stderr"
+report_refused "a stream that is not a regular file" "$t/runs/rr"
+
+# --- B3t: the sentinel and the key never reach an artifact ---------------------------------------
+check "no test artifact holds the unrelated sentinel or the key" bash -c \
+  '! grep -rqaF -D skip -e "$2" -e "$3" "$1"' _ "$t" "$sentinel" "$keysent"
+
+if ((fails)); then echo "showcase.test.sh: $fails failure(s)"; exit 1; fi
+echo "showcase.test.sh: all passed"
