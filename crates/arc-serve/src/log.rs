@@ -5,13 +5,19 @@
 //! This module is only the store: [`ServeLog::append`] takes a [`LogRecord`] (the reserved
 //! keys `time`, `outcome`, `reason`, the non-raw fields and a separate raw part) and writes it
 //! as one line, after
-//! - **the secret gate (F2):** every string and key is scanned for the markers
+//! - **bounded input (F3):** a field holding a string or key over [`MAX_STRING_BYTES`] or an
+//!   array or object over [`MAX_MEMBERS`] members (anywhere in it) is dropped whole before
+//!   any scan or measurement, and so is the raw part when one of its fields does; each is
+//!   listed under `"cut"`. The checks never enter such a container, so an append's scratch is
+//!   bounded by these limits and the depth limit, whatever the caller passes;
+//! - **the secret gate (F2):** every retained string and key is scanned whole for the markers
 //!   [`arc_llm::has_secret_marker`] refuses, Hugging Face `hf_` tokens, and an optional
-//!   caller scan ([`ServeLog::with_secret_scan`]), over the concatenations of a
-//!   part's strings (so a key split across array elements is caught), in overlapping 64 KiB
-//!   windows (bounded memory; a secret up to 4 KiB long is always seen whole); a hit in the
-//!   non-raw part writes only the reserved keys, else a hit in the raw part drops the raw
-//!   part; either way the line carries `"secret_dropped": "fields" | "raw"`;
+//!   caller scan ([`ServeLog::with_secret_scan`]), alone and joined with the two strings
+//!   before it (so a key split across array elements is caught); a hit in the non-raw part
+//!   writes only the reserved keys, else a hit in the raw part drops the raw part; either way
+//!   the line carries `"secret_dropped": "fields" | "raw"`. What the cut keeps is scanned
+//!   again, all of it joined at once (it fits one line), since shortening a string can make a
+//!   match with the next one;
 //! - **the cut (F3):** a line over [`MAX_RECORD_BYTES`] (newline included) drops the raw part,
 //!   then shortens the longest other strings and arrays, the per-key scores
 //!   ([`SCORES_FIELD`]) last, never cutting bytes, and lists what it cut under `"cut"`. Values
@@ -20,10 +26,13 @@
 //! The file (F3): `serve.jsonl` holds at most the cap (1 MiB) after every append; an append
 //! that would pass it first renames it to `serve.1.jsonl`. Writers take an exclusive `flock`
 //! on the opened log directory (which rotation never renames), waiting at most
-//! [`LOCK_WAIT`]; a torn last line is cut back to the last complete one before appending. The
-//! directory and files are checked on their handles and opened relative to the opened
-//! directory without following links; anything unexpected is a [`LogError`] naming the path,
-//! never repaired. Which fields a record has, and who writes it, is M5/08f2.
+//! [`LOCK_WAIT`]; a torn last line is cut back to the last complete one before appending. A
+//! missing directory is created relative to the directory above it, already opened, never
+//! reopened by name; the directory and files are checked on their handles and opened
+//! relative to the opened directory without following links; no mode is ever changed, and
+//! anything unexpected (one created short of `0700`/`0600` under the umask included) is a
+//! [`LogError`] naming the path, never repaired. Which fields a record has, and who writes
+//! it, is M5/08f2.
 //!
 //! [`check_store_path`] is F4's store-path check (the calls are M5/08g's): a store must not
 //! be, hold or sit inside the log directory.
@@ -61,6 +70,13 @@ pub const SCORES_FIELD: &str = "scores";
 pub const MAX_FIELDS: usize = 256;
 /// Longest field name, and longest `outcome` or `reason` code, in bytes.
 pub const MAX_NAME_BYTES: usize = 64;
+/// Longest string or object key anywhere in a value, in UTF-8 bytes (the record cap): a field
+/// holding a longer one is dropped whole before any scan or measurement and listed in `cut`.
+pub const MAX_STRING_BYTES: usize = MAX_RECORD_BYTES;
+/// Most members of an array or object anywhere in a value: a field holding a wider one is
+/// dropped whole before any scan or measurement and listed in `cut` (F1's scores have at most
+/// this many).
+pub const MAX_MEMBERS: usize = 4096;
 
 /// A caller's extra secret scan: whether a string may hold a secret.
 type Scan = Arc<dyn Fn(&str) -> bool + Send + Sync>;
@@ -197,6 +213,12 @@ pub enum LogProblem {
     /// log wrote.
     #[error("larger than the log writes")]
     Oversized,
+    /// Created by this append with fewer permissions than the log needs (`0700` for a
+    /// directory, `0600` for a file): the process umask removed owner bits. Never repaired.
+    #[error(
+        "created with mode {0:04o}, short of what the log needs (the umask removed owner bits)"
+    )]
+    Restricted(u32),
 }
 
 /// A serve-log failure. It never changes a serve's answer or error (F4, M5/08f2); the CLI
@@ -339,9 +361,9 @@ impl ServeLog {
     /// [`LogError::InvalidRecord`] before anything is opened; [`LogError::Unsafe`],
     /// [`LogError::Busy`], [`LogError::Io`] from the directory and files. Never a panic.
     pub fn append(&self, record: &LogRecord) -> Result<Written, LogError> {
-        record::validate(record)?;
+        let bounds = record::validate(record)?;
         let scan = self.scan.as_deref();
-        let line = record::render(record, &|s| record::is_secret(s, scan))?;
+        let line = record::render(record, &bounds, &|s| record::is_secret(s, scan))?;
         let rotated = file::append_line(&self.dir, self.cap, &line.bytes)?;
         Ok(Written {
             secret_dropped: line.secret_dropped,

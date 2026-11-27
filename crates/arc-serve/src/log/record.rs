@@ -5,7 +5,10 @@ use std::borrow::Cow;
 use serde_json::Value;
 
 use super::SecretDropped;
-use super::{LogError, LogRecord, MAX_FIELDS, MAX_NAME_BYTES, MAX_RECORD_BYTES, SCORES_FIELD};
+use super::{
+    LogError, LogRecord, MAX_FIELDS, MAX_MEMBERS, MAX_NAME_BYTES, MAX_RECORD_BYTES,
+    MAX_STRING_BYTES, SCORES_FIELD,
+};
 
 /// Keys the writer owns: the record's reserved keys and its marks.
 const RESERVED: [&str; 6] = ["time", "outcome", "reason", "raw", "secret_dropped", "cut"];
@@ -13,11 +16,6 @@ const RESERVED: [&str; 6] = ["time", "outcome", "reason", "raw", "secret_dropped
 const HF_MIN_TAIL: usize = 20;
 /// Deepest nesting of arrays and objects in a value.
 const MAX_DEPTH: usize = 32;
-/// Bytes of concatenated text each secret scan sees at once.
-const SCAN_WINDOW: usize = 64 * 1024;
-/// Bytes each scan window repeats from the one before, so a secret up to this long is always
-/// whole in some window.
-const SCAN_OVERLAP: usize = 4 * 1024;
 /// A measured size past this is "too big for one line" (the exact size is never needed).
 const SIZE_LIMIT: usize = MAX_RECORD_BYTES + 1;
 
@@ -28,11 +26,21 @@ pub(super) struct Line {
     pub(super) cut: Vec<String>,
 }
 
+/// Which fields the bounded-input rule drops whole (`validate`): per non-raw field, and the
+/// raw part as one.
+pub(super) struct Bounds {
+    /// Per non-raw field, in order: whether it holds a value past the bounds.
+    fields: Vec<bool>,
+    /// Whether some raw field does (the raw part is only ever dropped whole).
+    raw: bool,
+}
+
 /// The writer's input rules (module docs of `log`): kebab-case codes, `[a-z0-9_]` names, no
 /// reserved key among the non-raw fields, at most [`MAX_FIELDS`] in each part, values nested
-/// at most [`MAX_DEPTH`] deep. Errors never echo a code, a name or a value (one could hold a
+/// at most [`MAX_DEPTH`] deep (inside what is kept). Returns which fields hold a value past
+/// the input bounds (`bounds`). Errors never echo a code, a name or a value (one could hold a
 /// secret, and the error is printed on stderr).
-pub(super) fn validate(record: &LogRecord) -> Result<(), LogError> {
+pub(super) fn validate(record: &LogRecord) -> Result<Bounds, LogError> {
     let invalid = |what: &str| Err(LogError::InvalidRecord(what.to_owned()));
     let code_ok = |c: &str| {
         (1..=MAX_NAME_BYTES).contains(&c.len())
@@ -57,32 +65,72 @@ pub(super) fn validate(record: &LogRecord) -> Result<(), LogError> {
         if fields.iter().any(|(k, _)| !name_ok(k)) {
             return invalid("a field name is not 1-64 bytes of [a-z0-9_]");
         }
-        if fields.iter().any(|(_, v)| too_deep(v)) {
-            return invalid("a value is nested more than 32 deep");
-        }
     }
     if (record.fields.iter()).any(|(k, _)| RESERVED.contains(&k.as_str())) {
         return invalid("a non-raw field uses a reserved name");
     }
-    Ok(())
+    let too_deep = || LogError::InvalidRecord("a value is nested more than 32 deep".to_owned());
+    let fields = (record.fields.iter())
+        .map(|(_, v)| bounds(v).ok_or_else(too_deep))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut raw = false;
+    for (_, v) in &record.raw {
+        raw |= bounds(v).ok_or_else(too_deep)?;
+    }
+    Ok(Bounds { fields, raw })
 }
 
-/// Whether `value` nests arrays or objects more than [`MAX_DEPTH`] deep, checked without
-/// recursion (so the later recursive walks and serialization stay within the stack).
-fn too_deep(value: &Value) -> bool {
-    let mut stack = vec![(value, 0usize)];
-    while let Some((v, depth)) = stack.pop() {
-        let children: Box<dyn Iterator<Item = &Value>> = match v {
-            Value::Array(items) => Box::new(items.iter()),
-            Value::Object(map) => Box::new(map.values()),
-            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => continue,
-        };
-        if depth >= MAX_DEPTH {
-            return true;
-        }
-        stack.extend(children.map(|c| (c, depth + 1)));
+/// Whether `value` holds a string or object key longer than [`MAX_STRING_BYTES`], or an
+/// array or object with more than [`MAX_MEMBERS`] members (bounded input, F3); `None` when it
+/// nests arrays and objects more than [`MAX_DEPTH`] deep. Walked without recursion with one
+/// iterator per level, and a container past the bound is never entered, so the scratch is
+/// bounded by the depth limit however wide or long the value.
+fn bounds(value: &Value) -> Option<bool> {
+    enum Level<'v> {
+        Array(std::slice::Iter<'v, Value>),
+        Object(serde_json::map::Iter<'v>),
     }
-    false
+    let mut oversized = false;
+    let mut stack: Vec<Level<'_>> = Vec::with_capacity(MAX_DEPTH);
+    let mut next = Some(value);
+    loop {
+        let level = match next.take() {
+            Some(Value::String(s)) => {
+                oversized |= s.len() > MAX_STRING_BYTES;
+                None
+            }
+            Some(Value::Array(items)) if items.len() > MAX_MEMBERS => {
+                oversized = true;
+                None
+            }
+            Some(Value::Object(map)) if map.len() > MAX_MEMBERS => {
+                oversized = true;
+                None
+            }
+            Some(Value::Array(items)) => Some(Level::Array(items.iter())),
+            Some(Value::Object(map)) => Some(Level::Object(map.iter())),
+            Some(Value::Null | Value::Bool(_) | Value::Number(_)) | None => None,
+        };
+        if let Some(level) = level {
+            if stack.len() >= MAX_DEPTH {
+                return None;
+            }
+            stack.push(level);
+        }
+        let Some(level) = stack.last_mut() else {
+            return Some(oversized);
+        };
+        next = match level {
+            Level::Array(items) => items.next(),
+            Level::Object(members) => members.next().map(|(k, v)| {
+                oversized |= k.len() > MAX_STRING_BYTES;
+                v
+            }),
+        };
+        if next.is_none() {
+            stack.pop();
+        }
+    }
 }
 
 /// Drops `value` without recursion (`Value`'s own drop recurses, so a deeply nested value a
@@ -131,129 +179,105 @@ fn has_hf_token(text: &str) -> bool {
     })
 }
 
-/// A secret scan over the concatenation of many strings, in windows of [`SCAN_WINDOW`] bytes
-/// that overlap by [`SCAN_OVERLAP`], so its memory stays bounded however long the text, and
-/// a secret split across strings (or up to the overlap long) is still seen whole.
-struct Stream<'s> {
-    secret: &'s dyn Fn(&str) -> bool,
+/// One sequence of a part's strings, joined for the secret scan (`PartScan`): each string
+/// with the (non-empty) strings just before it, so a secret split across neighbours is seen
+/// whole. Before the cut each string is joined with the two before it (every split into at
+/// most three consecutive strings is seen; at most three strings of [`MAX_STRING_BYTES`] at
+/// once); for what the cut kept, which fits one line, all of them at once (`whole`).
+struct Joined<'v> {
+    whole: bool,
+    recent: [&'v str; 2],
+    count: usize,
     buf: String,
-    /// Whether `buf` holds text no scan has seen yet.
-    fresh: bool,
-    hit: bool,
 }
 
-impl<'s> Stream<'s> {
-    fn new(secret: &'s dyn Fn(&str) -> bool) -> Self {
+impl<'v> Joined<'v> {
+    fn new(whole: bool) -> Self {
         Self {
-            secret,
+            whole,
+            recent: [""; 2],
+            count: 0,
             buf: String::new(),
-            fresh: false,
-            hit: false,
         }
     }
 
-    fn push(&mut self, mut text: &str) {
-        while !text.is_empty() && !self.hit {
-            let mut take = SCAN_WINDOW.saturating_sub(self.buf.len()).min(text.len());
-            while !text.is_char_boundary(take) {
-                take -= 1;
-            }
-            if take == 0 {
-                self.slide();
-                continue;
-            }
-            let (head, rest) = text.split_at(take);
-            self.buf.push_str(head);
-            self.fresh = true;
-            text = rest;
-            if self.buf.len() + 4 > SCAN_WINDOW {
-                self.slide();
-            }
+    /// Adds `text`; whether the join it closes holds a secret.
+    fn push(&mut self, text: &'v str, secret: &dyn Fn(&str) -> bool) -> bool {
+        if text.is_empty() {
+            return false;
         }
+        if self.whole {
+            self.buf.push_str(text);
+            return false;
+        }
+        let [before, last] = self.recent;
+        self.recent = [last, text];
+        self.count += 1;
+        if self.count == 1 {
+            return false;
+        }
+        self.buf.clear();
+        for part in [before, last, text] {
+            self.buf.push_str(part);
+        }
+        secret(&self.buf)
     }
 
-    /// Scans the window, then keeps only its last [`SCAN_OVERLAP`] bytes.
-    fn slide(&mut self) {
-        self.scan();
-        let mut start = self.buf.len().saturating_sub(SCAN_OVERLAP);
-        while !self.buf.is_char_boundary(start) {
-            start += 1;
-        }
-        self.buf.drain(..start);
-    }
-
-    fn scan(&mut self) {
-        if self.fresh && !self.hit {
-            self.hit = (self.secret)(&self.buf);
-        }
-        self.fresh = false;
-    }
-
-    fn finish(mut self) -> bool {
-        self.scan();
-        self.hit
+    /// For `whole`: whether all the strings joined hold a secret.
+    fn finish(&self, secret: &dyn Fn(&str) -> bool) -> bool {
+        self.whole && !self.buf.is_empty() && secret(&self.buf)
     }
 }
 
-/// Whether a part holds a secret: every string and key alone (one longer than a window in
-/// windows of its own), and within two concatenations (all keys and strings in order, and
-/// the string values alone in order), so a key split across array elements or object values
-/// is caught (as `arc-llm`'s recorder does).
+/// Whether a part holds a secret (F2): every string and key alone (each whole: longer ones
+/// were dropped by the input bounds), and joined with its neighbours in two sequences (all
+/// keys and strings in order, and the string values alone in order), so a key split across
+/// array elements or object values is caught (as `arc-llm`'s recorder does). `whole` joins
+/// all of a sequence at once (`Joined`), for what the cut kept.
 fn part_has_secret<'v>(
     fields: impl IntoIterator<Item = (&'v str, &'v Value)>,
     secret: &dyn Fn(&str) -> bool,
+    whole: bool,
 ) -> bool {
     let mut scan = PartScan {
-        all: Stream::new(secret),
-        values: Stream::new(secret),
+        all: Joined::new(whole),
+        values: Joined::new(whole),
         secret,
-        alone: false,
+        hit: false,
     };
     for (k, v) in fields {
         scan.key(k);
         scan.walk(v);
+        if scan.hit {
+            return true;
+        }
     }
-    let PartScan {
-        all, values, alone, ..
-    } = scan;
-    alone | all.finish() | values.finish()
+    scan.all.finish(secret) || scan.values.finish(secret)
 }
 
 /// The scans of one part (`part_has_secret`).
-struct PartScan<'s> {
-    all: Stream<'s>,
-    values: Stream<'s>,
+struct PartScan<'s, 'v> {
+    all: Joined<'v>,
+    values: Joined<'v>,
     secret: &'s dyn Fn(&str) -> bool,
-    /// Whether some string or key alone was a hit.
-    alone: bool,
+    hit: bool,
 }
 
-impl PartScan<'_> {
-    fn one(&mut self, text: &str) {
-        if self.alone {
-            return;
-        }
-        self.alone = if text.len() <= SCAN_WINDOW {
-            (self.secret)(text)
-        } else {
-            let mut own = Stream::new(self.secret);
-            own.push(text);
-            own.finish()
-        };
-    }
-
-    fn key(&mut self, key: &str) {
-        self.one(key);
-        self.all.push(key);
+impl<'v> PartScan<'_, 'v> {
+    fn key(&mut self, key: &'v str) {
+        self.hit = self.hit || (self.secret)(key) || self.all.push(key, self.secret);
     }
 
     /// Feeds `value`'s keys and strings (depth checked by `validate`).
-    fn walk(&mut self, value: &Value) {
+    fn walk(&mut self, value: &'v Value) {
+        if self.hit {
+            return;
+        }
         match value {
             Value::String(s) => {
-                self.one(s);
-                self.all.push(s);
-                self.values.push(s);
+                self.hit = (self.secret)(s)
+                    || self.all.push(s, self.secret)
+                    || self.values.push(s, self.secret);
             }
             Value::Array(items) => items.iter().for_each(|v| self.walk(v)),
             Value::Object(map) => map.iter().for_each(|(k, v)| {
@@ -284,7 +308,8 @@ impl std::io::Write for Counter {
 }
 
 /// `value`'s exact serialized length, counted without storing it (the cut's order between
-/// fields longer than one line).
+/// fields longer than one line). Unlike [`json_len`] it never stops early: the time grows
+/// with the value, the memory does not.
 fn exact_len(value: &Value) -> Result<usize, LogError> {
     struct Count(usize);
     impl std::io::Write for Count {
@@ -381,8 +406,13 @@ fn cut_len(cut: &[&str], extra: Option<&str>) -> usize {
     }
 }
 
-/// The record as one line after the secret gate (F2) and the cut (F3). `validate` ran.
-pub(super) fn render(record: &LogRecord, secret: &dyn Fn(&str) -> bool) -> Result<Line, LogError> {
+/// The record as one line after the bounded-input drop, the secret gate (F2) and the cut
+/// (F3). `bounds` is what `validate` returned for `record`.
+pub(super) fn render(
+    record: &LogRecord,
+    bounds: &Bounds,
+    secret: &dyn Fn(&str) -> bool,
+) -> Result<Line, LogError> {
     // The codes are written as they are, before any gate: one that may hold a secret (only a
     // caller's scan can match a kebab-case code) refuses the record.
     if secret(&record.outcome) || record.reason.as_deref().is_some_and(secret) {
@@ -398,18 +428,40 @@ pub(super) fn render(record: &LogRecord, secret: &dyn Fn(&str) -> bool) -> Resul
         prefix.push_str(reason);
         prefix.push('"');
     }
+    // Bounded input: a field holding a value past the bounds, and the raw part when one of
+    // its fields does, are dropped whole and listed before anything scans or measures them.
+    let mut oversized: Vec<&str> = Vec::new();
+    if bounds.raw {
+        oversized.push("raw");
+    }
+    let raw: &[(String, Value)] = if bounds.raw { &[] } else { &record.raw };
+    let mut fields = Vec::with_capacity(record.fields.len());
+    for ((k, v), &over) in record.fields.iter().zip(&bounds.fields) {
+        if over {
+            oversized.push(k);
+        } else {
+            fields.push((k.as_str(), v));
+        }
+    }
     // The non-raw part first: a secret in both parts drops the fields (the stronger drop).
-    let mut dropped = if part_has_secret(pairs(&record.fields), secret) {
+    let mut dropped = if part_has_secret(fields.iter().copied(), secret, false) {
         Some(SecretDropped::Fields)
-    } else if part_has_secret(pairs(&record.raw), secret) {
+    } else if part_has_secret(pairs(raw), secret, false) {
         Some(SecretDropped::Raw)
     } else {
         None
     };
     loop {
-        let (line, kept) = cut_to_fit(record, &prefix, dropped, secret)?;
-        // What is kept fits one line, so one scan window: a secret the windows of the whole
-        // record missed (longer than their overlap, across a boundary) is seen whole here.
+        let parts = Parts {
+            prefix: &prefix,
+            fields: &fields,
+            raw,
+            oversized: &oversized,
+        };
+        let (line, kept) = cut_to_fit(&parts, dropped, secret)?;
+        // What is kept fits one line, so it is scanned whole (each string alone and all of
+        // them joined): a secret the cut made (a shortened string joined with the next one) or
+        // split across more than three strings is caught here.
         let escalate = match kept {
             Kept::Fields if dropped != Some(SecretDropped::Fields) => Some(SecretDropped::Fields),
             Kept::Raw if dropped.is_none() => Some(SecretDropped::Raw),
@@ -422,6 +474,15 @@ pub(super) fn render(record: &LogRecord, secret: &dyn Fn(&str) -> bool) -> Resul
     }
 }
 
+/// A record's parts after the bounded-input drop: what the cut works on.
+struct Parts<'a> {
+    prefix: &'a str,
+    fields: &'a [(&'a str, &'a Value)],
+    raw: &'a [(String, Value)],
+    /// The parts dropped whole for the input bounds (`raw` first), listed first in `cut`.
+    oversized: &'a [&'a str],
+}
+
 /// Which retained part, if any, held a secret after the cut.
 enum Kept {
     Clean,
@@ -429,26 +490,26 @@ enum Kept {
     Raw,
 }
 
-/// The line for `record` with the parts `dropped` left out, cut to fit (F3), and whether
-/// what it kept still holds a secret.
-fn cut_to_fit(
-    record: &LogRecord,
-    prefix: &str,
+/// The line for `parts` with the part `dropped` left out, cut to fit (F3), and whether what
+/// it kept still holds a secret. A secret in the fields writes only the reserved keys and the
+/// mark (no `cut`).
+fn cut_to_fit<'a>(
+    parts: &Parts<'a>,
     dropped: Option<SecretDropped>,
     secret: &dyn Fn(&str) -> bool,
 ) -> Result<(Line, Kept), LogError> {
     let secret_dropped = dropped;
-    let (fields, raw) = match dropped {
-        Some(SecretDropped::Fields) => (&[][..], &[][..]),
-        Some(SecretDropped::Raw) => (&record.fields[..], &[][..]),
-        None => (&record.fields[..], &record.raw[..]),
+    let prefix = parts.prefix;
+    let (fields, raw, mut cut): (_, _, Vec<&str>) = match dropped {
+        Some(SecretDropped::Fields) => (&[][..], &[][..], Vec::new()),
+        Some(SecretDropped::Raw) => (parts.fields, &[][..], parts.oversized.to_vec()),
+        None => (parts.fields, parts.raw, parts.oversized.to_vec()),
     };
     let mut fields = (fields.iter())
-        .map(|(k, v)| Field::new(k, v))
-        .collect::<Result<Vec<_>, _>>()?;
+        .map(|&(k, v)| Field::new(k, v))
+        .collect::<Result<Vec<Field<'a>>, _>>()?;
     let mut raw = Raw::new(raw)?;
     let mark = secret_dropped.map(|m| format!(",\"secret_dropped\":\"{}\"", m.code()));
-    let mut cut: Vec<&str> = Vec::new();
     loop {
         let base = prefix.len()
             + fields.iter().map(Field::entry_len).sum::<usize>()
@@ -496,9 +557,13 @@ fn cut_to_fit(
             cut.push(key);
         }
     }
-    let kept = if part_has_secret(fields.iter().map(|f| (f.key, f.value.as_ref())), secret) {
+    let kept = if part_has_secret(
+        fields.iter().map(|f| (f.key, f.value.as_ref())),
+        secret,
+        true,
+    ) {
         Kept::Fields
-    } else if (raw.as_ref()).is_some_and(|r| part_has_secret(pairs(r.fields), secret)) {
+    } else if (raw.as_ref()).is_some_and(|r| part_has_secret(pairs(r.fields), secret, true)) {
         Kept::Raw
     } else {
         Kept::Clean

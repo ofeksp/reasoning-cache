@@ -10,8 +10,9 @@ use std::time::{Duration, Instant};
 use serde_json::{Map, Value, json};
 
 use super::{
-    LIVE_FILE, LOCK_WAIT, LogError, LogProblem, LogRecord, MAX_LOG_FILE_BYTES, MAX_RECORD_BYTES,
-    ROTATED_FILE, SCORES_FIELD, SecretDropped, ServeLog, StorePathError, check_store_path,
+    LIVE_FILE, LOCK_WAIT, LogError, LogProblem, LogRecord, MAX_LOG_FILE_BYTES, MAX_MEMBERS,
+    MAX_RECORD_BYTES, MAX_STRING_BYTES, ROTATED_FILE, SCORES_FIELD, SecretDropped, ServeLog,
+    StorePathError, check_store_path,
 };
 
 /// A temp directory with a private `reasoning-cache` parent (as D45 wants) and the log
@@ -246,7 +247,7 @@ fn cut_drops_raw_first() {
     let log = ServeLog::in_dir(&dir);
     let mut r = record("fallback");
     r.insert("template", json!("t".repeat(1000)));
-    r.insert_raw("question", json!("q".repeat(70_000)));
+    r.insert_raw("question", json!("q".repeat(65_000)));
     let w = log.append(&r).unwrap();
     assert_eq!(w.cut, ["raw"]);
     let last = lines(&log.live_path()).pop().unwrap();
@@ -303,6 +304,12 @@ fn cut_shortens_longest_fields_then_scores() {
     assert_eq!(last[SCORES_FIELD], scores);
 }
 
+/// `n` distinct 16-digit numbers (17 bytes each with the comma): 4,096 of them fill more than
+/// one line within [`MAX_MEMBERS`].
+fn big_numbers(n: usize) -> Vec<u64> {
+    (0..n as u64).map(|i| 1_000_000_000_000_000 + i).collect()
+}
+
 /// When nothing else is left to shorten, the scores are shortened (their prefix kept).
 #[test]
 fn cut_reaches_scores_last() {
@@ -310,14 +317,14 @@ fn cut_reaches_scores_last() {
     let log = ServeLog::in_dir(&dir);
     let mut r = record("fallback");
     r.insert("n", json!(1));
-    r.insert(SCORES_FIELD, json!((0..20_000).collect::<Vec<u32>>()));
+    r.insert(SCORES_FIELD, json!(big_numbers(MAX_MEMBERS))); // ~70 KB
     let w = log.append(&r).unwrap();
     assert_eq!(w.cut, [SCORES_FIELD]);
     let last = lines(&log.live_path()).pop().unwrap();
     let scores = last[SCORES_FIELD].as_array().unwrap();
-    assert!(!scores.is_empty() && scores.len() < 20_000);
-    for (i, s) in scores.iter().enumerate() {
-        assert_eq!(s, &json!(i));
+    assert!(!scores.is_empty() && scores.len() < MAX_MEMBERS);
+    for (s, want) in scores.iter().zip(big_numbers(MAX_MEMBERS)) {
+        assert_eq!(s, &json!(want));
     }
     assert_eq!(last["n"], json!(1));
     assert!(*line_len(&log.live_path()).last().unwrap() <= MAX_RECORD_BYTES);
@@ -1068,14 +1075,15 @@ fn split_credential_in_raw_array_is_dropped() {
         log.append(&r).unwrap().secret_dropped,
         Some(SecretDropped::Fields)
     );
-    // Splits and markers across a scan window's boundary are still seen.
+    // A split after a long neighbour, and a marker anywhere in a string up to the bound, are
+    // seen (each string is scanned whole, alone and joined with its neighbours).
     let mut r = record("fallback");
-    r.insert_raw("values", json!(["q".repeat(200_000), "sk-", "ant-"]));
+    r.insert_raw("values", json!(["q".repeat(60_000), "sk-", "ant-"]));
     assert_eq!(
         log.append(&r).unwrap().secret_dropped,
         Some(SecretDropped::Raw)
     );
-    for at in [65_530, 65_533, 65_536, 61_440, 200_000] {
+    for at in [0, 1, 4_096, 61_440, MAX_STRING_BYTES - 16] {
         let mut r = record("fallback");
         let question = format!("{}sk-ant-{}", "q".repeat(at), "q".repeat(9));
         r.insert_raw("question", json!(question));
@@ -1085,6 +1093,16 @@ fn split_credential_in_raw_array_is_dropped() {
             "{at}"
         );
     }
+    // Past the bound the raw part is dropped whole, unscanned, for its size.
+    let mut r = record("fallback");
+    let question = format!(
+        "{}sk-ant-{}",
+        "q".repeat(MAX_STRING_BYTES - 15),
+        "q".repeat(9)
+    );
+    r.insert_raw("question", json!(question));
+    let w = log.append(&r).unwrap();
+    assert_eq!((w.secret_dropped, w.cut), (None, vec!["raw".to_owned()]));
     let text = fs::read_to_string(log.live_path()).unwrap();
     assert!(!text.contains("sk-") && !text.contains(&key), "{text}");
 }
@@ -1201,7 +1219,14 @@ fn cut_list_room_after_raw() {
 fn secret_mark_is_counted_in_the_cut() {
     let (_tmp, dir) = setup();
     let log = ServeLog::in_dir(&dir);
-    for pad in [65_400usize, 65_450, 65_480, 65_500, 65_520, 70_000] {
+    for pad in [
+        65_400usize,
+        65_450,
+        65_480,
+        65_500,
+        65_520,
+        MAX_STRING_BYTES,
+    ] {
         let mut r = LogRecord::at(1, "fallback", None);
         r.insert("template", json!("t".repeat(pad)));
         r.insert_raw("question", json!("sk-ant-x"));
@@ -1219,9 +1244,9 @@ fn shortened_string_fills_the_line_exactly() {
     let (_tmp, dir) = setup();
     let log = ServeLog::in_dir(&dir);
     for (big, slack) in [
-        ("t".repeat(70_000), 0),
-        (" ".repeat(70_000), 0),
-        ("é".repeat(40_000), 1),
+        ("t".repeat(MAX_STRING_BYTES), 0),
+        (" ".repeat(MAX_STRING_BYTES), 0),
+        ("é".repeat(MAX_STRING_BYTES / 2), 1),
     ] {
         let mut r = LogRecord::at(1, "fallback", None);
         r.insert("template", json!(big));
@@ -1235,19 +1260,43 @@ fn shortened_string_fills_the_line_exactly() {
 }
 
 /// An array is shortened to the longest prefix that fits (commas counted): the line ends
-/// within one element of 64 KiB, and an array of tiny elements is not emptied (T6).
+/// within one element (17 bytes here) of 64 KiB, and the array is not emptied (T6).
 #[test]
 fn shortened_array_fills_the_line() {
     let (_tmp, dir) = setup();
     let log = ServeLog::in_dir(&dir);
     let mut r = LogRecord::at(1, "fallback", None);
-    r.insert(SCORES_FIELD, json!(vec![1u8; 40_000]));
+    r.insert(SCORES_FIELD, json!(big_numbers(MAX_MEMBERS)));
     assert_eq!(log.append(&r).unwrap().cut, [SCORES_FIELD]);
     let len = last_line(&log.live_path()).len();
     assert!(
-        (MAX_RECORD_BYTES - 2..=MAX_RECORD_BYTES).contains(&len),
+        (MAX_RECORD_BYTES - 17..=MAX_RECORD_BYTES).contains(&len),
         "{len}"
     );
+    let last = lines(&log.live_path()).pop().unwrap();
+    assert_ne!(last[SCORES_FIELD].as_array().unwrap().len(), 0);
+}
+
+/// An array is cut to the longest prefix that fits: with one-byte elements the line ends
+/// within one byte of 64 KiB, whatever the parity of the rest of the line (tests r2, T-m4;
+/// adapted to [`MAX_MEMBERS`]: the array is the longest of nine fields, so it alone is cut).
+#[test]
+fn array_cut_is_exact_for_both_parities() {
+    let (_tmp, dir) = setup();
+    let log = ServeLog::in_dir(&dir);
+    for outcome in ["fallback", "fallbacks"] {
+        let mut r = LogRecord::at(1, outcome, None);
+        r.insert("diffs", json!(vec![1u8; MAX_MEMBERS])); // 8,193 bytes
+        for i in 0..8 {
+            r.insert(format!("pad{i}"), json!("p".repeat(7_500)));
+        }
+        assert_eq!(log.append(&r).unwrap().cut, ["diffs"], "{outcome}");
+        let len = last_line(&log.live_path()).len();
+        assert!(
+            (MAX_RECORD_BYTES - 1..=MAX_RECORD_BYTES).contains(&len),
+            "{outcome}: {len}"
+        );
+    }
 }
 
 /// F3's order: every other string or array, short ones too, is cut before the scores (R2).
@@ -1257,7 +1306,7 @@ fn short_fields_are_cut_before_scores() {
     let log = ServeLog::in_dir(&dir);
     let mut r = LogRecord::at(1, "fallback", None);
     r.insert("label", json!("s".repeat(60)));
-    r.insert(SCORES_FIELD, json!(vec![1u8; 40_000]));
+    r.insert(SCORES_FIELD, json!(big_numbers(MAX_MEMBERS)));
     let w = log.append(&r).unwrap();
     assert_eq!(w.cut, ["label", SCORES_FIELD]);
     let last = lines(&log.live_path()).pop().unwrap();
@@ -1412,38 +1461,68 @@ fn rotated_symlink_exposed_or_dir_is_refused_before_rotating() {
 
 const UMASK_CHILD_ENV: &str = "ARC_SERVE_LOG_TEST_UMASK";
 
-/// Under a umask that strips owner bits, the created log directory and file still get
-/// `0700`/`0600` (the `fchmod` on what this call created; T9). A child process, as the umask
-/// is process-wide.
+/// No repair (F3, K3): under umask 022 and 002 the log's directories and file are created
+/// `0700`/`0600`; under a umask that strips owner bits (0277) each directory or file this
+/// append creates (a missing ancestor, the parent, `serve-log`, the live file) is a log failure
+/// naming it and its mode, left as created: nothing is ever chmodded. Each umask runs in a
+/// child process (the umask is process-wide) that sets it before creating anything, so the
+/// result does not depend on the umask the suite runs under (T-M1).
 #[test]
 fn created_modes_hold_under_a_hostile_umask() {
-    if std::env::var(UMASK_CHILD_ENV).is_err() {
+    let Ok(mask) = std::env::var(UMASK_CHILD_ENV) else {
         let exe = std::env::current_exe().unwrap();
-        let status = std::process::Command::new(exe)
-            .args([
-                "--exact",
-                "log::tests::created_modes_hold_under_a_hostile_umask",
-            ])
-            .env(UMASK_CHILD_ENV, "1")
-            .stdout(std::process::Stdio::null())
-            .status()
-            .unwrap();
-        assert!(status.success());
+        for mask in ["022", "002", "277"] {
+            let status = std::process::Command::new(&exe)
+                .args([
+                    "--exact",
+                    "log::tests::created_modes_hold_under_a_hostile_umask",
+                ])
+                .env(UMASK_CHILD_ENV, mask)
+                .stdout(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success(), "umask {mask}");
+        }
+        return;
+    };
+    let mask = rustix::fs::RawMode::from_str_radix(&mask, 8).unwrap();
+    rustix::process::umask(rustix::fs::Mode::from_raw_mode(mask));
+    let private = |p: &Path, m: u32| fs::set_permissions(p, fs::Permissions::from_mode(m)).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    private(tmp.path(), 0o700);
+    let state = tmp.path().join("state");
+    let parent = state.join("reasoning-cache");
+    let dir = parent.join("serve-log");
+    let log = ServeLog::in_dir(&dir);
+    if mask & 0o700 == 0 {
+        log.append(&record("hit")).unwrap();
+        for d in [&state, &parent, &dir] {
+            assert_eq!(mode(d), 0o700, "{}", d.display());
+        }
+        assert_eq!(mode(&log.live_path()), 0o600);
         return;
     }
-    let (_tmp, dir) = setup();
-    let tmp = tempfile::tempdir().unwrap(); // made before the umask changes
-    rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o277));
-    let log = ServeLog::in_dir(&dir);
-    log.append(&record("hit")).unwrap();
-    assert_eq!(mode(&dir), 0o700);
-    assert_eq!(mode(&log.live_path()), 0o600);
-    // A missing parent under a private grandparent is made `0700` too (Codex r2 #5).
-    let parent = tmp.path().join("reasoning-cache");
-    let log = ServeLog::in_dir(parent.join("serve-log"));
-    log.append(&record("hit")).unwrap();
-    assert_eq!(mode(&parent), 0o700);
-    assert_eq!(mode(log.dir()), 0o700);
+    let refused = |path: &Path, created: u32| {
+        let e = log.append(&record("hit")).unwrap_err();
+        assert_eq!(
+            unsafe_problem(&e),
+            Some((path.to_owned(), LogProblem::Restricted(created)))
+        );
+        let text = e.to_string();
+        assert!(
+            text.contains("umask") && text.contains(&format!("{created:04o}")),
+            "{text}"
+        );
+        assert_eq!(mode(path), created, "never chmodded: {}", path.display());
+    };
+    refused(&state, 0o500);
+    private(&state, 0o700); // the user's repair, as the error asks
+    refused(&parent, 0o500);
+    assert!(fs::read_dir(&parent).unwrap().next().is_none());
+    private(&parent, 0o700);
+    refused(&dir, 0o500);
+    private(&dir, 0o700);
+    refused(&log.live_path(), 0o400);
 }
 
 /// An existing regular live file this user cannot open (mode 000) is an I/O error, not "not a
@@ -1584,38 +1663,158 @@ fn caller_scan_sees_each_raw_value() {
     );
 }
 
-/// A secret longer than the scan windows' overlap, across a window boundary, is caught in
-/// what the cut keeps (which fits one window).
+/// A secret the cut itself makes is caught by the scan of what the cut keeps (K5): before
+/// the cut, `…hf_ab!!!…` (13 `!`) and the next string `ccc…` hold no token, alone or joined
+/// (the `!` ends it); the cut removes exactly the 13 `!`, and `hf_ab` joined with `ccc…` is
+/// a Hugging Face token. Without the post-cut scan the line would carry it.
 #[test]
-fn window_crossing_credential_is_absent_after_cut() {
+fn secret_made_by_the_cut_is_caught() {
     let (_tmp, dir) = setup();
-    let token = "z".repeat(5_000);
-    let t = token.clone();
-    let log = ServeLog::in_dir(&dir).with_secret_scan(move |s: &str| s.contains(&t));
-    let mut r = record("fallback");
-    r.insert("a", json!("p".repeat(61_000)));
-    r.insert("b", json!(token));
-    assert_eq!(
-        log.append(&r).unwrap().secret_dropped,
-        Some(SecretDropped::Fields)
-    );
-    assert!(
-        !fs::read_to_string(log.live_path())
-            .unwrap()
-            .contains(&"z".repeat(5_000))
-    );
+    let log = ServeLog::in_dir(&dir);
+    // `{"time":1,"outcome":"fallback"` (30) + `,"a":"…"` (7 + 65,471) + `,"b":"…"` (27) +
+    // `}\n` (2) is 65,537, one byte over; with `,"cut":["a"]` (12) the cut takes 13 bytes.
+    let tail = "!".repeat(13);
+    let a = format!("{}hf_ab{tail}", "q".repeat(65_453));
+    let mut r = LogRecord::at(1, "fallback", None);
+    r.insert("a", json!(a));
+    r.insert("b", json!("c".repeat(20)));
+    let w = log.append(&r).unwrap();
+    assert_eq!(w.secret_dropped, Some(SecretDropped::Fields), "{w:?}");
+    let text = fs::read_to_string(log.live_path()).unwrap();
+    assert!(!text.contains("hf_"), "{text}");
+    // The same record with the `!` kept (a line that fits): no token, nothing dropped.
+    let mut r = LogRecord::at(1, "fallback", None);
+    r.insert("a", json!(format!("{}hf_ab{tail}", "q".repeat(100))));
+    r.insert("b", json!("c".repeat(20)));
+    assert_eq!(log.append(&r).unwrap().secret_dropped, None);
 }
 
-/// Fields longer than one line are cut in order of their real length.
+/// Bounded input: a string or key over [`MAX_STRING_BYTES`], or an array or object over
+/// [`MAX_MEMBERS`] members, anywhere in a field drops the field whole before any scan or
+/// measurement (listed in `cut`); anywhere in the raw part, the raw part. The scan never sees
+/// them. At the bounds, values are kept (and cut as usual).
+#[test]
+fn oversized_values_are_dropped_whole_before_any_scan() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (_tmp, dir) = setup();
+    let seen = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&seen);
+    let log = ServeLog::in_dir(&dir).with_secret_scan(move |s: &str| {
+        if s.contains('Q') {
+            flag.store(true, Ordering::Relaxed);
+        }
+        false
+    });
+    let big = "Q".repeat(MAX_STRING_BYTES + 1);
+    let wide_object: Map<String, Value> = (0..=MAX_MEMBERS)
+        .map(|i| (format!("Q{i}"), json!(1)))
+        .collect();
+    let mut long_key = Map::new();
+    long_key.insert(big.clone(), json!(1));
+    let mut r = LogRecord::at(1, "fallback", None);
+    r.insert("a", json!(big));
+    r.insert("n", json!(1));
+    r.insert("b", json!(vec!["Q"; MAX_MEMBERS + 1]));
+    r.insert("c", Value::Object(wide_object));
+    r.insert("d", json!([{"k": [big]}]));
+    r.insert("e", Value::Object(long_key));
+    r.insert("f", json!([[vec![0u8; MAX_MEMBERS + 1]]]));
+    r.insert_raw("ok", json!("x"));
+    r.insert_raw("values", json!([vec!["Q"; MAX_MEMBERS + 1]]));
+    let w = log.append(&r).unwrap();
+    assert_eq!(w.cut, ["raw", "a", "b", "c", "d", "e", "f"]);
+    assert_eq!(w.secret_dropped, None);
+    assert!(
+        !seen.load(Ordering::Relaxed),
+        "the scan saw a dropped value"
+    );
+    let text = last_line(&log.live_path());
+    assert!(!text.contains('Q'), "{text}");
+    let last = lines(&log.live_path()).pop().unwrap();
+    assert_eq!(last["n"], json!(1));
+    assert!(last.get("raw").is_none());
+    assert_eq!(last["cut"], json!(["raw", "a", "b", "c", "d", "e", "f"]));
+    // At the bounds: kept, the long string shortened by the usual cut.
+    let mut r = LogRecord::at(1, "fallback", None);
+    r.insert("m", json!(vec![1u8; MAX_MEMBERS]));
+    r.insert("s", json!("x".repeat(MAX_STRING_BYTES)));
+    assert_eq!(log.append(&r).unwrap().cut, ["s"]);
+    let last = lines(&log.live_path()).pop().unwrap();
+    assert_eq!(last["m"].as_array().unwrap().len(), MAX_MEMBERS);
+    assert_ne!(last["s"].as_str().unwrap().len(), 0);
+}
+
+/// Fields longer than one line (within the input bounds) are cut in order of their real
+/// length.
 #[test]
 fn cut_orders_unequal_oversized_fields_by_actual_length() {
     let (_tmp, dir) = setup();
     let log = ServeLog::in_dir(&dir);
     let mut r = record("fallback");
-    r.insert("a", json!("a".repeat(70_000)));
-    r.insert("b", json!("b".repeat(100_000)));
+    r.insert("a", json!(vec!["a".repeat(20); MAX_MEMBERS])); // ~94 KB
+    r.insert("b", json!(vec!["b".repeat(30); MAX_MEMBERS])); // ~139 KB
     let w = log.append(&r).unwrap();
     assert_eq!(w.cut[0], "b");
     let last = lines(&log.live_path()).pop().unwrap();
     assert!(last.get("a").is_some());
+}
+
+// Fix round 2 (r3).
+
+/// A rotated file of exactly the cap is one the log made (rotation is inclusive), so the next
+/// append still works (tests r2, T-m2).
+#[test]
+fn rotated_file_at_exactly_the_cap_is_accepted() {
+    let (_tmp, dir) = setup();
+    let cap = MAX_RECORD_BYTES as u64;
+    let log = ServeLog::in_dir(&dir).with_cap(cap).unwrap();
+    let padded = |n: usize| {
+        let mut r = LogRecord::at(1, "fallback", None);
+        r.insert("pad", json!("p".repeat(n)));
+        r
+    };
+    log.append(&padded(100)).unwrap();
+    let first = usize::try_from(fs::metadata(log.live_path()).unwrap().len()).unwrap();
+    log.append(&padded(0)).unwrap();
+    let both = usize::try_from(fs::metadata(log.live_path()).unwrap().len()).unwrap();
+    let empty_line = both - first;
+    log.append(&padded(MAX_RECORD_BYTES - both - empty_line))
+        .unwrap();
+    assert_eq!(fs::metadata(log.live_path()).unwrap().len(), cap);
+    assert!(log.append(&LogRecord::at(1, "hit", None)).unwrap().rotated);
+    assert_eq!(fs::metadata(log.rotated_path()).unwrap().len(), cap);
+    log.append(&LogRecord::at(2, "hit", None)).unwrap();
+}
+
+/// Security r2 proof of concept (K3): an ancestor above the parent swapped for a symlink to the user's
+/// other directory right after the parent's `mkdir` redirects nothing. The parent is made and
+/// opened relative to the grandparent opened before, and no mode is ever changed, so the
+/// other directory keeps its mode and gets no log; the log is made in the real (moved) tree.
+#[test]
+fn reviewer_security_ancestor_swap_redirects_chmod() {
+    let tmp = tempfile::tempdir().unwrap();
+    let x = tmp.path().join("x");
+    fs::create_dir(&x).unwrap();
+    let home = tmp.path().join("home");
+    let victim = home.join("y");
+    fs::create_dir_all(&victim).unwrap();
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&victim, fs::Permissions::from_mode(0o755)).unwrap();
+    let dir = x.join("y").join("serve-log");
+    let moved = tmp.path().join("x-moved");
+    let (from, to, target) = (x.clone(), moved.clone(), home.clone());
+    super::file::AFTER_PARENT_MKDIR.with(|h| {
+        *h.borrow_mut() = Some(Box::new(move || {
+            fs::rename(&from, &to).unwrap();
+            std::os::unix::fs::symlink(&target, &from).unwrap();
+        }));
+    });
+    let result = ServeLog::in_dir(&dir).append(&record("hit"));
+    assert_eq!(mode(&victim), 0o755, "the other directory was chmodded");
+    assert!(fs::read_dir(&victim).unwrap().next().is_none());
+    result.unwrap();
+    let made = moved.join("y");
+    assert_eq!(mode(&made), 0o700);
+    assert!(made.join("serve-log").join(LIVE_FILE).is_file());
 }

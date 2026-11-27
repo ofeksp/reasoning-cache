@@ -1,8 +1,10 @@
 //! The log's files (F3): the checked directory and files, the writers' lock, the torn-line
-//! repair and the rotation.
+//! repair and the rotation. Nothing here changes a mode: what is created is created with its
+//! final mode and checked on its handle, never repaired.
 
-use std::fs::{self, File};
-use std::os::unix::fs::{DirBuilderExt as _, FileExt as _, MetadataExt as _};
+use std::ffi::OsStr;
+use std::fs::File;
+use std::os::unix::fs::{FileExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -13,8 +15,10 @@ use super::{LIVE_FILE, LOCK_WAIT, LogError, LogProblem, MAX_RECORD_BYTES, ROTATE
 
 #[cfg(test)]
 thread_local! {
-    /// A test's hook run right after this thread's append created the log's parent, before it
-    /// is opened (the swap race of `parent_replaced_after_mkdir_is_left_untouched`).
+    /// A test's hook run right after this thread's append created its first directory (the
+    /// parent, in the tests that set it), before it is opened (the swap races of
+    /// `parent_replaced_after_mkdir_is_left_untouched` and
+    /// `reviewer_security_ancestor_swap_redirects_chmod`).
     pub(super) static AFTER_PARENT_MKDIR: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
 }
@@ -60,12 +64,11 @@ pub(super) fn owner_mode_as(me: u32, uid: u32, mode: u32, forbidden: u32) -> Opt
     }
 }
 
-/// Why opening `name` (in `at`, or `path` itself) as a directory without following failed.
-fn dir_open_problem(path: &Path) -> LogProblem {
-    if path.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
-        LogProblem::Symlink
-    } else {
-        LogProblem::NotDirectory
+/// Why opening `name` in `at` as a directory without following it failed.
+fn dir_open_problem(at: &File, name: &OsStr) -> LogProblem {
+    match rustix::fs::statat(at, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) if FileType::from_raw_mode(st.st_mode) == FileType::Symlink => LogProblem::Symlink,
+        _ => LogProblem::NotDirectory,
     }
 }
 
@@ -74,10 +77,73 @@ const DIR_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::NOFOLLOW)
     .union(OFlags::CLOEXEC);
 
-/// Opens the log directory `dir` for writing records (F3): its parent is created `0700` if
-/// missing and must be this user's, not group or world writable, and not a symlink (D45);
-/// `dir` is created `0700` in the opened parent if missing and must be this user's with no
-/// group or world bits, opened relative to the parent without following a link.
+/// A directory or file this append created must have the owner bits it was created with
+/// (`needed`: `0o700`, `0o600`): a umask that removed some is a log failure naming it and its
+/// mode, never repaired (F3, no repair).
+fn check_created(meta: &std::fs::Metadata, path: &Path, needed: u32) -> Result<(), LogError> {
+    let mode = meta.mode() & 0o7777;
+    if mode & needed == needed {
+        Ok(())
+    } else {
+        Err(refuse(path, LogProblem::Restricted(mode)))
+    }
+}
+
+/// Opens the directory `name` in the opened directory `at` (path `path`), creating it `0700`
+/// there if missing, without following a link. Returns it and whether this call created it.
+/// Nothing is reopened by name: a missing directory is made and opened relative to `at`.
+fn open_dir_at(at: &File, name: &OsStr, path: &Path) -> Result<(File, bool), LogError> {
+    let created = match rustix::fs::mkdirat(at, name, Mode::from_raw_mode(0o700)) {
+        Ok(()) => true,
+        Err(Errno::EXIST) => false,
+        Err(e) => return Err(errno_at(path)(e)),
+    };
+    #[cfg(test)]
+    if created && let Some(hook) = AFTER_PARENT_MKDIR.with(|h| h.borrow_mut().take()) {
+        hook();
+    }
+    match rustix::fs::openat(at, name, DIR_FLAGS, Mode::empty()) {
+        Ok(fd) => Ok((File::from(fd), created)),
+        // macOS reports a symlink under `O_DIRECTORY | O_NOFOLLOW` as `ENOTDIR`.
+        Err(Errno::LOOP | Errno::NOTDIR) => Err(refuse(path, dir_open_problem(at, name))),
+        Err(e) => Err(errno_at(path)(e)),
+    }
+}
+
+/// Opens the directory `path` (symlinks in it followed, as the user's own path), creating
+/// what is missing: each missing directory is made `0700` relative to the one above it,
+/// already opened, and must keep its owner bits (`check_created`).
+fn open_ancestor(path: &Path) -> Result<File, LogError> {
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    match rustix::fs::open(path, flags, Mode::empty()) {
+        Ok(fd) => return Ok(File::from(fd)),
+        Err(Errno::NOENT) => {}
+        Err(Errno::NOTDIR) => return Err(refuse(path, LogProblem::NotDirectory)),
+        Err(e) => return Err(errno_at(path)(e)),
+    }
+    let (Some(above), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(errno_at(path)(Errno::NOENT));
+    };
+    let above = if above.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        above
+    };
+    let at = open_ancestor(above)?;
+    let (fd, created) = open_dir_at(&at, name, path)?;
+    if created {
+        check_created(&fd.metadata().map_err(io_at(path))?, path, 0o700)?;
+    }
+    Ok(fd)
+}
+
+/// Opens the log directory `dir` for writing records (F3). The grandparent is opened first
+/// (created as `open_ancestor` creates); the parent is made `0700` in it if missing and
+/// opened relative to it without following a link, and must be this user's and not group or
+/// world writable (D45); `dir` likewise in the opened parent, and must be this user's with no
+/// group or world bits. A parent or `dir` this call created must have exactly what it was
+/// created with (`0700`): more is not what was made, less is a umask that removed owner bits
+/// (`LogProblem::Restricted`). No mode is ever changed.
 fn open_log_dir(dir: &Path) -> Result<File, LogError> {
     let dir: PathBuf = dir.components().collect();
     let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) else {
@@ -88,72 +154,33 @@ fn open_log_dir(dir: &Path) -> Result<File, LogError> {
     } else {
         parent
     };
-    // Missing ancestors of the parent are made as `DirBuilder` makes them; the parent itself
-    // `0700` with an exclusive `mkdir`. It is reopened by name, which may by then be another
-    // directory swapped in by whoever can rename in the grandparent. So a parent this call
-    // created is `chmod`ed `0700` (against a umask that strips owner bits) only when the
-    // grandparent is this user's and not group or world writable (only this user can swap
-    // it); otherwise it is only checked on the handle and must have no group or world bits
-    // (the umask only removes bits), else it is not what was made.
-    if let Some(grandparent) = parent.parent().filter(|g| !g.as_os_str().is_empty()) {
-        (fs::DirBuilder::new().recursive(true).mode(0o700))
-            .create(grandparent)
-            .map_err(io_at(grandparent))?;
-    }
-    let parent_created = match fs::DirBuilder::new().mode(0o700).create(parent) {
-        Ok(()) => true,
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
-        Err(e) => return Err(io_at(parent)(e)),
+    let (parent_fd, parent_created) = match (parent.parent(), parent.file_name()) {
+        (Some(grandparent), Some(parent_name)) => {
+            let grandparent = if grandparent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                grandparent
+            };
+            open_dir_at(&open_ancestor(grandparent)?, parent_name, parent)?
+        }
+        // `/`, `.` or a path ending in `..`: an existing directory, opened as named.
+        _ => (open_ancestor(parent)?, false),
     };
-    #[cfg(test)]
-    if let Some(hook) = AFTER_PARENT_MKDIR.with(|h| h.borrow_mut().take()) {
-        hook();
-    }
-    let parent_fd = match rustix::fs::open(parent, DIR_FLAGS, Mode::empty()) {
-        Ok(fd) => File::from(fd),
-        // macOS reports a symlink under `O_DIRECTORY | O_NOFOLLOW` as `ENOTDIR`.
-        Err(Errno::LOOP | Errno::NOTDIR) => return Err(refuse(parent, dir_open_problem(parent))),
-        Err(e) => return Err(errno_at(parent)(e)),
-    };
-    let trusted_grandparent = || {
-        let grandparent = match parent.parent() {
-            Some(g) if !g.as_os_str().is_empty() => g,
-            _ => Path::new("."),
-        };
-        fs::metadata(grandparent).is_ok_and(|m| owner_mode(m.uid(), m.mode(), 0o022).is_none())
-    };
-    let chmodded = parent_created && trusted_grandparent();
-    if chmodded {
-        rustix::fs::fchmod(&parent_fd, Mode::from_raw_mode(0o700)).map_err(errno_at(parent))?;
-    }
     let meta = parent_fd.metadata().map_err(io_at(parent))?;
-    let forbidden = if parent_created && !chmodded {
-        0o077
-    } else {
-        0o022
-    };
+    let forbidden = if parent_created { 0o077 } else { 0o022 };
     if let Some(problem) = owner_mode(meta.uid(), meta.mode(), forbidden) {
         return Err(refuse(parent, problem));
     }
-    let created = match rustix::fs::mkdirat(&parent_fd, name, Mode::from_raw_mode(0o700)) {
-        Ok(()) => true,
-        Err(Errno::EXIST) => false,
-        Err(e) => return Err(errno_at(&dir)(e)),
-    };
-    let fd = match rustix::fs::openat(&parent_fd, name, DIR_FLAGS, Mode::empty()) {
-        Ok(fd) => File::from(fd),
-        Err(Errno::LOOP | Errno::NOTDIR) => return Err(refuse(&dir, dir_open_problem(&dir))),
-        Err(e) => return Err(errno_at(&dir)(e)),
-    };
-    if created {
-        rustix::fs::fchmod(&fd, Mode::from_raw_mode(0o700)).map_err(errno_at(&dir))?;
+    if parent_created {
+        check_created(&meta, parent, 0o700)?;
     }
+    let (fd, created) = open_dir_at(&parent_fd, name, &dir)?;
     let meta = fd.metadata().map_err(io_at(&dir))?;
-    if !meta.is_dir() {
-        return Err(refuse(&dir, LogProblem::NotDirectory));
-    }
     if let Some(problem) = owner_mode(meta.uid(), meta.mode(), 0o077) {
         return Err(refuse(&dir, problem));
+    }
+    if created {
+        check_created(&meta, &dir, 0o700)?;
     }
     Ok(fd)
 }
@@ -185,8 +212,9 @@ const FILE_FLAGS: OFlags = OFlags::RDWR
     .union(OFlags::CLOEXEC);
 
 /// Opens `name` in the opened log directory for reading and writing, creating it `0600` if
-/// missing (and `create`), without following a link, and checks it on the handle: a regular
-/// file of this user, no group or world bits, exactly one link.
+/// missing, without following a link, and checks it on the handle: a regular file of this
+/// user, no group or world bits, exactly one link; one this call created must have kept
+/// `0600` (`LogProblem::Restricted` under a umask that removed owner bits; never repaired).
 fn open_file(dir: &File, dir_path: &Path, name: &str) -> Result<File, LogError> {
     let path = dir_path.join(name);
     let mode = Mode::from_raw_mode(0o600);
@@ -201,9 +229,6 @@ fn open_file(dir: &File, dir_path: &Path, name: &str) -> Result<File, LogError> 
             Err(e) => return Err(errno_at(&path)(e)),
         };
     let file = File::from(fd);
-    if created {
-        rustix::fs::fchmod(&file, mode).map_err(errno_at(&path))?;
-    }
     let meta = file.metadata().map_err(io_at(&path))?;
     if !meta.is_file() {
         return Err(refuse(&path, LogProblem::NotRegular));
@@ -213,6 +238,9 @@ fn open_file(dir: &File, dir_path: &Path, name: &str) -> Result<File, LogError> 
     }
     if meta.nlink() != 1 {
         return Err(refuse(&path, LogProblem::HardLinked));
+    }
+    if created {
+        check_created(&meta, &path, 0o600)?;
     }
     Ok(file)
 }

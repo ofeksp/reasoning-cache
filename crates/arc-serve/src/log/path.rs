@@ -41,8 +41,9 @@ pub enum StorePathError {
 /// from the current directory. Compared textually with Unicode case folded on every platform
 /// (APFS is case-insensitive by default and folds more than ASCII, `ſ` as `s`; Linux has
 /// case-folded directories), so it can be stricter, never looser; and by device/inode along
-/// the existing parts. Call it with an existing `log_dir` (M5/08g creates it first, G5), so a
-/// missing log name is never compared only as text.
+/// the existing parts. M5/08g calls it twice (G5): before anything is written, and again
+/// once the log directory exists, so the log side is then compared by identity too, never
+/// only as text.
 ///
 /// # Errors
 /// As [`StorePathError`].
