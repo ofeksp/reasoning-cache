@@ -73,7 +73,10 @@ files point there with at most a one-line pointer, and every new rule carries it
       `other`, for A9; `unknown` if none; amended in round 1), PR (the PR number its own tool calls
       name most often in `scripts/mark-ready`, `scripts/wait-pr`, `scripts/review-copy`,
       `scripts/codex-review pr` or `gh pr <verb> <n>` invocations, including ones inside `$(...)`,
-      an assignment or quotes, as in `head="$(scripts/wait-pr 301 --ready r1)"`; `-` if none), peak and final context (same definition as
+      an assignment or quotes, as in `head="$(scripts/wait-pr 301 --ready r1)"`; `-` if none; a
+      best-effort majority vote over the shell text, not a full shell parser: rare shapes (a
+      command name only echoed, a quote inside a comment inside `$(...)`, nesting past the
+      scanner's depth) may miss or add one vote, amended in round 2), peak and final context (same definition as
       `scripts/context-budget`: `input_tokens + cache_read_input_tokens +
       cache_creation_input_tokens` of an assistant turn), turns (distinct assistant message ids),
       wall time (first to last record timestamp), and the context at each `scripts/mark-ready` call
