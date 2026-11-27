@@ -81,6 +81,9 @@ impl Fixture {
             embedding_dim: EMBEDDING_DIM,
             max_serve_cost: MaxServeCost::from_usd(0.5).unwrap(),
             log_raw_question: false,
+            trace: None,
+            record_fixtures: false,
+            record_embeddings: None,
         }
     }
 
@@ -102,7 +105,7 @@ impl Fixture {
 
 /// An embedder setup that loads without weights (the fake, under its test identity).
 #[allow(clippy::unnecessary_wraps, reason = "the `ServeSetup` signature")]
-fn loads(_: &Choice<'_>, _: &dyn Fn(&str) -> Option<String>) -> Result<Selected, String> {
+fn loads(_: &Choice<'_>, _: &Path, _: &dyn Fn(&str) -> Option<String>) -> Result<Selected, String> {
     Ok(Selected {
         embedder: Arc::new(FakeEmbedder::new(EMBEDDING_DIM).unwrap()),
         identity: EmbedderIdentity::for_tests(EMBEDDING_DIM),
@@ -515,4 +518,212 @@ fn signal_setup_failure_logs_one_error_record() {
     assert_eq!(records[0]["outcome"], "error");
     assert_eq!(records[0]["reason"], "signals");
     assert!(records[0].get("question_digest").is_none(), "{records:?}");
+}
+
+/// A live serve (`--record-fixtures` or not) whose lookup answers `vars`, with the fake
+/// embedder, a key under the fixture, no serve log and no signal. The client is the paid one
+/// `vars` configure; nothing is sent, since the fixture has no store (the open stops there,
+/// after E1's checks). The result and the variables read.
+fn serve_live_with(
+    f: &Fixture,
+    args: &ServeArgs,
+    vars: &[(&str, String)],
+) -> (Result<(), RunError>, Vec<String>) {
+    let read = RefCell::new(Vec::new());
+    let lookup = |k: &str| {
+        read.borrow_mut().push(k.to_owned());
+        vars.iter()
+            .find(|(name, _)| *name == k)
+            .map(|(_, v)| v.clone())
+    };
+    // The sender is kept until the run ends: no signal ever arrives.
+    let senders = RefCell::new(Vec::new());
+    let signals = || {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        senders.borrow_mut().push(tx);
+        Ok(rx)
+    };
+    let key_path = f.path("keys").join("store.key");
+    let key = || StoreKey::at(&key_path).map_err(|e| e.to_string());
+    let hooks = Hooks {
+        serve_log: None,
+        key: &key,
+        signals: &signals,
+        embedder: &loads,
+    };
+    let mut out = Vec::new();
+    let result = run_with(args, &lookup, &hooks, &mut out);
+    assert!(out.is_empty(), "{}", String::from_utf8_lossy(&out));
+    (result, read.into_inner())
+}
+
+/// A paid, recording environment: `ARC_LIVE=1`, a test key, a run cap, `ARC_RECORD=1` and a
+/// private fixture directory under `f`.
+fn recording_vars(f: &Fixture) -> Vec<(&'static str, String)> {
+    let fixtures = f.path("fixtures");
+    std::fs::create_dir_all(&fixtures).unwrap();
+    std::fs::set_permissions(&fixtures, std::fs::Permissions::from_mode(0o700)).unwrap();
+    vec![
+        ("ARC_LIVE", "1".to_owned()),
+        ("ANTHROPIC_API_KEY", "sk-ant-test-not-a-real-key".to_owned()),
+        ("ARC_BUDGET_USD", "5".to_owned()),
+        ("ARC_RECORD", "1".to_owned()),
+        ("ARC_FIXTURES_DIR", fixtures.to_str().unwrap().to_owned()),
+    ]
+}
+
+/// M5/10b2 B7: with `--record-fixtures`, each committed variant passes E1 with `ARC_RECORD=1`
+/// on a paid client (the open goes on to the store, missing here: nothing is sent); without
+/// the flag E1 still refuses the same serve.
+#[test]
+fn serve_record_fixtures_lifts_e1_for_each_committed_variant() {
+    let f = Fixture::new();
+    let vars = recording_vars(&f);
+    for (name, bytes) in demo::DEMO_QUESTIONS {
+        std::fs::write(f.path("question.txt"), bytes).unwrap();
+        let mut args = f.args(false);
+        args.record_fixtures = true;
+        let (result, read) = serve_live_with(&f, &args, &vars);
+        let e = result.unwrap_err();
+        assert_eq!(e.code, 1, "{name}: {}", e.message);
+        assert!(
+            e.message.contains("opening the cache in"),
+            "{name}: {}",
+            e.message
+        );
+        assert!(
+            !e.message.contains("never records"),
+            "{name}: {}",
+            e.message
+        );
+        assert!(read.iter().any(|k| k == "ARC_RECORD"), "{name}: {read:?}");
+        args.record_fixtures = false;
+        let (result, _) = serve_live_with(&f, &args, &vars);
+        let e = result.unwrap_err();
+        assert_eq!(e.code, 1, "{name}: {}", e.message);
+        assert!(
+            e.message
+                .contains("a serve session never records its exchanges"),
+            "{name}: {}",
+            e.message
+        );
+    }
+    let recorded: Vec<_> = std::fs::read_dir(f.path("fixtures")).unwrap().collect();
+    assert!(recorded.is_empty(), "{recorded:?}");
+}
+
+/// M5/10b2 B7: any other question (here also a variant with one more byte) is refused, exit 1,
+/// before any variable is read or anything created: no client, nothing sent; the message names
+/// the rule and never the question.
+#[test]
+fn serve_record_fixtures_refuses_other_questions_with_nothing_sent() {
+    let f = Fixture::new();
+    let vars = recording_vars(&f);
+    let mut near = demo::DEMO_QUESTIONS[0].1.to_vec();
+    near.push(b'\n');
+    for question in [QUESTION.as_bytes(), &near] {
+        std::fs::write(f.path("question.txt"), question).unwrap();
+        let mut args = f.args(false);
+        args.record_fixtures = true;
+        let (result, read) = serve_live_with(&f, &args, &vars);
+        let e = result.unwrap_err();
+        assert_eq!(e.code, 1, "{}", e.message);
+        assert!(
+            e.message
+                .contains("--record-fixtures records only the committed showcase questions"),
+            "{}",
+            e.message
+        );
+        assert!(e.message.contains("nothing was sent"), "{}", e.message);
+        let shown = String::from_utf8_lossy(question);
+        assert!(!e.message.contains(shown.trim()), "{}", e.message);
+        assert!(read.is_empty(), "variables read: {read:?}");
+        assert!(!args.store.exists());
+        assert!(!f.path("keys").exists());
+    }
+    // Before the calibration is read (Codex r2a 7): a missing one does not mask the rule.
+    std::fs::remove_file(f.calibration()).unwrap();
+    let mut args = f.args(false);
+    args.record_fixtures = true;
+    let e = serve_live_with(&f, &args, &vars).0.unwrap_err();
+    assert!(
+        e.message
+            .contains("--record-fixtures records only the committed showcase questions"),
+        "{}",
+        e.message
+    );
+    let recorded: Vec<_> = std::fs::read_dir(f.path("fixtures")).unwrap().collect();
+    assert!(recorded.is_empty(), "{recorded:?}");
+}
+
+/// M5/10b2 B7 (Codex r2a 5): `--record-fixtures` without `ARC_RECORD=1` would serve paid and
+/// record nothing, so it is refused (exit 1) before the store, the client or any other
+/// variable.
+#[test]
+fn serve_record_fixtures_needs_arc_record() {
+    let f = Fixture::new();
+    std::fs::write(f.path("question.txt"), demo::DEMO_QUESTIONS[0].1).unwrap();
+    let mut args = f.args(false);
+    args.record_fixtures = true;
+    for record in [None, Some("0"), Some("")] {
+        let mut vars = recording_vars(&f);
+        vars.retain(|(name, _)| *name != "ARC_RECORD");
+        vars.extend(record.map(|v| ("ARC_RECORD", v.to_owned())));
+        let (result, read) = serve_live_with(&f, &args, &vars);
+        let e = result.unwrap_err();
+        assert_eq!(e.code, 1, "{}", e.message);
+        assert!(
+            e.message.contains("--record-fixtures needs ARC_RECORD=1"),
+            "{}",
+            e.message
+        );
+        assert_eq!(read, ["ARC_RECORD"]);
+        assert!(!f.path("keys").exists());
+    }
+}
+
+/// the serve's record-embeddings directory reaches the embedder setup as
+/// `Choice::record`, with the store directory (B7: every vector the serve embeds is recorded).
+#[test]
+fn serve_record_embeddings_reaches_the_embedder_setup() {
+    let f = Fixture::new();
+    let vars = recording_vars(&f);
+    std::fs::write(f.path("question.txt"), demo::DEMO_QUESTIONS[0].1).unwrap();
+    let dir = f.path("emb");
+    let check = |rec: bool| {
+        let mut args = f.args(false);
+        args.record_fixtures = true;
+        args.record_embeddings = rec.then(|| dir.clone());
+        let seen: RefCell<Option<(Option<PathBuf>, PathBuf)>> = RefCell::new(None);
+        let hook = |c: &Choice, store: &Path, _: &dyn Fn(&str) -> Option<String>| {
+            seen.replace(Some((c.record.map(Path::to_path_buf), store.to_path_buf())));
+            Err::<Selected, String>("stop here".to_owned())
+        };
+        let lookup = |k: &str| {
+            vars.iter()
+                .find(|(name, _)| *name == k)
+                .map(|(_, v)| v.clone())
+        };
+        let senders = RefCell::new(Vec::new());
+        let signals = || {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            senders.borrow_mut().push(tx);
+            Ok(rx)
+        };
+        let key_path = f.path("keys").join("store.key");
+        let key = || StoreKey::at(&key_path).map_err(|e| e.to_string());
+        let hooks = Hooks {
+            serve_log: None,
+            key: &key,
+            signals: &signals,
+            embedder: &hook,
+        };
+        let mut out = Vec::new();
+        let _ = run_with(&args, &lookup, &hooks, &mut out);
+        let (record, store) = seen.into_inner().expect("the embedder setup ran");
+        assert_eq!(record, rec.then(|| dir.clone()), "rec={rec}");
+        assert_eq!(store, args.store);
+    };
+    check(true);
+    check(false);
 }

@@ -62,7 +62,7 @@ pub use model::{MAX_SOURCE_TEXT, SourceAnswer, answer_line, equivalence, extract
 pub use money::{MaxServeCost, ServeBudget};
 pub use record::error_record;
 pub use run::{Dispatched, dispatch};
-pub use select::{Score, Scores, Selection, score_keys};
+pub use select::{InspectedKeys, Score, Scores, Selection, score_keys};
 pub use session::{LogSetting, OpenError, ServeEnv, ServeSession};
 
 use std::fmt;

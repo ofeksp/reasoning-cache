@@ -6,6 +6,7 @@ mod calibration;
 mod calls;
 mod checks;
 mod dispatch;
+mod inspected;
 mod is1;
 mod r3;
 mod r3_calls;

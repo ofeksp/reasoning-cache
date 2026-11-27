@@ -86,7 +86,10 @@ pub use cost::{
     ServeMeter, SpendSnapshot, guard_settled,
 };
 pub use display::{CUT_MARKER, MAX_DISPLAY_BYTES, display_safe};
-pub use driver::{BuildEnv, BuildError, BuildFailure, BuildOutcome, LOCK_FILE, build_cache};
+pub use driver::{
+    BuildEnv, BuildError, BuildFailure, BuildOutcome, FunctionTests, LOCK_FILE, TestCase,
+    build_cache,
+};
 pub use error::{Phase, PhaseError};
 pub use implement::{Candidate, Feedback, HostEnv, HostFault, ImplementError, Stage};
 pub use judge::{CandidateRun, Judge, MAX_CRITIQUES, Reference, Verdict};

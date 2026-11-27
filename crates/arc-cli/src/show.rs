@@ -277,4 +277,4 @@ fn yes_no(flag: bool) -> &'static str {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

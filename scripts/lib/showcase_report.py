@@ -33,6 +33,12 @@ from decimal import Decimal
 STEP_RE = re.compile(r"^[0-9]{2}-(solve|build|show|calibrate|serve-[0-9]{2})\Z")
 NUM_RE = re.compile(r"^-?[0-9]+(\.[0-9]+)?$")
 VARIANT_FILE_RE = re.compile(r"^variants/[0-9]{2}-[a-z0-9-]+\.txt\Z")
+# M5/10b2 B3': a span close line of `arc serve --trace info` (D66's fmt layer, FmtSpan::CLOSE)
+# and the `equivalence` span's name in its span path. D66 promises no trace format, so only the
+# name is matched: the closing span (the last of the span path, after the start, a space or
+# `:`, with or without its `{fields}`) right before `: <target>: close time.busy=` (Codex r2a
+# 8: not anywhere in the line); an arc-cli test pins the token.
+EQUIVALENCE_CLOSE_RE = re.compile(r"(?:^|[\s:])equivalence(?:\{[^{}]*\})?: [A-Za-z_][\w:]*: close time\.busy=")
 STREAM_CAP = 1 << 20  # escaped bytes per stream (B4)
 READ_CAP = 4 << 20  # raw bytes read per stream; anything past it is counted, not read
 RUN_JSON_CAP = 64 << 10
@@ -190,6 +196,14 @@ def answer_of(stdout):
     return outcome, answer
 
 
+def path_of(stderr, outcome):
+    """B3': the serve's path from its `--trace info` stderr: `equivalence` when an `equivalence`
+    span closed, else `fast` on a hit and `-` on a fallback."""
+    if any(EQUIVALENCE_CLOSE_RE.search(line) for line in stderr.split("\n")):
+        return "equivalence"
+    return "fast" if outcome == "hit" else "-"
+
+
 def same_answer(a, b):
     """Decimal compare when both sides are plain decimals (680 == 680.0), else byte for byte."""
     if NUM_RE.match(a) and NUM_RE.match(b):
@@ -206,11 +220,17 @@ def summary_lines(rec):
         row = rows.get(vid, {})
         outcome, answer = answer_of(rec.text(f"steps/{step}/stdout", 1 << 20))
         exp, exp_answer = row.get("expected", "?"), row.get("answer", "?")
-        ok = outcome == exp and same_answer(answer, exp_answer)
+        why = [] if outcome == exp and same_answer(answer, exp_answer) else [f"expected answer {exp_answer}"]
+        # B3': the path is compared once the outcome is the expected one (a wrong outcome is
+        # already the finding).
+        if outcome == exp:
+            path, exp_path = path_of(rec.text(f"steps/{step}/stderr", 1 << 20), outcome), row.get("path", "?")
+            if path != exp_path:
+                why.append(f"expected path {exp_path}, got path {path}")
         shown = answer if len(answer) <= 256 else answer[:256] + " [cut]"
         outcome = outcome if len(outcome) <= 256 else outcome[:256] + " [cut]"
         line = f"variant {vid} {row.get('kind', '?')}: expected {exp}, got {outcome}, answer {shown}"
-        out.append((step, line if ok else f"{line} mismatch (expected answer {exp_answer})", ok))
+        out.append((step, f"{line} mismatch ({'; '.join(why)})" if why else line, not why))
     return out
 
 

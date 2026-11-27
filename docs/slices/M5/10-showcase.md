@@ -37,7 +37,7 @@ IS1–IS4 (10b's trace). The paper describes no inspection tool or demo; all of 
 |---|---|---|---|---|
 | 10a | `arc show --store DIR` | ~300 | `crates/arc-cli/src/{show,args,lib}.rs`, `crates/arc-cli/tests/*show*`, a call-site listing in `crates/arc-build/src/narration.rs`, a read path in `crates/arc-build/src/store.rs` (manager's OK needed, see A2), D69 (a) in `docs/ARCHITECTURE.md` | now |
 | 10b1 | seed and variants, `scripts/showcase`, run record, report generator | ~250 (shell + Python) | `demo/showcase/*`, `scripts/showcase`, `scripts/lib/showcase_report.py`, `scripts/tests/showcase.test.sh` | now (no Rust file; independent of 08g) |
-| 10b2 | `arc serve --trace LEVEL`, `arc build --print-tests` and `--judge-committee`, `arc calibrate`, `arc solve`, B7 if Q1 = (a) | ~420 (split into two assignments) | `crates/arc-cli/src/{serve,build,args,lib,calibrate,trace}.rs`, `crates/arc-cli/tests/*`, serve spans in `crates/arc-serve/src/flow.rs` (with `tracing` added to `crates/arc-serve/Cargo.toml` from `[workspace.dependencies]`, D66's features), test cases on `BuildOutcome` in `crates/arc-build`, D69 (b) | after 08g #227 |
+| 10b2 | `arc serve --trace LEVEL`, `arc build --print-tests` and `--judge-committee`, `arc calibrate`, `arc solve`, B7 if Q1 = (a) | ~480 (split into two assignments, "10b2 detail") | `crates/arc-cli/src/{serve,build,args,lib,calibrate,solve,trace}.rs`, `crates/arc-cli/tests/*`, serve spans in `crates/arc-serve/src/flow.rs`, a read-only key-scoring entry for an inspected store in `crates/arc-serve/src/select.rs` (B6), the recording setting in `crates/arc-serve/src/session.rs` (B7), `scripts/showcase` and its test for B3' (after #236; manager 2026-11-27) (with `tracing` added to `crates/arc-serve/Cargo.toml` from `[workspace.dependencies]`, D66's features), test cases on `BuildOutcome` in `crates/arc-build`, D69 (b) | after 08g #227 |
 | 10c | the recorded live run; `e2e_mvp` on its fixtures; the worst-case test | ~150 + fixtures | `crates/arc-cli/tests/e2e_mvp.rs`, `crates/arc-cli/tests/fixtures/mvp/*`, D69 (c) | after 10b1, 10b2, Q1 and the user's go |
 
 ## 10a: `arc show`
@@ -483,8 +483,9 @@ prints no trace (08g's `finish`: "the serve's trace is never printed"); update B
   reads inputs: UTF-8, at most 64 KiB, a header `label<TAB>question`, then 1–64 rows, each
   label `pass` or `miss` with at least one of each, each question non-blank, at most
   `max_query_bytes`, with no tab or CR; an error names the line number, never the text.
-  With `--record-embeddings DIR` every vector it embeds is recorded (D63's format), which
-  covers the serve questions, since every variant is in `dev.tsv`.
+  With `--record-embeddings DIR` every vector it embeds is recorded (D63's format): the entry's keys and the dev questions. The serve questions'
+  vectors are recorded by each live serve itself (B7's `--record-embeddings`), since the dev
+  set shares no question with the variants.
 - [ ] **B7 (only if the manager picks Q1 option a)** `arc serve --record-fixtures` lets a
   live serve record its model calls (`ARC_RECORD=1` with `ARC_FIXTURES_DIR`) and every vector
   it embeds (the question and any description a root's `load`/`do` embeds for a new value,
@@ -497,7 +498,8 @@ prints no trace (08g's `finish`: "the serve's trace is never printed"); update B
   call, the same request and checks as serve's S fallback (D67 d E5: S's role config, the
   production system prompt, the question as the only user turn, `end_turn` required,
   visible text at most 64 KiB, the answer line rule), under a per-call cap (default and maximum
-  $0.50, E6's rules) and the guard; `--out` created new (`0600`), holding S's visible text;
+  $0.50: a rule of B8's own, tighter than E6's $200 maximum, parsed as `--max-serve-cost`
+  is) and the guard; `--out` created new (`0600`), holding S's visible text;
   stdout one `answer <X>` or `answer none` line, escaped. Live needs `ARC_LIVE=1`, the key and
   `ARC_BUDGET_USD` as `arc build`; replay is free. It is the only new paid path and goes
   through the guard like every other (CLAUDE.md, Budget).
@@ -509,6 +511,102 @@ prints no trace (08g's `finish`: "the serve's trace is never printed"); update B
   (live: `--embedder gemma --record-embeddings RUN_DIR/fixtures/calibrate/embeddings`) between
   `show` and the first serve, writing `RUN_DIR/calibration.json`; once 10b2's trace exists, the
   summary compares the `path` column (Codex M11).
+
+### 10b2 detail (lead, 2026-11-27)
+Written on 08g's branch at `d7fe3ef` (the user chose to start 10b2 stacked on #227; 10b2's PR
+merges after #227). Q1 = (a), Q2 and Q3 confirmed (B3q, user 2026-11-27), so B7, B8 and B9 are
+in. Hardening freeze (user, 2026-11-27): pure-hardening review findings become Follow-ups.
+
+**Re-check against 08g (`d7fe3ef`).** Flags as cited (`--question`, `--store`,
+`--calibration`, `--replay`, `--embedder`, `--embedding-dim`, `--max-serve-cost`,
+`--log-raw-question`); serve has no `--record-embeddings` yet (B7 adds it). G2's first line is
+`outcome hit` or `outcome fallback reason=<code>` (the `outcome` word is part of it, as B3q's
+`fa1eb4a` note and 10b1's summary already read it); `answer <output> = <json>` on a hit,
+`answer <X>` / `answer none` on a fallback; `cost total=$X target=$Y` plus ` source=$Z` when S
+ran. `serve.rs`'s `finish` still prints no trace. 10b1's argv (`arc solve --question --out
+[--replay DIR | --max-cost USD]`, `arc build … --trace info --print-tests [--judge-committee
+2]`, `arc calibrate --store --dev --out --embedder gemma --record-embeddings DIR`, `arc serve …
+--trace info [--max-serve-cost USD --record-fixtures --record-embeddings DIR]` with
+`ARC_RECORD=1 ARC_FIXTURES_DIR=…`) is the interface 10b2 implements; a difference is a 10b2 bug,
+not a script change. D66's trace filter lists six crates; `arc_serve` is added (B1).
+
+**Assignments.** Two implementer assignments, each its own `ready` marker (tokens `r1`, `r2`;
+fix rounds `r3`, …): **(1)** B1, B5, B9 (about 220 lines: `arc-serve` flow spans, `trace.rs`,
+`build.rs`, `args.rs`, `BuildOutcome`); **(2)** B6, B8, B7 and B3's path comparison (about 260
+lines: `calibrate.rs`, `solve.rs`, `serve.rs`, `args.rs`, `arc-serve`'s `open` check). Round-1
+review runs on assignment (2)'s head. B7's demo-question set and the path comparison need
+10b1's `demo/showcase/` and `scripts/showcase` on `main` (#236): assignment (2) ships B6
+and B8 first; B7 and the path comparison follow in a later push once #236 is on `main` and
+merged into this branch, keeping 10b1's behaviour and tests intact (manager, 2026-11-27).
+
+**Clarifications** (behaviour; the criteria above stand):
+- **B1.** The serve's runtime threads (workers and blocking tasks: IS1's scoring, a dispatch)
+  carry the invocation's subscriber as `arc build`'s do (D66: scoped, never process-global).
+  Span fields, beside `ms`: `serve` (`outcome` `hit`/`fallback`/`error`); `match` (`keys`,
+  `entries`, `outcome` = the selection: `selected` or the `Reason` code); `extract` (IS2's one
+  call, `outcome`); `check` (`outcome`, `coverage` `witnessed`/`extrapolated`
+  when it passed, `fast_accept`); `dispatch` (`outcome`, `fault` = the fault class or
+  `none`); `equivalence` (`verdict`); `source` (`outcome`). Every value is a fixed name, a
+  count, a boolean or a duration (D66's rule). `--trace` on serve is parsed as on build (same
+  messages; bad flag exit 2, bad `ARC_TRACE` exit 1 naming only the variable).
+- **B5.** The secret scan runs in `arc-cli` before printing, with the build's client
+  (`may_contain_secret`) and `has_secret_marker`; a test shows a withheld case. The 1 KiB cut
+  ends on a character boundary of the escaped text with `CUT_MARKER`, as G2's `escaped_cut`.
+  A function's cases are what Phase 5 judged for the accepted candidate: the input
+  (the root's Phase 3 values, a helper's `test_inputs`) and the run's outputs J accepted (today
+  one case per function; the 32-case cap and count line stay for a future loop). Registration
+  order is the saved registry's. Exit status unchanged (also printed on a saved cache whose
+  verdict is `stop`, exit 3). A build that saved nothing prints no test line.
+- **B6.** IS1's scoring of an inspected store: `score_keys` needs loaded `EntryRecord`s, which
+  `inspect` does not give (and `arc-cli` cannot build), so `arc-serve` gains a small read-only
+  entry that scores a question against an inspected entry's keys with the same code
+  `score_keys` runs (shared, not copied; tested equal to `score_keys` on the same vectors).
+  Exit 0 written, 1 refused (one `arc calibrate: …` line, no file left behind), 2 usage.
+  `--replay DIR` only selects the recorded embedder's directory (`DIR/embeddings`); no client
+  exists in either mode. The keys embedded are the entry's keys as `CacheStore::load` embeds
+  them; the parity test compares with `arc serve --replay` on 08g's `tests/fixtures/serve`.
+  The printed score is the `f32` value as `arc serve`'s `scores` line prints it.
+- **B7.** `--record-fixtures` (at most once) is refused with `--replay` (usage, exit 2). The
+  question's bytes must equal one of the committed `demo/showcase/variants/*.txt` files; the
+  set is compiled into the binary (no run-time path, file or environment variable widens it),
+  and a test checks it equals that directory's files. Any other question is refused (exit 1,
+  nothing sent, the message names the rule, never the question). With the flag, `open`
+  accepts `ARC_RECORD` on a paid client (an explicit `ServeEnv` setting; without it D67 d E1
+  is unchanged), and stderr says once that raw questions are written to the fixture
+  directory. `arc serve --record-embeddings DIR` (gemma only, as `build`, D63 f) is accepted
+  only with `--record-fixtures` (usage error otherwise) and records every vector the serve
+  embeds. `arc solve` records like `arc build` (its question is the seed; no E1 applies to it).
+- **B8.** `--question FILE` is read as serve reads it (`input.rs`'s bounded regular-file read,
+  at most `max_query_bytes`, non-blank). `--replay DIR` and `--max-cost` are independent: replay
+  is free and ignores the cap's money (10b1 passes `--max-cost` live only).
+  Exit 0 when S replied within the checks and `--out` was written (`answer none`
+  included: the script compares with `golden.txt`), 1 on any refusal or error (nothing
+  written), 2 usage; `--max-cost` above $0.50 is a usage error. Reuses serve's S request and
+  checks (`ServeBudget`'s S path), not a copy.
+- **D66/D69.** D66's trace filter becomes seven crates (`arc_serve` added); D69 (b) records it,
+  the serve spans, `--print-tests`, `--judge-committee` (CLI-built stores may now come from a
+  committee of 2; D69 a's `BuilderConfig::default()` re-check is unaffected, since the committee
+  size is no load check), `arc calibrate`, `arc solve`, and B7's D67 d E1 amendment, noted in
+  D67 d too. A test shows a span opened inside a blocking task (IS1's scoring) reaches the
+  invocation's subscriber.
+- **Recording scope.** Q1 (a) limits recording on `arc serve` only, where E1 applies. `arc solve`
+  records like `arc build` (developer commands whose inputs are the user's own files) and
+  `arc calibrate` sends nothing (local embedder); neither is a serve, so E1's retention concern
+  does not reach them.
+- **B3' path.** The summary reads each serve's `--trace info` stderr: an `equivalence` span
+  present is `equivalence`, a hit without one `fast`, a fallback with no `equivalence` span
+  `-`; `scripts/tests/showcase.test.sh` covers the three with stub traces. D66 promises no trace
+  format, so the script matches only the span name in a close line, and an `arc-cli` test pins
+  that token in a real `arc serve --replay --trace info` stderr (fast accept and equivalence).
+
+**Tests** (in addition to "Tests to add first"): `serve_record_fixtures_*` (refused with
+`--replay`, refused for a non-demo question with nothing sent, accepted for each committed
+variant against a fake paid client: `open` passes with `ARC_RECORD=1`, the warning printed;
+without the flag `ARC_RECORD=1` still refused), `serve_record_embeddings_needs_flag`,
+`solve_*` (replayed reply written `0600`, `answer` line escaped, existing `--out` refused,
+`--max-cost 0.51` exit 2, a reply over 64 KiB or without `end_turn` refused with no file),
+`build_judge_committee` (1 and 2 accepted, 0, 3 and twice exit 2; 2 reaches
+`judge_committee_size`).
 
 ### Bounds
 - Run record: per step, the streams `arc` bounds itself (G2's caps for serve; `arc show`'s
@@ -717,3 +815,12 @@ bounds (M9); input snapshot (M10); path column (M11). Dismissed: minor 1 (Python
 generator is an implementation note; `python3` is already a dev prerequisite of `scripts/`).
 No second round (Slice cycle step 2). Hard worst case after review: **$12.00** (was $11.50:
 S's solve added).
+
+**10b2 detail** (PR #245): `reviewer-spec` on the 10b2 sections at
+`179c675`: 0 blockers, 1 major, 8 minor
+(https://github.com/ofeksp/reasoning-cache/pull/245#issuecomment-7215700759). All taken: an
+`arc-serve` scoring entry for an inspected store (major: `score_keys` needs loaded entries);
+minors: calibrate's recording covers keys and dev questions only, recording scope stated, no
+`round` on `extract`, B8's $0.50 cap is its own rule and its input read, the trace-token test
+for the path comparison, the D66/D69 amendments and a blocking-task span test, B5's scan site,
+cut rule and withheld test, the table's files and size. No second round (Slice cycle step 2).

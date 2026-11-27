@@ -1,10 +1,11 @@
-//! `arc build --trace <level>` and `ARC_TRACE=<level>` (D66): the one `tracing` subscriber,
+//! `arc build --trace <level>`, `arc serve --trace <level>` (M5/10b2 B1) and
+//! `ARC_TRACE=<level>` (D66): the one `tracing` subscriber,
 //! installed only when asked. It writes the spans and events of the workspace's own crates
 //! (`arc_*`) at the chosen level to stderr, without ANSI colour, with each span's busy and idle
 //! time on its close line (`FmtSpan::CLOSE`, the per-phase timings); dependencies' events
 //! (hyper, reqwest, h2, wasmtime, cranelift) are never shown. Without the flag or the variable
-//! nothing is installed and nothing is printed. The subscriber is scoped to one `arc build`
-//! invocation (the calling thread and every thread of its runtime), never process-global.
+//! nothing is installed and nothing is printed. The subscriber is scoped to one `arc build` or
+//! `arc serve` invocation (the calling thread and every thread of its runtime), never process-global.
 
 use tracing::{Dispatch, Level, Subscriber};
 use tracing_subscriber::filter::filter_fn;
@@ -19,20 +20,22 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// The variable that turns tracing on for every `arc` subcommand that runs a build.
+/// The variable that turns tracing on for `arc build` and `arc serve`.
 pub(crate) const TRACE_ENV: &str = "ARC_TRACE";
 
 /// The levels `--trace` and `ARC_TRACE` take, in order.
 pub(crate) const LEVELS: &str = "error, warn, info, debug or trace";
 
-/// The crates whose spans and events are shown (the workspace's own).
-const OURS: [&str; 6] = [
+/// The crates whose spans and events are shown (the workspace's own; `arc_serve` added by
+/// M5/10b2 B1, D69 b).
+const OURS: [&str; 7] = [
     "arc_build",
     "arc_cli",
     "arc_core",
     "arc_embed",
     "arc_host",
     "arc_llm",
+    "arc_serve",
 ];
 
 /// A level as `--trace` or `ARC_TRACE` spells it (lowercase only).
@@ -187,6 +190,8 @@ mod tests {
             let span = tracing::info_span!(target: "arc_build::driver", "build");
             span.in_scope(|| {
                 tracing::info!(target: "arc_build::implement", "OURS-INFO");
+                tracing::info!(target: "arc_serve::flow", "SERVE-INFO");
+                tracing::error!(target: "arc_server", "SERVE-PREFIX-ERROR");
                 tracing::debug!(target: "arc_build::implement", "OURS-DEBUG");
                 tracing::warn!(target: "hyper::proto", "HYPER-WARN");
                 tracing::error!(target: "wasmtime", "WASMTIME-ERROR");
@@ -202,6 +207,7 @@ mod tests {
             dep.in_scope(|| {});
         });
         assert!(text.contains("OURS-INFO"), "{text}");
+        assert!(text.contains("SERVE-INFO"), "{text}");
         assert!(!text.contains("OURS-DEBUG"), "{text}");
         for theirs in [
             "HYPER-WARN",
@@ -212,6 +218,7 @@ mod tests {
             "OTHER-ERROR",
             "PREFIX-ERROR",
             "PREFIX-MODULE-ERROR",
+            "SERVE-PREFIX-ERROR",
             "dep_span",
         ] {
             assert!(!text.contains(theirs), "{theirs}: {text}");

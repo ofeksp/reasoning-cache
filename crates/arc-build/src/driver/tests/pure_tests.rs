@@ -60,6 +60,7 @@ fn e1_untrusted_text_is_escaped_and_cut_in_display() {
         usage: PipelineUsage::default(),
         summary: BuildSummary::empty(crate::StopRule::default(), Duration::ZERO),
         secret_tuples_dropped: 2,
+        tests: Vec::new(),
     };
     check(&outcome.to_string());
     assert!(

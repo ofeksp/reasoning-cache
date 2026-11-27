@@ -33,6 +33,7 @@ use crate::flow::busy;
 
 mod opened;
 mod record;
+mod spans;
 use crate::{
     Calibration, Call, Coverage, Hit, LogSetting, Logged, MaxServeCost, OpenError, Outcome, Reason,
     ServeEnv, ServeError, ServeLog, ServeSession, Served, SourceFallback, SourceProblem,
@@ -54,6 +55,8 @@ impl Embedder for TopicEmbedder {
     }
 
     fn embed(&self, texts: &[&str]) -> Result<Vec<Embedding>, EmbedError> {
+        // B1: an event from inside IS1's blocking task, for the span tests (`spans.rs`).
+        tracing::debug!(target: "arc_serve::tests", "TOPIC-EMBEDDED");
         (texts.iter())
             .map(|t| {
                 if t.contains("zero-norm") {
@@ -187,6 +190,7 @@ fn env(client: &Arc<LlmClient>, cap: MaxServeCost) -> ServeEnv {
         calibration: calibration(),
         max_serve_cost: cap,
         log: None,
+        record_fixtures: false,
     }
 }
 
@@ -967,6 +971,23 @@ async fn live_session_refuses_recording_and_a_run_cap_below_the_serve_cap() {
         &[("ARC_RECORD", "0"), ("ARC_BUDGET_USD", "0.5")],
     );
     assert!(matches!(r.await, Err(OpenError::Store(_))));
+    // M5/10b2 B7: the explicit setting (`arc serve --record-fixtures`) lifts E1's refusal, and
+    // only that one: the run cap is still checked.
+    let mut recording = env(&paid, cap);
+    recording.record_fixtures = true;
+    let r = open_missing(
+        recording.clone(),
+        &[("ARC_RECORD", "1"), ("ARC_BUDGET_USD", "5")],
+    );
+    assert!(matches!(r.await, Err(OpenError::Store(_))));
+    let r = open_missing(
+        recording,
+        &[("ARC_RECORD", "1"), ("ARC_BUDGET_USD", "0.10")],
+    );
+    assert!(matches!(
+        r.await,
+        Err(OpenError::RunCapBelowServeCap { .. })
+    ));
     // A free client never records and has no guard: neither is read.
     let free = free_client(&fake);
     let r = open_missing(env(&free, cap), &[("ARC_RECORD", "1")]);
