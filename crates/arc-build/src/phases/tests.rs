@@ -2241,3 +2241,35 @@ async fn phase3_withholds_a_backslash_split_marker() {
         "{all:?}"
     );
 }
+
+/// 09c r2 G7 (reviewer-tests n2): a backslash alone does not withhold the template (D68 b
+/// withholds only a template B's client flags in one of its forms), so B still sees both
+/// sides of the difference.
+#[tokio::test]
+async fn phase3_reask_quotes_a_template_with_an_innocent_backslash() {
+    let query = r"What is the sum of 5 and 3 in A\B?";
+    let iso = Isolation {
+        input: query.into(),
+        expected_output: "8".into(),
+    };
+    let reply = |template: &str| {
+        typed_reply(json!({"template": template, "parameters": [
+            {"description": "the first number", "value": 5, "format_example": "5", "valid_range": ""},
+            {"description": "the second number", "value": 3, "format_example": "3", "valid_range": ""}]}))
+    };
+    let wrong = reply(r"What is the difference between {{1}} and {{2}} in A\B?");
+    let right = reply(r"What is the sum of {{1}} and {{2}} in A\B?");
+    let fake = Arc::new(FakeTransport::new());
+    script(&fake, &[&wrong, &right]);
+    builder(&fake, retries(1))
+        .recognize_parameters(query, &iso, &decomp())
+        .await
+        .unwrap();
+    let reqs = fake.requests();
+    let problems = reask_problems(&texts(&reqs[1]).remove(2).1);
+    assert!(
+        problems[0].contains("the template has \"difference between")
+            && !problems[0].contains("not quoted"),
+        "{problems:?}"
+    );
+}

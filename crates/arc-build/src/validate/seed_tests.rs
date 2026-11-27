@@ -456,3 +456,19 @@ fn three_escape_heavy_failure_points_stay_within_the_lone_problem_bound() {
         );
     }
 }
+
+/// 09c r2 G7 (reviewer-tests n3): a slot right after a stray brace (`{{{1}}}`) renders as a slot
+/// with the stray braces as text, while Phase 3 refuses such a template as a malformed slot
+/// before the seed match walks it (so the walk's `pieces` never sees one).
+#[test]
+fn a_slot_after_a_stray_brace() {
+    let five = [json!(5)];
+    let r = crate::render::render("Pay {{{1}}} now", &five, 64).unwrap();
+    assert_eq!(r.text, "Pay {5} now");
+    let problems = seeded("Pay {{{1}}} now", &five, "Pay {5} now");
+    assert!(
+        problems.iter().any(|p| p.contains("malformed slot"))
+            && !problems.iter().any(|p| p.contains(MISMATCH)),
+        "{problems:?}"
+    );
+}
