@@ -780,3 +780,63 @@ pub(crate) fn root_lm_rs() -> String {
          narrate(&format!(\"lm said {said:?}\"))?;\n    }\n\n    let product = call(",
     )
 }
+
+// ---- prompt caching and the SDK reference (M5/11) ----
+
+/// Every `cache_control` of `req` as serialized, as (JSON pointer, value), in document order:
+/// the top-level one at `/cache_control`, a system block's at `/system/<i>/cache_control`, a
+/// message block's at `/messages/<i>/content/<j>/cache_control`.
+pub(crate) fn cache_breakpoints(req: &MessagesRequest) -> Vec<(String, Value)> {
+    fn walk(v: &Value, path: &str, out: &mut Vec<(String, Value)>) {
+        match v {
+            Value::Object(map) => {
+                for (k, x) in map {
+                    let here = format!("{path}/{k}");
+                    if k == "cache_control" {
+                        out.push((here, x.clone()));
+                    } else {
+                        walk(x, &here, out);
+                    }
+                }
+            }
+            Value::Array(items) => {
+                for (i, x) in items.iter().enumerate() {
+                    walk(x, &format!("{path}/{i}"), out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk(&serde_json::to_value(req).unwrap(), "", &mut out);
+    out
+}
+
+/// The fenced `rust` code blocks of `text`, in order, each without its fences: the one parser
+/// of the SDK reference's blocks (the API block, then the worked example).
+pub(crate) fn rust_blocks(text: &str) -> Vec<&str> {
+    let mut blocks = Vec::new();
+    let mut rest = text;
+    while let Some(open) = rest.find("```rust\n") {
+        let body = &rest[open + "```rust\n".len()..];
+        let len = body.find("```").expect("an unclosed rust block");
+        blocks.push(&body[..len]);
+        rest = &body[len + 3..];
+    }
+    blocks
+}
+
+/// The two `rust` blocks of [`prompts::ARC_GUEST_REFERENCE`] as B reads them: the API (with
+/// its import lines) and the worked example.
+pub(crate) fn reference_blocks() -> (&'static str, &'static str) {
+    match rust_blocks(prompts::ARC_GUEST_REFERENCE)[..] {
+        [api, example] => (api, example),
+        ref other => panic!("the reference has an API block and an example, not {other:?}"),
+    }
+}
+
+/// The worked example of [`prompts::ARC_GUEST_REFERENCE`]: the text of its second `rust`
+/// code block, exactly as B reads it.
+pub(crate) fn reference_example() -> &'static str {
+    reference_blocks().1
+}

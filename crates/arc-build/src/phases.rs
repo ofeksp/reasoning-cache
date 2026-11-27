@@ -3,7 +3,9 @@
 
 use std::sync::Arc;
 
-use arc_llm::wire::{ContentBlock, InputBlock, Message, MessageRole, StopReason, SystemBlock};
+use arc_llm::wire::{
+    CacheControl, ContentBlock, InputBlock, Message, MessageRole, StopReason, SystemBlock,
+};
 use arc_llm::{ConfigError as LlmConfigError, JsonSchema, LlmClient, Role};
 use serde::Serialize;
 use serde::de::{DeserializeOwned, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
@@ -424,7 +426,8 @@ impl Builder {
             Role::Builder,
             phase,
         )
-        .structured(schema);
+        .structured(schema)
+        .caching(Caching::Off);
         asker
             .ask(prompts::structured_system(task), data, check)
             .await
@@ -455,6 +458,22 @@ pub(crate) struct Asker<'a> {
     role: Role,
     phase: Phase,
     reply: Reply<'a>,
+    caching: Caching,
+}
+
+/// Where an [`Asker`]'s requests ask for prompt caching (D70 c).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Caching {
+    /// As the role's config builds the request: its `cache_ttl` as top-level (automatic)
+    /// caching. J, T and S calls.
+    Role,
+    /// No caching at all: B's Phases 1-4, each of whose system prompts is sent once per build
+    /// attempt, so nothing they write is read back.
+    Off,
+    /// One breakpoint, on the system prompt, with the role's `cache_ttl` (none when it is
+    /// unset), and no top-level caching: B's Phase 5, whose system prompt is the same bytes
+    /// for every function and try while each data message is new.
+    System,
 }
 
 /// How [`Asker`] reads a reply: D37's free-form parse (Phase 5, D61 g), with an optional
@@ -482,11 +501,18 @@ impl<'a> Asker<'a> {
             role,
             phase,
             reply: Reply::Free(None),
+            caching: Caching::Role,
         }
     }
 
+    /// The same, with its requests' prompt caching set by `caching` (D70 c).
+    pub(crate) fn caching(mut self, caching: Caching) -> Self {
+        self.caching = caching;
+        self
+    }
+
     /// The same, for a structured call (D61): every request carries `schema` (re-asks too, so
-    /// the prompt cache survives), and every reply passes the structural check first
+    /// a re-ask's prefix is the first request's), and every reply passes the structural check first
     /// ([`sole_text`], [`parse_reply`]); a reply that fails it ends the call with
     /// [`PhaseError::Schema`], no re-ask (D61 f 2). Only problems of the host's own rules are
     /// re-asked (D61 f 3).
@@ -516,20 +542,30 @@ impl<'a> Asker<'a> {
     ) -> Result<T, PhaseError> {
         let phase = self.phase;
         let role = self.client.roles().get(self.role);
-        let system = vec![SystemBlock::text(system)];
+        let breakpoint = match self.caching {
+            Caching::System => role.cache_ttl.map(CacheControl::from),
+            Caching::Role | Caching::Off => None,
+        };
+        let system = vec![SystemBlock {
+            text: system,
+            cache_control: breakpoint,
+        }];
         let mut messages = vec![Message::user(prompts::data_message(data))];
         let max_attempts = 1 + self.config.max_format_retries;
         let mut attempts = 0;
         loop {
             attempts += 1;
             let (sys, msgs) = (system.clone(), messages.clone());
-            let req = match self.reply {
+            let mut req = match self.reply {
                 Reply::Schema(schema) => {
                     structured_request(self.client, self.role, phase, sys, msgs, schema)?
                 }
                 Reply::Free(_) => (role.request(sys, msgs))
                     .map_err(|source| PhaseError::Request { phase, source })?,
             };
+            if self.caching != Caching::Role {
+                req.cache_control = None;
+            }
             let reservation = (self.budget.reserve(self.role, &req))
                 .map_err(|source| PhaseError::CostCap { phase, source })?;
             let resp = self.client.complete(self.role, req).await;

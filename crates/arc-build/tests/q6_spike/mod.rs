@@ -29,7 +29,7 @@
 //! <RunReport, or "(free client: no guard)">
 //! n-check <model> structured_output_tokens=<N> max_excess=<n|-> (call <n>) status=<ok|close|over|->
 //! prompt-cache B cache_write=<n> cache_read=<n> reasks=<n>
-//! prompt-cache note: reads are possible only on a re-ask ...   (only when reads and re-asks are 0)
+//! prompt-cache note: B's Phases 1-4 request no caching ...    (only when reads are 0)
 //! outcome <role> <step>: <pass|schema|invalid|too large|truncated|refused|cap|setup|transport|other|skipped> tries=<n>[ (<detail>)]
 //! plumbing: <ok | problem; ...>
 //! result: <PASS | FAIL (...)>
@@ -512,11 +512,11 @@ fn prompt_cache(out: &mut String, steps: &[Step], log: &[CallRecord]) {
         out,
         "prompt-cache B cache_write={write} cache_read={read} reasks={reasks}"
     );
-    if reasks == 0 && read == 0 {
+    if read == 0 {
         let _ = writeln!(
             out,
-            "prompt-cache note: reads are possible only on a re-ask (each phase's request \
-             differs from its first bytes on; D65)"
+            "prompt-cache note: B's Phases 1-4 request no caching (D70 c), so nothing is read \
+             back"
         );
     }
 }
