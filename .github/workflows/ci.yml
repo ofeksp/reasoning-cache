@@ -8,7 +8,7 @@ name: CI
 # Started by hand only:  gh workflow run ci.yml --ref <pr-branch>
 # `workflow_dispatch` checks out exactly the branch head (a `pull_request` run would test the
 # synthetic merge ref instead), re-runs need no label juggling, and nothing runs on PR pushes or
-# on `main`. Docs-only PRs run `docs.yml` (secret scan) instead.
+# on `main`. Docs-only PRs run no CI: `scripts/merge-pr` runs `gate docs` (`docs.yml` is manual).
 on:
   workflow_dispatch:
 

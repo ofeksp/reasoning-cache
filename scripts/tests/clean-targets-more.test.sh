@@ -189,6 +189,36 @@ g -C "$repo" worktree list --porcelain | grep -qF "$wts/finlocked" && [[ -d "$wt
 [[ "$(cat "$t/sentinel-sym")" == keep-symlink && "$(cat "$t/sentinel-hard")" == keep-hard ]] &&
   ok "A1: a target .gitignore linked outside (symlink, hard link): the deletion never writes through it" ||
   bad "A1: sentinel written: $(cat "$t/sentinel-sym") / $(cat "$t/sentinel-hard")" "$t/fin.out"
+# M5/09b B3: finished worktrees are also listed as stale, with the usual fields and a reason
+# naming the rule; freed in this run (fin.out) or earlier (fin2.out: no target/ left), each once.
+# stale_entry <out> <worktree>: its entry (path line and the two field lines) in the stale list.
+stale_entry() { sed -n '/stale worktrees/,$p' "$t/$1" | grep -A2 -x "  $2"; }
+stale_ok() { # <out> <worktree>: listed exactly once, as finished, with branch/activity/state fields
+  local e; e="$(stale_entry "$1" "$2")"
+  [[ "$(sed -n '/stale worktrees/,$p' "$t/$1" | grep -cx "  $2")" == 1 ]] &&
+    grep -q "^    branch .*: finished (contained in origin/main); last activity [0-9-]* [0-9:]*$" <<<"$e" &&
+    grep -q "^    uncommitted changes: no; unpushed commits: [0-9]*$" <<<"$e"
+}
+for w in "${fin_gone[@]}"; do
+  stale_ok fin.out "$wts/$w" && ok "09b B3: $w, its target freed this run, is listed as stale: finished (contained in origin/main)" ||
+    bad "09b B3: $w not listed as finished (freed now)" "$t/fin.out"
+done
+for w in finuntracked finmodified finunpushed finlocked fin-MERGE_HEAD; do
+  ! stale_entry fin.out "$wts/$w" | grep -q finished && ok "09b B3: $w (not finished) is not listed as finished" ||
+    bad "09b B3: $w listed as finished" "$t/fin.out"
+done
+# A finished worktree that never had a target/ is listed the same way.
+g -C "$repo" worktree add -q -b finnotarget "$wts/finnotarget" "$base"
+run_ct fin2.out --gate-pr-cap-gb 100
+for w in fin fintip findetached finnotarget; do
+  [[ ! -e "$wts/$w/target" ]] && stale_ok fin2.out "$wts/$w" &&
+    ok "09b B3: $w, no target/ left (freed earlier or never built), is listed as stale: finished" ||
+    bad "09b B3: $w not listed as finished (freed earlier)" "$t/fin2.out"
+done
+dups="$(sed -n '/stale worktrees/,$p' "$t/fin2.out" | grep -E '^  /' | LC_ALL=C sort | uniq -d)"
+[[ -z "$dups" ]] && ok "09b B3: no worktree is listed twice" || bad "09b B3: listed twice: $dups" "$t/fin2.out"
+[[ -d "$wts/finnotarget" && -d "$wts/fin" ]] && g -C "$repo" worktree list --porcelain | grep -qF "$wts/finnotarget" &&
+  ok "09b B3: listing removes nothing" || bad "09b B3: a listed worktree was removed"
 kill -9 "$fincwd_pid" 2>/dev/null || true; wait "$fincwd_pid" 2>/dev/null || true
 
 # A narrow fetch refspec that leaves a stale origin/main after origin's main was rewound: the

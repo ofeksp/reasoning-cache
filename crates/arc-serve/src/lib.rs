@@ -30,6 +30,7 @@ pub mod calibration;
 pub mod check;
 mod error;
 mod flow;
+pub mod log;
 pub(crate) mod model;
 mod money;
 mod render;
@@ -49,6 +50,10 @@ pub use check::{
 };
 pub use error::{BoxError, Call, MAX_STOP_REASON, ServeError, SourceProblem, WITHHELD_STOP_REASON};
 pub use flow::{Hit, Matching, Outcome, Served, SourceFallback};
+pub use log::{
+    LogError, LogProblem, LogRecord, SecretDropped, ServeLog, StorePathError, Written,
+    check_store_path,
+};
 pub use model::{MAX_SOURCE_TEXT, SourceAnswer, answer_line, equivalence, extract};
 pub use money::{MaxServeCost, ServeBudget};
 pub use run::{Dispatched, dispatch};

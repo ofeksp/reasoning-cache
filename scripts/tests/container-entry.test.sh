@@ -8,6 +8,7 @@
 # reply reaches stdout, no process the script did not start is signalled, and every probe fact
 # comes from the files it reads. Run: scripts/tests/container-entry.test.sh
 set -euo pipefail
+. "$(dirname "$0")/../lib/env-reset.sh" && gate_env_reset || exit 1
 here="$(cd "$(dirname "$0")" && pwd)"
 entry="$here/../../container/entry.sh"
 tmp="$(mktemp -d)"

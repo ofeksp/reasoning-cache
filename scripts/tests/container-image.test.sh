@@ -5,6 +5,7 @@
 # `arc container-context`, one deadline stops a hanging context, build or inspect, and the
 # image's size is printed. Run: scripts/tests/container-image.test.sh
 set -euo pipefail
+. "$(dirname "$0")/../lib/env-reset.sh" && gate_env_reset || exit 1
 here="$(cd "$(dirname "$0")" && pwd)"
 script="$here/../container-image"
 tmp="$(mktemp -d)"

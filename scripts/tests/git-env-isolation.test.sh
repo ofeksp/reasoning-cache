@@ -15,15 +15,35 @@
 # is known to see those writes.
 # Run: scripts/tests/git-env-isolation.test.sh   (a few minutes: it runs every other test in turn)
 #   --controls       only the two control cases
-#   --case <test>    only the check of <test>
+#   --case <test>    only the check of <test>; prints the test's own output, then the verdict
 #   --gate-jobs      list the cases as scripts/gate runs them (slice tooling/03, B6), each its own
 #                    job in the gate's script-test pool (scripts/lib/script-pool.sh): the
 #                    controls, then "<test><TAB>--case<TAB><test>" for each test checked here
+# `gate-jobs: covers` (M5/09b B1): in the gate, a test's case here is its only run. The pool does
+# not run a test checked here a second time without the hostile environment, so every script test
+# still runs under it, at half the phase's former work. A test the gate's pool finds that is not
+# listed here (.claude/hooks/*.test.sh) runs on its own as before. So that this one hostile run
+# stands for a normal run too, each case first checks that the test's first command (after its
+# `set -...` line and comments) is the env reset, `. "$(dirname "$0")/<..>/lib/env-reset.sh" &&
+# gate_env_reset || exit 1`: it clears every variable the hostile environment sets (the controls
+# below check that), so the test then runs in the environment a normal run gives it. A test
+# without it fails its case. Each test runs by its path (so its execute bit and shebang count, as
+# in a normal run) under scripts/lib/run-in-group, which judges leftover processes at the test's
+# own exit, before this case's post-test snapshot (M5/09b fix round 1: R1, Codex 2).
 # gate-jobs: split
+# gate-jobs: covers
 # gate-weight: 5
 set -euo pipefail
 unset $(git rev-parse --local-env-vars)
 here="$(cd "$(dirname "$0")" && pwd)"
+reset_line='. "$(dirname "$0")/../lib/env-reset.sh" && gate_env_reset || exit 1'
+# resets_first <file>: its first line that is not the shebang, a comment, blank or `set -...` is
+# the env reset (from scripts/tests/ or scripts/).
+resets_first() {
+  local first
+  first="$(grep -vE '^[[:space:]]*(#|$)|^set -[a-z]+( pipefail)?[[:space:]]*$' "$1" | head -n 1)"
+  [[ "$first" == "$reset_line" || "$first" == '. "$(dirname "$0")/lib/env-reset.sh" && gate_env_reset || exit 1' ]]
+}
 # The tests this checks: every other scripts/tests/*.test.sh, and scripts/test-gate-linux.
 cases() {
   local f
@@ -75,6 +95,7 @@ cat >"$t/leak-worktree.test.sh" <<EOF
 #!/usr/bin/env bash
 git worktree add -q --detach "$t/leak-wt" HEAD
 EOF
+chmod +x "$t/leak-hook.test.sh" "$t/leak-worktree.test.sh"
 
 # What else an enclosing gate, gate-pr, merge-pr or hook may export (tooling/03 r4; tooling/04 A3:
 # the whole set of #113 comment 7103998762 and more, each with a value that changes what a test
@@ -95,8 +116,13 @@ check() {
   mk_sentinel
   before="$(snap)"
   set +e
+  # By path, supervised: run-in-group execs the file itself (mode 644 or a bad shebang fails here
+  # as in a normal run) and fails it for any process left in its group at its own exit. Its grace
+  # (1 s) is shorter than the pool's (scripts/lib/script-pool.sh, 2 s), so on a cancelled gate
+  # this supervisor sends KILL to a TERM-resistant test before the pool's supervisor kills it.
   GIT_DIR="$s/.git" GIT_WORK_TREE="$s" CARGO_TARGET_DIR="$ct" CARGO_BUILD_TARGET_DIR="$ct" \
-    CARGO_BUILD_BUILD_DIR="$ct" GATE_SCRIPT_FAILED_DIR="$cf" env "${hostile[@]}" bash "$f" >"$t/$name.out" 2>&1
+    CARGO_BUILD_BUILD_DIR="$ct" GATE_SCRIPT_FAILED_DIR="$cf" env "${hostile[@]}" \
+    perl "$here/../lib/run-in-group" "$$" 1 "$f" >"$t/$name.out" 2>&1
   rc=$?
   set -e
   after="$(snap)"
@@ -119,8 +145,11 @@ check() {
 
 if [[ "$mode" != --case ]]; then
   for f in "$t/leak-hook.test.sh" "$t/leak-worktree.test.sh"; do
+    # Caught means the sentinel change was seen: a launch failure is a harness failure (Codex r2).
     if check "$f" >"$t/why" 2>&1; then
       echo "FAIL control: $(basename "$f") was not caught"; fail=1
+    elif ! grep -q "^$(basename "$f") changed the sentinel repo" "$t/why"; then
+      echo "FAIL control: $(basename "$f") failed without changing the sentinel: $(head -1 "$t/why")"; fail=1
     else
       echo "ok   control: $(basename "$f") is caught ($(head -1 "$t/why"))"
     fi
@@ -145,10 +174,31 @@ if [[ "$mode" != --case ]]; then
       { echo "FAIL with an empty env-reset.sh: $(head -1 "$t/why")"; fail=1; }
   fi
 fi
+# Every variable of the hostile array is one gate_env_reset clears (reviewer-tests r1 m1), so a
+# test that resets first sees what a normal run gives it.
+if [[ "$mode" != --case ]]; then
+  left="$( (export "${hostile[@]}"; . "$here/../lib/env-reset.sh" && gate_env_reset
+    for v in "${hostile[@]}"; do n="${v%%=*}"; [[ -z "${!n+x}" ]] || printf '%s ' "$n"; done) 2>&1)"
+  [[ -z "$left" ]] && echo "ok   the reset clears every variable of the hostile array" ||
+    { echo "FAIL the hostile run sets variables the reset keeps: $left"; fail=1; }
+fi
 [[ "$mode" == --controls ]] && exit "$fail"
 if [[ "$mode" == --case ]]; then list="$2"; else list="$(cases)"; fi
 while IFS= read -r f; do
-  if check "$f" >"$t/why" 2>&1; then
+  rc=0
+  if ! resets_first "$f"; then
+    rc=1
+    echo "$(basename "$f") does not reset the environment first: its first command after \`set -...\` must be: $reset_line" >"$t/why"
+  else
+    check "$f" >"$t/why" 2>&1 || rc=$?
+  fi
+  if [[ "$mode" == --case ]]; then
+    # The gate's only run of this test (gate-jobs: covers): its job output holds the test's own.
+    echo "--- output of $(basename "$f") (run with the hostile environment):"
+    cat "$t/$(basename "$f").out" 2>/dev/null || true
+    echo "--- end of output"
+  fi
+  if ((rc == 0)); then
     echo "ok   $(basename "$f") passes and leaves the GIT_DIR sentinel and the caller's target untouched"
   else
     echo "FAIL $(sed 's/^ *//' "$t/why" | head -1)"; sed -n '2,$p' "$t/why"; fail=1

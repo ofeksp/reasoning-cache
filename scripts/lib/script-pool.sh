@@ -5,7 +5,11 @@
 # Every script test (scripts/tests/*.test.sh, .claude/hooks/*.test.sh) is a job. A test whose
 # file has the line `# gate-jobs: split` is not run as a whole: `<test> --gate-jobs` prints its
 # jobs, one per line, `<file whose gate-weight applies><TAB><arg>[<TAB><arg>...]`, and each line
-# runs as `<test> <args>` (git-env-isolation: its control cases, and one A14 rerun per script test).
+# runs as `<test> <args>` (git-env-isolation: its control cases, and one A14 case per script test).
+# A split test that also has the line `# gate-jobs: covers` replaces the normal run of each other
+# test that is the weight file of one of its jobs: that job runs it (M5/09b B1: git-env-isolation
+# runs each script test once, under its hostile environment, so the pool no longer runs each one
+# twice). A test no covering job names still runs on its own.
 # Jobs run concurrently, at most the slot's cargo job cap (CARGO_BUILD_JOBS; 4 in CI without it)
 # at once, or fewer with GATE_SCRIPT_JOBS (a larger value is clamped to the cap), longest first:
 # `# gate-weight: <seconds>` in a test file (its rough serial duration; default 5) orders them.
@@ -35,23 +39,40 @@ gate_script_weight() {
 }
 
 # gate_script_jobs <test>...: one line per job, "<weight><TAB><test><TAB><args>", heaviest first
-# (ties keep the given order).
+# (ties keep the given order). A test that a `# gate-jobs: covers` split test names as the weight
+# file of one of its jobs gets no job of its own (that job runs it).
 gate_script_jobs() {
-  local f line listing wfile args tab=$'\t'
-  for f in "$@"; do
+  local f c i line wfile args tab=$'\t' listings=() covered=() out=() skip
+  # Pass 1: each split test's listing, and what the covering ones cover.
+  for ((i = 1; i <= $#; i++)); do
+    f="${!i}" listings[i]=""
+    grep -qx '# gate-jobs: split' "$f" || continue
+    listings[i]="$( (gate_env_reset && "$f" --gate-jobs) </dev/null)" ||
+      { echo "gate: $f --gate-jobs failed" >&2; return 1; }
+    grep -qx '# gate-jobs: covers' "$f" || continue
+    while IFS= read -r line; do
+      wfile="${line%%"$tab"*}"
+      [[ -n "$wfile" && -f "$wfile" && ! "$wfile" -ef "$f" ]] && covered+=("$wfile")
+    done <<<"${listings[i]}"
+  done
+  # Pass 2: the jobs, in the given order.
+  for ((i = 1; i <= $#; i++)); do
+    f="${!i}"
     if grep -qx '# gate-jobs: split' "$f"; then
-      listing="$( (gate_env_reset && "$f" --gate-jobs) </dev/null)" ||
-        { echo "gate: $f --gate-jobs failed" >&2; return 1; }
       while IFS= read -r line; do
         [[ -z "$line" ]] && continue
         wfile="${line%%"$tab"*}" args=""
         [[ "$line" == *"$tab"* ]] && args="${line#*"$tab"}"
-        printf '%s\t%s\t%s\n' "$(gate_script_weight "$wfile")" "$f" "$args"
-      done <<<"$listing"
+        out+=("$(gate_script_weight "$wfile")$tab$f$tab$args")
+      done <<<"${listings[i]}"
     else
-      printf '%s\t%s\t\n' "$(gate_script_weight "$f")" "$f"
+      skip=""
+      for c in ${covered[@]+"${covered[@]}"}; do if [[ "$f" -ef "$c" ]]; then skip=1; break; fi; done
+      [[ -n "$skip" ]] || out+=("$(gate_script_weight "$f")$tab$f$tab")
     fi
-  done | awk -F '\t' '{ printf "%08d\t%06d\t%s\n", 99999999 - $1, NR, $0 }' | LC_ALL=C sort | cut -f 3-
+  done
+  ((${#out[@]})) || return 0
+  printf '%s\n' "${out[@]}" | awk -F '\t' '{ printf "%08d\t%06d\t%s\n", 99999999 - $1, NR, $0 }' | LC_ALL=C sort | cut -f 3-
 }
 
 # gate_script_label <test> <args>: how a job is named (paths relative to the repository root).

@@ -2,6 +2,7 @@
 # Tests for scripts/review-copy's expected-SHA check against a fake gh (scripts/tests/stub-gh).
 # Only the refusals are tested: they happen before any git call. Run: scripts/tests/review-copy.test.sh
 set -euo pipefail
+. "$(dirname "$0")/../lib/env-reset.sh" && gate_env_reset || exit 1
 # A git hook (pre-push) exports GIT_DIR and friends; unset them so the throwaway repos below
 # never act on the real repository (its config, index or remote).
 unset $(git rev-parse --local-env-vars)

@@ -18,6 +18,6 @@ numbers and splits are provisional until their leads write the specs.
 | 04b | [The manager runs live-lite](04b-live-lite-agent.md) (`scripts/live-lite`, $10/month across runs; D64) | `scripts/`, `arc-llm`, `arc-build` tests | 04 | tests, rust, security, spec, codex |
 | 05 | Wire the real embedder into `arc` (follow-up of 01) | `arc-cli` | 01, M4/15b | per its spec |
 | 06 | [Q6 live spike](06-q6-spike.md), built here; the run is the user's go, asked by the manager with the figure (D65) | `arc-build` tests, `.config/nextest.toml` | 04, 04b | tests, rust, security, spec, codex |
-| 08 | [IS1–IS4 and gated `serve()` with S fallback](08-invocation-serve.md) (D67; sub-slices 08b, 08c, 08d, 08e, 08f, 08a, 08g) | `arc-build`, new `arc-serve`, `arc-cli` | Q6, 07 (tracing) | spec, tests, rust, security, codex |
+| 08 | [IS1–IS4 and gated `serve()` with S fallback](08-invocation-serve.md) (D67; sub-slices 08b, 08c, 08d, 08e1, 08e2, 08f1, 08f2, 08a, 08g) | `arc-build`, new `arc-serve`, `arc-cli` | Q6, 07 (tracing) | spec, tests, rust, security, codex |
 | 09 | [M5 cleanup](09-cleanup.md) (Follow-ups; 09a `arc-build`, D68; 09b tooling) | `arc-build`, `scripts/`, `.github/` | none | 09a: tests, rust, security, codex; 09b: tests, rust, codex |
 | — | Dev-set calibration of the IS1 threshold (D8) and `e2e_mvp` on replayed fixtures | tests, fixtures | IS1–IS4 | per its spec |

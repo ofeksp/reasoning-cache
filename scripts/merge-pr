@@ -88,7 +88,7 @@ upd_cleanup() {
 }
 
 # pr_level <sha>: docs when every path <sha> changes against origin/main is docs-only, else full.
-# Keep this list identical to scripts/pr-check and .github/workflows/docs.yml.
+# Keep this list identical to scripts/pr-check.
 pr_level() {
   local level=docs files f
   files="$(git diff --name-only --no-renames "origin/main...$1")"

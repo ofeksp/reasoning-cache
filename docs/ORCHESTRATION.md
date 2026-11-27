@@ -52,7 +52,7 @@ the agents' judgement). A rule that keeps being broken with `[none]` is the next
 | `fast` | fmt, clippy `-D warnings`, machete, Linux cross-clippy on macOS | every commit | pre-commit hook |
 | `test` | tests and doctests (fakes/replay, no network); `scripts/tests/*.test.sh` and hook tests against fakes; about 5-7 min | implementer done; every push (Hooks) | `SubagentStop` hook (implementer, checks the pass stamp), pre-push hook |
 | `full` | e2e on replayed fixtures, `arc-cli` without the `gemma` feature (D63 h), cargo-deny (at the version `ci.yml` pins), gitleaks full history, release build | every code PR, on its exact head, at merge | `scripts/merge-pr`, which runs it before merging |
-| `docs` | **not cumulative:** gitleaks full history only | PRs touching only `docs/**`, `**/*.md`, `.claude/agents/**` | `scripts/merge-pr`; `docs.yml` in CI |
+| `docs` | **not cumulative:** gitleaks full history only | PRs touching only `docs/**`, `**/*.md`, `.claude/agents/**` | `scripts/merge-pr` (`docs.yml` in CI only by hand) |
 | `live` | e2e against the real API, budget-capped (`ARC_BUDGET_USD`, default $5) | only the user, by hand | `ARC_LIVE=1`, denied to agents |
 | `live lite` | **not cumulative:** one short call per role on Haiku 5.5, cap `min(ARC_BUDGET_USD, $0.25)`, per-call token and cost report (D62) | the user by hand; the manager only through `scripts/live-lite` (Principle 5) | `ARC_LIVE=1`, denied to agents (the `scripts/gate live` deny covers it) |
 | `scripts/live-lite` | the `live lite` run for the manager (D64): key read from `.env` by the wrapper only, allowlisted environment, clean tree on `origin/main`, the Principle 5 caps (from the budget ledger), one run at a time | the manager, when it wants the check | `[script]` caps, lock, lease check, tree and key rules; `[none]` no subagent runs it |
@@ -75,7 +75,8 @@ to `docs/orchestration-notes.md` may be merged by its lead through `merge-pr`; i
 
 **CI (Actions minutes are scarce; every local run is on macOS).**
 - `ci.yml` runs only when started: `gh workflow run ci.yml --ref <branch>`, once per code PR at
-  approval time, on a head that already includes the latest `main`. Docs-only PRs run `docs.yml`.
+  approval time, on a head that already includes the latest `main`. Docs-only PRs run no CI:
+  `merge-pr` runs `gate docs` on their head; `docs.yml` runs only by hand (`workflow_dispatch`).
 - Cap 1,500 min/month, warning at 1,200 (`scripts/ci-usage`, checked at each milestone end).
   From 1,200 on, the CI run happens only for slices with platform-specific (Linux) tests.
 - **Linux.** On macOS, `gate fast` also runs clippy for `x86_64-unknown-linux-gnu` over the
