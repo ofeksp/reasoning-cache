@@ -85,6 +85,14 @@ fn closed(text: &str, name: &str) -> Vec<(Vec<String>, String)> {
         .collect()
 }
 
+/// The names of the closed spans, in the order their close lines were written.
+fn close_order(text: &str) -> Vec<String> {
+    (text.lines())
+        .filter(|l| l.contains(": close time.busy="))
+        .filter_map(|l| names(l).pop())
+        .collect()
+}
+
 /// The one closed span `name`'s fields, checked to hold `want` (each `key=value`) and `ms`,
 /// directly inside `serve`.
 #[track_caller]
@@ -138,6 +146,13 @@ async fn a_fast_accept_has_match_extract_check_dispatch_and_no_equivalence() {
     absent(&text, "equivalence");
     absent(&text, "source");
     assert_eq!(calls_in(&text), ["serve:extract"]);
+    // Each step's span closes when the step ends (Codex r1 #3), so its close line's busy/idle
+    // times cover that step only: in execution order, `match` before extraction's model call.
+    assert_eq!(
+        close_order(&text),
+        ["match", "complete", "extract", "check", "dispatch", "serve"],
+        "{text}"
+    );
     // IS1's scoring runs in a blocking task: its event reaches this subscriber, inside `match`.
     let embedded: Vec<&str> = (text.lines())
         .filter(|l| l.contains("TOPIC-EMBEDDED"))

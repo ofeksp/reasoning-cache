@@ -255,10 +255,13 @@ fn ms(t: Instant) -> u64 {
 }
 
 /// Ends a step's span (B1): its `outcome`, a fixed name, and `ms` since `t`, which it returns.
-fn end(span: &Span, outcome: &'static str, t: Instant) -> u64 {
+/// It takes the span, so the span closes here, at the step's end (its close line's busy/idle
+/// times then cover that step only, not the steps after it; Codex r1 #3).
+fn end(span: Span, outcome: &'static str, t: Instant) -> u64 {
     let ms = ms(t);
     span.record("outcome", display(outcome));
     span.record("ms", ms);
+    drop(span);
     ms
 }
 
@@ -311,7 +314,7 @@ impl ServeSession {
             Ok(_) => "fallback",
             Err(_) => "error",
         };
-        end(&span, outcome, start);
+        end(span, outcome, start);
         serving
     }
 
@@ -354,7 +357,7 @@ impl ServeSession {
             .result
             .as_ref()
             .map_or_else(ServeError::code, |_| "ok");
-        trace.ms.push(("source", end(&span, outcome, t)));
+        trace.ms.push(("source", end(span, outcome, t)));
         let role_cost = RoleCost {
             target,
             source: Some(settled.cost),
@@ -463,7 +466,7 @@ impl ServeSession {
         let scores = match embedded {
             Ok(scores) => scores,
             Err(e) => {
-                trace.ms.push(("is1", end(&span, e.code(), t)));
+                trace.ms.push(("is1", end(span, e.code(), t)));
                 return Err(e);
             }
         };
@@ -477,7 +480,7 @@ impl ServeSession {
         span.record("keys", scores.keys().len());
         span.record("entries", scores.entries().len());
         let outcome = (selection.outcome.as_ref()).map_or_else(|r| r.code(), |_| "selected");
-        trace.ms.push(("is1", end(&span, outcome, t)));
+        trace.ms.push(("is1", end(span, outcome, t)));
         let entry: Arc<EntryRecord> = match selection.outcome {
             Ok(entry) => Arc::clone(entry),
             Err(reason) => return Ok(Err(reason.into())),
@@ -491,7 +494,7 @@ impl ServeSession {
             .await;
         trace
             .ms
-            .push(("is2", end(&span, step_outcome(&extracted), t)));
+            .push(("is2", end(span, step_outcome(&extracted), t)));
         let values = match extracted? {
             Ok(values) => values,
             Err(reason) => return Ok(Err(reason.into())),
@@ -517,7 +520,7 @@ impl ServeSession {
             }
             Err(fallback) => fallback.reason.code(),
         };
-        trace.ms.push(("checks", end(&span, outcome, t)));
+        trace.ms.push(("checks", end(span, outcome, t)));
         let checked = match checked {
             Ok(checked) => checked,
             Err(fallback) => {
@@ -546,7 +549,7 @@ impl ServeSession {
             Err(e) => (e.code(), None),
         };
         span.record("fault", display(fault.map_or("none", FaultClass::code)));
-        trace.ms.push(("is3", end(&span, outcome, t)));
+        trace.ms.push(("is3", end(span, outcome, t)));
         let Dispatched { answered, run } = match run? {
             Ok(dispatched) => dispatched,
             Err(fallback) => {
@@ -588,7 +591,7 @@ impl ServeSession {
             Ok(Err(fallback)) => fallback.reason.code(),
             Err(e) => e.code(),
         };
-        let ms = end(&span, outcome, t);
+        let ms = end(span, outcome, t);
         if !fast_accept {
             trace.ms.push(("equivalence", ms));
         }

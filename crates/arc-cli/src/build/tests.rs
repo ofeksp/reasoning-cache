@@ -1067,8 +1067,10 @@ async fn print_tests_follow_the_outcome_of_a_saved_cache_only() {
     let input: Value =
         serde_json::from_str(lines[at + 1].strip_prefix("  test 1 input: ").unwrap()).unwrap();
     assert_eq!(input, json!({MORNING: 24, FRACTION: 0.5}));
-    let output = lines[at + 2].strip_prefix("  test 1 output: ").unwrap();
-    assert!(output.contains(TOTAL), "{output}");
+    let output: Value =
+        serde_json::from_str(lines[at + 2].strip_prefix("  test 1 output: ").unwrap()).unwrap();
+    // The value J accepted, not only its name (Codex r1 #7).
+    assert_eq!(output, json!({TOTAL: 36.0}));
     assert_eq!(lines.len(), at + 3, "{out}");
     // Without the flag: no test line.
     let (_fake, out, result) = build_with(&build_args(false), &replies).await;

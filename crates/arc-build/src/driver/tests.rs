@@ -305,10 +305,16 @@ async fn a_saved_build_exposes_each_functions_phase5_case() {
         json!({"quantity to multiply": 24, "fraction to multiply by": 0.5})
     );
     assert_eq!(cases[2].0[ROOT_INPUT_MORNING], json!(24));
-    for (input, output) in &cases {
-        assert!(input.is_object() && output.is_object(), "{input} {output}");
-        assert!(!output.as_object().unwrap().is_empty(), "{output}");
-    }
+    // The outputs J accepted, values included (Codex r1 #7).
+    let outputs: Vec<&Value> = cases.iter().map(|(_, output)| output).collect();
+    assert_eq!(
+        outputs,
+        [
+            &json!({"the product": 12}),
+            &json!({"the sum": 7}),
+            &json!({"total apples picked": 36}),
+        ]
+    );
 }
 
 /// The root's first input (Phase 3's morning amount).
