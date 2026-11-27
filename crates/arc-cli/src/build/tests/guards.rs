@@ -98,7 +98,7 @@ fn run_full(
         checked.set(true);
         check(config, jobs)
     };
-    let result = run_with_key(args, &lookup, &key, &counted, signals, &loads);
+    let result = run_with_key(args, &lookup, None, &key, &counted, signals, &loads);
     Ran {
         result,
         asked: asked.into_inner(),
@@ -808,6 +808,7 @@ fn b4_a_live_build_without_weights_stops_before_the_probe() {
     let e = run_with_key(
         &args,
         &lookup,
+        None,
         &key,
         &check,
         &watch_signals,

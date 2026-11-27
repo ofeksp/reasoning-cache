@@ -12,11 +12,6 @@ use arc_embed::read_capped;
 use rustix::fs::{Mode, OFlags};
 
 /// Why an input file was refused. `Display` escapes the I/O error text.
-// TODO(08g r1b): remove once `serve::run` reads the calibration with `read_trusted_bytes`.
-#[allow(
-    dead_code,
-    reason = "the trust variants are used by arc serve (08g r1b)"
-)]
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum InputError {
     /// The file could not be opened.
@@ -73,6 +68,21 @@ pub(crate) enum InputError {
         /// The file's permission bits.
         mode: u32,
     },
+}
+
+impl InputError {
+    /// Whether this is one of [`read_trusted_bytes`]'s trust refusals (not a size, type or
+    /// I/O error).
+    pub(crate) fn is_trust(&self) -> bool {
+        matches!(
+            self,
+            Self::Symlink
+                | Self::ParentNotOwned { .. }
+                | Self::ParentWritable { .. }
+                | Self::NotOwned { .. }
+                | Self::Writable { .. }
+        )
+    }
 }
 
 fn kind(file_type: std::fs::FileType) -> &'static str {
@@ -141,7 +151,6 @@ fn read_open(file: File, cap: usize) -> Result<Vec<u8>, InputError> {
 ///
 /// # Errors
 /// [`InputError`]: as [`read_bounded_bytes`], a symlink, an untrusted directory or file.
-#[allow(dead_code, reason = "called by arc serve (08g r1b)")]
 pub(crate) fn read_trusted_bytes(path: &Path, cap: usize) -> Result<Vec<u8>, InputError> {
     use std::os::unix::fs::MetadataExt as _;
     let name = path.file_name().ok_or(InputError::NoFileName)?;

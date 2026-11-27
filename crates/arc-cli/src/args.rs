@@ -1232,6 +1232,7 @@ mod tests {
             "--embedding-dim",
             "--record-embeddings",
             "--trace",
+            "--source-model",
         ] {
             let mut list = args(&["build"]);
             list.extend([OsString::from(flag), os(b"\xfe")]);
@@ -1264,6 +1265,7 @@ mod tests {
             "--embedding-dim",
             "--record-embeddings",
             "--trace",
+            "--source-model",
         ] {
             let attached = format!("{flag}=b");
             let mut list = vec!["build"];
@@ -1544,5 +1546,228 @@ mod tests {
         let e = parse(vec!["show".into(), "--store".into(), bad]).unwrap_err();
         assert!(e.to_string().contains("not valid UTF-8"), "{e}");
         assert!(USAGE.contains("arc show --store DIR"));
+    }
+
+    const SERVE: [&str; 7] = [
+        "serve",
+        "--question",
+        "q",
+        "--store",
+        "s",
+        "--calibration",
+        "c",
+    ];
+
+    fn serve(list: &[&str]) -> ServeArgs {
+        match parse(args(list)).unwrap() {
+            Command::Serve(s) => s,
+            other => panic!("not a serve: {other:?}"),
+        }
+    }
+
+    /// M5/08g G1: the serve's flags, defaults and D53 a's rules (usage errors, exit 2).
+    #[test]
+    fn serve_usage_errors() {
+        let s = serve(&SERVE);
+        assert_eq!(s.question, PathBuf::from("q"));
+        assert_eq!(s.store, PathBuf::from("s"));
+        assert_eq!(s.calibration, PathBuf::from("c"));
+        assert_eq!(s.replay, None);
+        assert_eq!(s.embedder, EmbedderSource::Gemma);
+        assert_eq!(s.embedding_dim, EMBEDDING_DIM);
+        assert_eq!(s.max_serve_cost.get().0, 500_000);
+        assert!(!s.log_raw_question);
+        let mut list = SERVE.to_vec();
+        list.extend(["--replay", "r", "--embedding-dim=256", "--log-raw-question"]);
+        let s = serve(&list);
+        assert_eq!(s.replay, Some(PathBuf::from("r")));
+        assert_eq!(s.embedder, EmbedderSource::Recorded);
+        assert_eq!(s.embedding_dim, 256);
+        assert!(s.log_raw_question);
+        // Each required flag is required.
+        for (i, flag) in [
+            (1, "--question FILE"),
+            (3, "--store DIR"),
+            (5, "--calibration FILE"),
+        ] {
+            let mut list = SERVE.to_vec();
+            list.drain(i..i + 2);
+            assert_eq!(err(args(&list)), format!("missing {flag}"));
+        }
+        // `--embedder recorded` needs `--replay` (as for build).
+        let mut list = SERVE.to_vec();
+        list.extend(["--embedder", "recorded"]);
+        let e = err(args(&list));
+        assert!(e.contains("--replay"), "{e}");
+        // Repeats, attached or separated, and non-UTF-8 values.
+        for flag in [
+            "--question",
+            "--store",
+            "--calibration",
+            "--replay",
+            "--embedder",
+            "--embedding-dim",
+            "--max-serve-cost",
+        ] {
+            let attached = format!("{flag}=b");
+            let mut list = vec!["serve"];
+            list.extend([flag, "a", &attached]);
+            assert_eq!(err(args(&list)), format!("{flag} given more than once"));
+            let mut list = args(&["serve"]);
+            list.extend([OsString::from(flag), os(b"\xfe")]);
+            let e = err(list);
+            assert!(
+                e.starts_with(&format!("{flag}: the value is not valid UTF-8")),
+                "{e}"
+            );
+        }
+        let mut list = SERVE.to_vec();
+        list.extend(["--log-raw-question", "--log-raw-question"]);
+        assert_eq!(err(args(&list)), "--log-raw-question given more than once");
+        let mut list = SERVE.to_vec();
+        list.push("--log-raw-question=yes");
+        assert_eq!(err(args(&list)), "--log-raw-question takes no value");
+        // A separated value that looks like a flag, and a build-only flag.
+        let list = ["serve", "--question", "--store", "s", "--calibration", "c"];
+        assert!(err(args(&list)).contains("looks like a flag"));
+        let mut list = SERVE.to_vec();
+        list.extend(["--source-model", "m"]);
+        assert_eq!(err(args(&list)), "unknown flag --source-model");
+        // Help, after the values are checked.
+        assert_eq!(
+            parse(args(&["serve", "--help"])).unwrap(),
+            Command::ServeHelp
+        );
+        assert_eq!(parse(args(&["-h", "serve"])).unwrap(), Command::Help);
+        let mut list = SERVE.to_vec();
+        list.extend(["--embedding-dim", "7", "--help"]);
+        assert!(parse(args(&list)).is_err());
+    }
+
+    #[test]
+    fn serve_help_names_its_flags_and_rules() {
+        for needle in [
+            "--question FILE",
+            "--store DIR",
+            "--calibration FILE",
+            "--replay DIR",
+            "--max-serve-cost USD",
+            "--log-raw-question",
+            "default 0.50",
+            "must not be a symlink",
+            "ARC_LIVE=1",
+            "serve log",
+            "130",
+        ] {
+            assert!(SERVE_HELP.contains(needle), "{needle}");
+        }
+        assert!(USAGE.contains("arc serve --question FILE --store DIR --calibration FILE"));
+        assert!(BUILD_HELP.contains("--source-model ID"));
+    }
+
+    /// M5/08g G1, E6: `--max-serve-cost USD` is a plain decimal number that
+    /// `MaxServeCost::from_usd` accepts; anything else is a usage error.
+    #[test]
+    fn max_serve_cost_usage_errors() {
+        for (text, micro) in [
+            ("0.5", 500_000),
+            ("1", 1_000_000),
+            ("200", 200_000_000),
+            ("0.000001", 1),
+            ("12.25", 12_250_000),
+        ] {
+            let mut list = SERVE.to_vec();
+            list.extend(["--max-serve-cost", text]);
+            assert_eq!(serve(&list).max_serve_cost.get().0, micro, "{text}");
+        }
+        for text in [
+            "abc", "-1", "+1", "1e-3", "1E2", "inf", "nan", ".5", "5.", "", " 1", "1 ", "0x10",
+            "1.2.3", "1,5",
+        ] {
+            let attached = format!("--max-serve-cost={text}");
+            let mut list = SERVE.to_vec();
+            list.push(&attached);
+            let e = err(args(&list));
+            assert!(
+                e.starts_with("--max-serve-cost:") && e.contains("not a decimal number"),
+                "{text:?}: {e}"
+            );
+        }
+        for text in ["0", "0.0", "0.0000001", "200.000001", "1000"] {
+            let mut list = SERVE.to_vec();
+            list.extend(["--max-serve-cost", text]);
+            let e = err(args(&list));
+            assert!(
+                e.starts_with(&format!("--max-serve-cost: {text} is refused:")),
+                "{text}: {e}"
+            );
+        }
+        let mut list = SERVE.to_vec();
+        list.extend(["--max-serve-cost", "1", "--max-serve-cost", "2"]);
+        assert_eq!(err(args(&list)), "--max-serve-cost given more than once");
+        let mut list = SERVE.to_vec();
+        list.extend(["--max-serve-cost", "1\u{1b}[31m"]);
+        assert!(!err(args(&list)).contains('\u{1b}'));
+    }
+
+    /// M5/08g G3: `--source-model` is D67 b's id pattern and never credential-shaped; a
+    /// refused value is never echoed, whatever the reason.
+    #[test]
+    fn source_model_is_checked_and_never_echoed() {
+        let mut list = REQUIRED.to_vec();
+        list.extend(["--source-model", "claude-opus-4-1:2025.08_x"]);
+        assert_eq!(
+            build(&list).source_model.as_deref(),
+            Some("claude-opus-4-1:2025.08_x")
+        );
+        assert_eq!(build(&REQUIRED).source_model, None);
+        let long = "m".repeat(65);
+        let at_cap = "m".repeat(64);
+        let mut list = REQUIRED.to_vec();
+        list.extend(["--source-model", &at_cap]);
+        assert_eq!(build(&list).source_model.as_deref(), Some(at_cap.as_str()));
+        let hf = format!("hf_{}", "a1B2".repeat(5));
+        let hf_long = format!("model-HF_{}", "x".repeat(34));
+        for bad in [
+            "a b",
+            "",
+            long.as_str(),
+            "m\u{7}",
+            "mod\u{e8}le",
+            "x/y",
+            "sk-ant-api03-abc",
+            "x-api-key",
+            hf.as_str(),
+            hf_long.as_str(),
+        ] {
+            let attached = format!("--source-model={bad}");
+            let mut list = REQUIRED.to_vec();
+            list.push(&attached);
+            let e = err(args(&list));
+            assert!(
+                e.starts_with("--source-model: the value (not shown)"),
+                "{bad:?}: {e}"
+            );
+            if !bad.is_empty() {
+                assert!(!e.contains(bad), "{bad:?} echoed: {e}");
+            }
+        }
+        // Short `hf_` names are not tokens.
+        let mut list = REQUIRED.to_vec();
+        list.extend(["--source-model", "hf_model-7b"]);
+        assert_eq!(build(&list).source_model.as_deref(), Some("hf_model-7b"));
+        // Not echoed when it looks like a flag or is not UTF-8 either.
+        let mut list = REQUIRED.to_vec();
+        list.extend(["--source-model", "--sk-ant-secret"]);
+        let e = err(args(&list));
+        assert!(!e.contains("sk-ant-secret"), "{e}");
+        let mut list = args(&REQUIRED);
+        list.extend([OsString::from("--source-model"), os(b"sk-ant-\xfe")]);
+        let e = err(list);
+        assert!(!e.contains("sk-ant"), "{e}");
+        // Checked before help is answered.
+        let mut list = REQUIRED.to_vec();
+        list.extend(["--source-model", "a b", "--help"]);
+        assert!(parse(args(&list)).is_err());
     }
 }
