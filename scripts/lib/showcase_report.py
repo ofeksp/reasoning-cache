@@ -14,7 +14,9 @@ run as `python3 -I`; no network. Commands (all called by scripts/showcase):
                                                  resume moves them aside; every other reader refuses)
   golden RUN_DIR STEP                            exit 0 if STEP's answer line equals the golden
   s-golden RUN_DIR STEP                          write STEP's answer as inputs/golden.txt (M5/12
-                                                 B3a); exit 1 if it has none
+                                                 B3a); exit 1 if it has none or holds a backslash
+  s-golden-check RUN_DIR STEP                    exit 0 if inputs/golden.txt is STEP's answer, byte
+                                                 for byte (a live resume without a committed golden)
   summary RUN_DIR                                one line per serve step (B3's summary)
   report RUN_DIR [OUT.html]                      the self-contained page (default report.html)
 
@@ -421,7 +423,7 @@ def write_new(path, data):
 
 def main(argv):
     if len(argv) < 2:
-        print("usage: showcase_report.py record|owned|steps|meta|unlisted|golden|s-golden|summary|report RUN_DIR ...", file=sys.stderr)
+        print("usage: showcase_report.py record|owned|steps|meta|unlisted|golden|s-golden|s-golden-check|summary|report RUN_DIR ...", file=sys.stderr)
         return 2
     cmd, run_dir, rest = argv[0], argv[1], argv[2:]
     if cmd == "record":
@@ -434,7 +436,7 @@ def main(argv):
     if cmd == "owned":  # before RUN_DIR/lock is taken: nothing in the directory is read
         os.close(open_owned(os.path.abspath(run_dir)))
         return 0
-    rec = Record(run_dir, strict=cmd not in ("steps", "meta", "unlisted"))  # the resume readers
+    rec = Record(run_dir, strict=cmd not in ("steps", "meta", "unlisted", "s-golden-check"))  # the resume readers
     if cmd == "steps":
         print("\n".join(rec.steps))
     elif cmd == "unlisted":
@@ -455,7 +457,14 @@ def main(argv):
         _, answer = answer_of(rec.text(f"steps/{rest[0]}/stdout", 1 << 20))
         if answer == "none":
             return 1
+        if "\\" in answer:  # arc solve escapes `\\` and control characters (escape.rs): not S's bytes
+            print("showcase report: S's answer line holds a backslash (an escaped answer), so it cannot be "
+                  "the golden; give the seed a golden.txt", file=sys.stderr)
+            return 1
         write_new(os.path.join(rec.path, "inputs", "golden.txt"), answer.encode("utf-8"))
+    elif cmd == "s-golden-check":  # a live resume: inputs/golden.txt is what s-golden wrote
+        _, answer = answer_of(rec.text(f"steps/{rest[0]}/stdout", 1 << 20))
+        return 0 if answer != "none" and rec.read("inputs/golden.txt", 65536)[0] == answer.encode("utf-8") else 1
     elif cmd == "summary":
         for _, line, _ in summary_lines(rec):
             print(line)

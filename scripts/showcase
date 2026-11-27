@@ -170,6 +170,10 @@ if [[ "$mode" == live ]]; then # B2b, before any arc command: DIR committed, cap
   for f in "${files[@]}"; do
     git -C "$repo" ls-files --error-unmatch -- "$demo_rel/$f" >/dev/null 2>&1 ||
       die 2 "live mode: $demo_rel/$f is not tracked by git"
+    # The bytes against the HEAD blob, not the index or git status: a skip-worktree or
+    # assume-unchanged file passes both while it holds an uncommitted cap (M5/12 fix r2, row 1).
+    git -C "$repo" cat-file blob "HEAD:${src#"$repo"/}/$f" 2>/dev/null | cmp -s - "$src/$f" ||
+      die 2 "live mode: $demo_rel/$f differs from its committed bytes at HEAD (commit it first)"
   done
   changed="$(git -C "$repo" status --porcelain --untracked-files=all -- "$demo_rel")" || die 2 "live mode: git status failed"
   [[ -z "$changed" ]] || die 2 "live mode: $demo_rel has modified, staged or untracked files (commit them first)"
@@ -177,10 +181,15 @@ if [[ "$mode" == live ]]; then # B2b, before any arc command: DIR committed, cap
     die 2 "live mode: $demo_rel/caps.env is over the ceilings BUILD_CAP_USD <= 10, SOLVE_CAP_USD <= 0.5, SERVE_CAP_USD <= 0.5"
 fi
 if [[ -n "$serves_only" && "$mode" == live ]]; then # the run's snapshot must be what is committed
-  for f in caps.env variants.tsv dev.tsv "${variants[@]#*$'\t'}"; do
+  for f in "${files[@]}"; do # every committed input, query.txt and a committed golden.txt included
     small_file "$run/inputs/$f" 65536 && cmp -s "$src/$f" "$run/inputs/$f" ||
-      die 2 "--serves-only: the run's inputs/$f differs from $demo_rel/$f (live resume uses the committed caps and variants)"
+      die 2 "--serves-only: the run's inputs/$f differs from $demo_rel/$f (live resume uses the committed inputs)"
   done
+  if ((has_golden == 0)); then # S's answer is the golden: it must be the run's own solve step's
+    s_step="$(py steps "$run" | grep -E '^[0-9]{2}-solve$' | head -n 1)" || s_step=""
+    [[ -n "$s_step" ]] && small_file "$run/inputs/golden.txt" 65536 && py s-golden-check "$run" "$s_step" ||
+      die 2 "--serves-only: the run's inputs/golden.txt is not its solve step's answer"
+  fi
 fi
 build_cap="${ARC_SHOWCASE_BUILD_CAP-$BUILD_CAP_USD}" # set but empty is refused, not defaulted
 [[ "$build_cap" =~ ^[0-9]+(\.[0-9]{1,6})?$ ]] &&
@@ -394,7 +403,8 @@ if [[ -z "$serves_only" ]]; then
   else
     run_step build -- "${build[@]}" --replay "$replay/build" || finish 1
   fi
-  run_step show -- "$arc" show --store "$run/store" || true
+  run_step show -- "$arc" show --store "$run/store" || show_rc=$?
+  ((${show_rc:-0} < 128)) || finish 1 # a show ended by a signal stops the run: no paid step after it
 else
   mkdir -p "$run/superseded"
   k=$(($(find "$run/superseded" -mindepth 1 -maxdepth 1 | wc -l) + 1))
@@ -410,7 +420,8 @@ else
     [[ ! -e "$f" ]] || { mkdir -p "$run/superseded/$k/fixtures" && mv "$f" "$run/superseded/$k/fixtures/"; }
   done
   case " ${steps[*]-} " in *-show\ *) ;; *) # an interrupted show: the page needs the cache (free)
-    run_step show -- "$arc" show --store "$run/store" || true ;;
+    run_step show -- "$arc" show --store "$run/store" || show_rc=$?
+    ((${show_rc:-0} < 128)) || finish 1 ;;
   esac
 fi
 

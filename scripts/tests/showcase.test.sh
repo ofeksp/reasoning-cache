@@ -460,6 +460,10 @@ for step in solve build serve-02; do
   check "live stop rule: a failing $step ends the run (exit 1, no later paid step)" \
     test "$rc" = 1 -a "$(paid_calls | tr '\n' ' ')" = "$want "
 done
+reset; touch "$t/ctl/record-fixtures"; echo 143 >"$t/ctl/rc-show"
+sc "${live_env[@]}" -- --live --out "$t/runs/stop-show"
+check "a show ended by a signal (143) ends the live run: exit 1, no calibrate or serve (fix r2 row 5)" \
+  test "$rc" = 1 -a "$(paid_calls | tr '\n' ' ')" = "solve build " -a -n "$(calls | grep -x show)"
 reset
 echo 1 >"$t/ctl/rc-build"
 sc -- --replay "$t/fx" --out "$t/runs/fb"
@@ -506,7 +510,7 @@ check "--serves-only refuses a replay run in live mode (exit 2, nothing paid, th
   [[ $1 == 2 && -z $2 ]] && grep -q "is a replay run; resume it in that mode" "$3" && [[ ! -e "$4/lock" ]]' \
   _ "$rc" "$(paid_calls)" "$t/out" "$t/runs/r2"
 # security M1: live --serves-only takes caps and variants from demo/showcase, never the snapshot
-for f in caps.env variants.tsv dev.tsv variants/03-reworded.txt; do
+for f in caps.env variants.tsv dev.tsv variants/03-reworded.txt query.txt golden.txt; do # fix r2 row 2: query, golden
   rm -rf "$t/runs/lfx"; cp -R "$t/runs/lf" "$t/runs/lfx"
   if [[ $f == caps.env ]]; then
     sed -i.bak 's/^SERVE_CAP_USD=.*/SERVE_CAP_USD=500/' "$t/runs/lfx/inputs/caps.env" && rm "$t/runs/lfx/inputs/caps.env.bak"
@@ -874,6 +878,11 @@ sc -- --replay "$t/fx" --demo-dir demo/alt --out "$t/runs/alt2"
 check "B3a no golden.txt and S answers none: the run stops before the build (exit 1)" bash -c '
   [[ $1 == 1 ]] && [[ "$(tr "\n" " " <<<"$2")" == "solve " ]] && [[ ! -e "$3/inputs/golden.txt" ]] && [[ -f "$3/report.html" ]]' \
   _ "$rc" "$(calls)" "$t/runs/alt2"
+reset; printf 'answer $\\\\boxed{36}$\n' >"$t/ctl/solve.out" # arc solve escaped S's `\`: the line holds `\\`
+sc -- --replay "$t/fx" --demo-dir demo/alt --out "$t/runs/alt2e"
+check "B3a no golden.txt and an escaped answer (a backslash): the run stops before the build (fix r2 row 7)" bash -c '
+  [[ $1 == 1 ]] && [[ "$(tr "\n" " " <<<"$2")" == "solve " ]] && [[ ! -e "$3/inputs/golden.txt" ]] && grep -q "holds a backslash" "$4"' \
+  _ "$rc" "$(calls)" "$t/runs/alt2e" "$t/out"
 reset; printf 'S thinks\n' >"$t/ctl/solve.out"
 sc -- --replay "$t/fx" --demo-dir demo/alt --out "$t/runs/alt2b"
 check "B3a no golden.txt and no answer line: the run stops before the build (exit 1)" test "$rc" = 1 -a "$(calls | tr '\n' ' ')" = "solve "
@@ -933,8 +942,15 @@ live_refused "a DIR outside the repository" --demo-dir "$t/outside"
 mkdir -p "$repo/demo/ignored"; cp -R "$repo/demo/alt/." "$repo/demo/ignored/"; echo "demo/ignored/" >"$repo/.git/info/exclude"
 live_refused "a DIR whose files are not tracked (ignored by git)" --demo-dir demo/ignored
 rm -rf "$repo/demo/ignored"; : >"$repo/.git/info/exclude"
+for flag in skip-worktree assume-unchanged; do # fix r2 row 1: git status cannot see these changes
+  git -C "$repo" update-index "--$flag" demo/alt/caps.env
+  sed -i.bak 's/^BUILD_CAP_USD=.*/BUILD_CAP_USD=10/' "$repo/demo/alt/caps.env" && rm "$repo/demo/alt/caps.env.bak"
+  [[ -z "$(git -C "$repo" status --porcelain -- demo/alt)" ]] || fail "the $flag setup is not hidden from git status"
+  live_refused "a $flag caps.env whose bytes differ from HEAD" --demo-dir demo/alt
+  git -C "$repo" update-index "--no-$flag" demo/alt/caps.env; git -C "$repo" checkout -q -- demo
+done
 # B2b absolute ceilings, live (one over is refused; exactly at the ceiling passes --check --live)
-for c in BUILD_CAP_USD=10.000001:8 SOLVE_CAP_USD=0.500001:0.5 SERVE_CAP_USD=0.51:0.5; do
+for c in BUILD_CAP_USD=10.000001:8 SOLVE_CAP_USD=0.500001:0.5 SERVE_CAP_USD=0.500001:0.5; do
   kv="${c%%:*}"
   set_alt_cap "${kv%%=*}" "${kv#*=}"
   live_refused "the ceiling: $kv" --demo-dir demo/alt
@@ -1005,6 +1021,14 @@ check "B2d a record without demo_dir resumes with --demo-dir demo/showcase" test
 reset; touch "$t/ctl/record-fixtures"
 sc "${live_env[@]}" -- --live --serves-only "$t/runs/ridp"
 check "B2d live resume of a demo/alt run compares with demo/alt (exit 0)" test "$rc" = 0
+for f in query.txt golden.txt; do # fix r2 row 2: the query, and S's golden against the run's solve
+  rm -rf "$t/runs/ridq"; cp -R "$t/runs/ridp" "$t/runs/ridq"; chmod 700 "$t/runs/ridq"
+  printf 'x' >>"$t/runs/ridq/inputs/$f"
+  reset; touch "$t/ctl/record-fixtures"
+  sc "${live_env[@]}" -- --live --serves-only "$t/runs/ridq"
+  check "B2d live resume refuses a snapshot $f that is not the committed one or S's answer (exit 2, nothing run)" \
+    test "$rc" = 2 -a ! -e "$t/log" -a ! -e "$t/runs/ridq/superseded/2"
+done
 printf ' ' >>"$repo/demo/alt/variants/03-reworded.txt"; commit_all "alt edited"
 reset; touch "$t/ctl/record-fixtures"
 sc "${live_env[@]}" -- --live --serves-only "$t/runs/ridp"
