@@ -922,3 +922,11 @@ minors: calibrate's recording covers keys and dev questions only, recording scop
 `round` on `extract`, B8's $0.50 cap is its own rule and its input read, the trace-token test
 for the path comparison, the D66/D69 amendments and a blocking-task span test, B5's scan site,
 cut rule and withheld test, the table's files and size. No second round (Slice cycle step 2).
+
+**10c detail** (PR #252): `reviewer-spec` on the 10c sections at `1637ff0`: 0 blockers, 1 major,
+5 minor (https://github.com/ofeksp/reasoning-cache/pull/252#issuecomment-7223659709); C3
+arithmetic and the fixtures' path rewrite confirmed. Taken: C4's owner stated (major); 05 may
+fall back as `value-not-in-question`, the path read from the replay's own stderr, the caps'
+sources named, the size row updated, C1/Q1 status (minors). Dismissed: the stale C1-C4 wording
+is kept as the record of what was approved (the status note says what happened); `dirty: true`
+is stated, its cause not recorded. No second round (Slice cycle step 2).
