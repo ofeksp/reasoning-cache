@@ -697,7 +697,7 @@ here within the lead's authority; the criteria below stay binding.
   `unexplained-number` with one T call (extraction) and no equivalence call, the
   changed-unknown near miss `not-equivalent` after the equivalence call, the unrelated question
   `below-threshold` with no T call; hits assert the answer value and coverage.
-- [ ] **G1** `arc serve --question FILE --store DIR --calibration FILE [--replay DIR]
+- [x] **G1** `arc serve --question FILE --store DIR --calibration FILE [--replay DIR]
   [--embedder gemma|recorded] [--embedding-dim N] [--max-serve-cost USD] [--log-raw-question]`:
   files read as D53 a
   (question capped at `max_query_bytes`, calibration at 64 KiB); on a live serve the
@@ -711,16 +711,16 @@ here within the lead's authority; the criteria below stay binding.
   `LlmClient::is_recording()` and `run_cap()` in `arc-llm` and has `open` check the client
   itself (deferred from #217, Codex B1, security m1). (08g spec: the same-lookup route is taken;
   the `arc-llm` accessors are not added.)
-- [ ] **G2** Output: first stdout line `outcome hit` or `outcome fallback reason=<code>`, then
+- [x] **G2** Output: first stdout line `outcome hit` or `outcome fallback reason=<code>`, then
   labelled lines (entry, scores, values, answer, coverage, the named results (at most 64, each
   cut at 1 KiB), narration capped at 64 lines / 16 KiB, cost); every untrusted string escaped (`display_safe`). Exit 0 when an answer was served (hit or
   fallback), 1 for a setup, load or S error, 2 usage, 130 interrupted (D53 signals).
-- [ ] **G3** `arc build --source-model ID` records S's model in the manifest (C1); without it,
+- [x] **G3** `arc build --source-model ID` records S's model in the manifest (C1); without it,
   `unknown`.
-- [ ] **G4** `e2e_serve_cli` on committed replay fixtures (scripted T and S replies, recorded real
+- [x] **G4** `e2e_serve_cli` on committed replay fixtures (scripted T and S replies, recorded real
   vectors) shows a hit with the right answer for a reworded, a new-numbers and a combined
   variant, and a fallback for an unrelated question and both near-miss kinds.
-- [ ] **G5** (from the 08f split) `arc build` and `arc serve` call 08f1's store-path function on
+- [x] **G5** (from the 08f split) `arc build` and `arc serve` call 08f1's store-path function on
   the resolved store path after the inputs are read and before the embedder, the client or any
   write (D53 d's order), and again once the serve log's directory exists, before the first
   append (the second call compares the real directory by identity, not only its missing name;
