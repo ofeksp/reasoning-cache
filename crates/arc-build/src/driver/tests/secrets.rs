@@ -97,6 +97,34 @@ async fn a_stage2_tuple_holding_a_secret_never_reaches_the_save() {
 /// strength of this build.
 #[tokio::test(flavor = "multi_thread")]
 async fn stage2_operator_cannot_witness_a_different_question() {
+    // A tuple that renders the seed query back is still a witness (r4 Codex 3): the picker
+    // slot opens the template, so T's `" QUERY-SENTINEL Maya"` (a leading space, trimmed with
+    // the rendering) gives back the query and is kept after the seed's tuple.
+    let rig = Rig::new(cfg(1));
+    let mut a = analysis_with_picker();
+    a.parameters.template = a
+        .parameters
+        .template
+        .replace("QUERY-SENTINEL {{3}}", "{{3}}");
+    a.parameters.parameters[2].value = json!("QUERY-SENTINEL Maya");
+    let mut models = attempt_replies(&a, ENTRY_RS);
+    models.push(json!({"values": [24, 0.5, " QUERY-SENTINEL Maya"]}).to_string());
+    rig.script(&models, &[PASS; 6]);
+    ok(rig.build().await);
+    let record = rig.load();
+    let record = record.entry_points.registry().get_exact(QUERY).unwrap();
+    assert_eq!(
+        record.tested,
+        vec![
+            vec![json!(24), json!(0.5), json!("QUERY-SENTINEL Maya")],
+            vec![json!(24), json!(0.5), json!(" QUERY-SENTINEL Maya")],
+        ]
+    );
+    stage2_wrong_text_is_not_a_witness().await;
+}
+
+/// The negative half of [`stage2_operator_cannot_witness_a_different_question`].
+async fn stage2_wrong_text_is_not_a_witness() {
     let rig = Rig::new(cfg(2));
     let a = analysis_with_picker();
     let mut models = attempt_replies(&a, ENTRY_RS);
