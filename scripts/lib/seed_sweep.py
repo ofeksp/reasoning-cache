@@ -445,6 +445,12 @@ def main(argv):
                                          f"left of ${a['budget']}", "exit": 4}
                     code = 4
                     break
+            try:  # the seed as admitted, read again just before it starts (Codex r2 B1)
+                now = worst_case(d)
+            except Refused as e:
+                raise Stop(f"seed {name} cannot be read again before it starts: {e}")
+            if (now[0], now[2]) != (a["worst"][name], a["caps"][name]):
+                raise Stop(f"seed {name}: its caps or worst case changed since the pre-check (now ${now[0]})")
             current = sw.entries[i]
             current.update(state="stopped", reason="in progress")
             sw.write()
@@ -485,6 +491,7 @@ def main(argv):
             os.rmdir(lock)
         except OSError as e:
             print(f"seed-sweep: cannot remove {lock}: {e}", file=sys.stderr)
+            code = code or 1
     if sw.stop:
         print(f"seed-sweep: stopped: {sw.stop['reason']}", file=sys.stderr)
     print(f"seed-sweep: summary {os.path.join(a['out'], 'summary.md')}")

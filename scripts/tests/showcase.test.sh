@@ -464,6 +464,9 @@ reset; touch "$t/ctl/record-fixtures"; echo 143 >"$t/ctl/rc-show"
 sc "${live_env[@]}" -- --live --out "$t/runs/stop-show"
 check "a show ended by a signal (143) ends the live run: exit 1, no calibrate or serve (fix r2 row 5)" \
   test "$rc" = 1 -a "$(paid_calls | tr '\n' ' ')" = "solve build " -a -n "$(calls | grep -x show)"
+reset; touch "$t/ctl/record-fixtures"
+sc "${live_env[@]}" show_rc=143 -- --live --out "$t/runs/show-env"
+check "an inherited show_rc does not end a run whose show passed (Codex r2 M7)" test "$rc" = 0 -a -n "$(calls | grep -x calibrate)"
 reset
 echo 1 >"$t/ctl/rc-build"
 sc -- --replay "$t/fx" --out "$t/runs/fb"
@@ -942,6 +945,12 @@ live_refused "a DIR outside the repository" --demo-dir "$t/outside"
 mkdir -p "$repo/demo/ignored"; cp -R "$repo/demo/alt/." "$repo/demo/ignored/"; echo "demo/ignored/" >"$repo/.git/info/exclude"
 live_refused "a DIR whose files are not tracked (ignored by git)" --demo-dir demo/ignored
 rm -rf "$repo/demo/ignored"; : >"$repo/.git/info/exclude"
+mv "$repo/demo/alt/query.txt" "$t/query.keep"; mkfifo "$repo/demo/alt/query.txt"
+reset; sc -- --check --live --demo-dir demo/alt & fpid=$!
+i=0; while kill -0 "$fpid" 2>/dev/null && ((i < 100)); do sleep 0.1; i=$((i + 1)); done
+if kill -0 "$fpid" 2>/dev/null; then kill "$fpid"; : >"$repo/demo/alt/query.txt"; fail "B2b --check --live hangs on a FIFO query.txt (Codex r2 M5)"
+else wait "$fpid" || true; check "B2b --check --live refuses a FIFO query.txt promptly (Codex r2 M5)" grep -q 'not a regular file' "$t/out"; fi
+rm "$repo/demo/alt/query.txt"; mv "$t/query.keep" "$repo/demo/alt/query.txt"
 for flag in skip-worktree assume-unchanged; do # fix r2 row 1: git status cannot see these changes
   git -C "$repo" update-index "--$flag" demo/alt/caps.env
   sed -i.bak 's/^BUILD_CAP_USD=.*/BUILD_CAP_USD=10/' "$repo/demo/alt/caps.env" && rm "$repo/demo/alt/caps.env.bak"

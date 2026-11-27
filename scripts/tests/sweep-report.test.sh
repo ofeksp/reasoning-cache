@@ -142,6 +142,13 @@ if python3 -I -B -c 'import sys; sys.path.insert(0, sys.argv[1]); import sweep_r
   ok "B5f md() replaces control characters in every displayed string (row 14)"
 else fail "B5f md() lets a control character through"; fi
 
+if rc=0 && rep report --out "$t/rdup" "$t/fx/a" "$t/fx/a" >"$t/rdup.out" 2>&1; then rc=0; else rc=$?; fi
+if ((rc == 2)) && grep -q 'named twice' "$t/rdup.out" && [[ ! -e "$t/rdup/summary.json" ]]; then ok "B5a one sweep named twice is refused (Codex r2 M4)"
+else fail "B5a one sweep named twice: exit $rc, $(cat "$t/rdup.out")"; fi
+if [[ "$(python3 -I -B -c 'import sys; sys.path.insert(0, sys.argv[1]); import sweep_report as r; l = {"x": ["sw-other-run", 5, False, "S"]}; print(r.sweep_spend({"run_id_prefix": "sw-"}, l), r.sweep_spend({"run_id_prefix": "sw-20261127T100000Z-42-abcdef-"}, {"x": ["sw-20261127T100000Z-42-abcdef-01-vsolve-02", 5, False, "S"]}))' "$root/scripts/lib")" == "None (5, 0, 5)" ]]; then
+  ok "B5d a run_id_prefix not in the runner's form attributes nothing (Codex r2 M3)"
+else fail "B5d a short run_id_prefix is used"; fi
+
 # --- two sweeps merged; a seed finished in both is refused -----------------------------------------
 if rep report --out "$t/r4" "$t/fx/d" >"$t/r4.out" 2>&1; then ok "report on sweep d"; else
   fail "report on sweep d:"; sed 's/^/     /' "$t/r4.out"; fi

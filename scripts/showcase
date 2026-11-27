@@ -172,6 +172,7 @@ if [[ "$mode" == live ]]; then # B2b, before any arc command: DIR committed, cap
       die 2 "live mode: $demo_rel/$f is not tracked by git"
     # The bytes against the HEAD blob, not the index or git status: a skip-worktree or
     # assume-unchanged file passes both while it holds an uncommitted cap (M5/12 fix r2, row 1).
+    small_file "$src/$f" 65536 || die 2 "live mode: $demo_rel/$f: not a regular file of at most 64 KiB"
     git -C "$repo" cat-file blob "HEAD:${src#"$repo"/}/$f" 2>/dev/null | cmp -s - "$src/$f" ||
       die 2 "live mode: $demo_rel/$f differs from its committed bytes at HEAD (commit it first)"
   done
@@ -403,6 +404,7 @@ if [[ -z "$serves_only" ]]; then
   else
     run_step build -- "${build[@]}" --replay "$replay/build" || finish 1
   fi
+  show_rc=0
   run_step show -- "$arc" show --store "$run/store" || show_rc=$?
   ((${show_rc:-0} < 128)) || finish 1 # a show ended by a signal stops the run: no paid step after it
 else
@@ -420,6 +422,7 @@ else
     [[ ! -e "$f" ]] || { mkdir -p "$run/superseded/$k/fixtures" && mv "$f" "$run/superseded/$k/fixtures/"; }
   done
   case " ${steps[*]-} " in *-show\ *) ;; *) # an interrupted show: the page needs the cache (free)
+    show_rc=0
     run_step show -- "$arc" show --store "$run/store" || show_rc=$?
     ((${show_rc:-0} < 128)) || finish 1 ;;
   esac

@@ -384,6 +384,13 @@ live --budget 18.5 "${seeds[@]}"
 budget_stop "$B's source caps lowered after the pre-check: its admitted \$9.00 is the figure"
 git -C "$repo" checkout -q -- "demo/seeds/$B"
 
+# Codex r2 B1: a seed whose committed caps change while an earlier seed runs does not start
+reset; printf '%s\n' "perl -pi -e 's/^BUILD_CAP_USD=.*/BUILD_CAP_USD=10/' '$repo/demo/seeds/$B/caps.env' && git -C '$repo' -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false commit -qam raise" >"$t/ctl/help.hook"
+live --budget 50 "${seeds[@]}"
+check "B4d 1 a seed whose caps were raised and committed after the pre-check does not start (exit 1)" \
+  test "$rc" = 1 -a "$(st $B)" = "not run|" -a -z "$(keys | grep "^$B\.")" -a -n "$(grep -F 'changed since the pre-check' "$sw/sweep.json")"
+git -C "$repo" reset -q --hard HEAD~1
+
 # --- fix r2 row 21: a signal between seeds or after the last one --------------------------------
 reset; : >"$t/ctl/$A.vsolve-05.sigparent"
 live --budget 50 "${seeds[@]}"
@@ -467,8 +474,8 @@ reset; echo 2 >"$t/ctl/$A.calibrate.rc"; echo "$cal1" >"$t/ctl/$A.calibrate.err"
 live --budget 50 "${seeds[@]}"
 check "K7 B4d a calibrate exit 2 naming the non-separating scores stops (exit 1)" test "$rc" = 1 -a "$(st $B)" = "not run|"
 # K8: --budget 200 is accepted (at most 200)
-reset; sweep -- --replay "$t/rp" --budget 200 --out "$t/sw/k8" "${seeds[@]}"
-check "K8 B4a --budget 200 is accepted" test "$rc" = 0
+reset; live --budget 200 "${seeds[@]}"
+check "K8 B4a --budget 200 is accepted (live; Codex r2 m9)" test "$rc" = 0 -a "$(st $A)" = "done|"
 # K9: a D66 block without its total line is unparsable: a stop
 reset; echo 1 >"$t/ctl/$A.build.rc"; d66 accepted failed | grep -v "^  total:" >"$t/ctl/$A.build.err"
 live --budget 50 "${seeds[@]}"

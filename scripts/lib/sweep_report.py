@@ -576,12 +576,15 @@ def mean(values):
     return usd(int((Decimal(sum(values)) / len(values)).quantize(Decimal(1), rounding=ROUND_HALF_UP)))
 
 
+PREFIX_RE = re.compile(r"sw-[0-9]{8}T[0-9]{6}Z-[0-9]{1,10}-[0-9a-f]{6}-")
+
+
 def sweep_spend(doc, ledger):
     """B5d over every paid step of one live sweep, whatever its seeds' states or records (fix r2,
     row 8): (total, open reservations, variant solves) in micro-dollars over the ledger lines whose
     run id has the sweep's prefix; None without a ledger or a prefix (replay, older records)."""
-    prefix = doc.get("run_id_prefix")
-    if ledger is None or not isinstance(prefix, str) or not RUN_ID_RE.fullmatch(prefix):
+    prefix = doc.get("run_id_prefix")  # exactly the form seed_sweep.py writes (Codex r2 M3)
+    if ledger is None or not isinstance(prefix, str) or not PREFIX_RE.fullmatch(prefix):
         return None
     mine = {e[0] for e in ledger.values() if e[0].startswith(prefix)}
     vs = {r for r in mine if re.fullmatch(re.escape(prefix) + r"[0-9]{2}-vsolve-[0-9]{2}", r)}
@@ -770,6 +773,12 @@ def cmd_report(args):
         raise Usage("usage: sweep_report.py report --out DIR SWEEP_DIR...")
     out, paths = args[1], args[2:]
     sweeps = [load_sweep(p) for p in paths]
+    seen = set()  # one sweep named twice would count its ledger lines twice (Codex r2 M4)
+    for (tree, doc) in sweeps:
+        ident = [os.path.realpath(tree.path)] + ([doc["run_id_prefix"]] if isinstance(doc.get("run_id_prefix"), str) else [])
+        if seen & set(ident):
+            raise Usage(f"a sweep is named twice (same directory or run id prefix): {clean(tree.path)}")
+        seen.update(ident)
     chosen = merge(sweeps)
     home = os.environ.get("HOME", "")
     base = [(REPO, "<repo>")] + ([(home.rstrip("/"), "~")] if len(home) > 1 else [])
