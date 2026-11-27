@@ -128,6 +128,39 @@ ok "failure log never reaches stderr"  '! grep -q "$token" "$STUB_DIR/err" && ! 
 log="$(ls "$cache"/*.log 2>/dev/null | head -1 || true)"
 ok "failure log kept, mode 600, path printed" '[[ -n "$log" ]] && grep -q "$token" "$log" && [[ "$(ls -l "$log" | cut -c1-10)" == "-rw-------" ]] && grep -qF "$log" "$STUB_DIR/err"'
 
+# C1: two failed runs with the same inputs keep two logs; each run prints its own.
+reset; echo "Error: first run crashed" >"$STUB_DIR/codex-fail-gpt-6.2-astra"; run pr 7; err1="$(cat "$STUB_DIR/err")"
+echo "Error: second run crashed" >"$STUB_DIR/codex-fail-gpt-6.2-astra"; run pr 7; err2="$(cat "$STUB_DIR/err")"
+logs=("$cache"/*.log)
+ok "C1: two failed runs, same inputs -> two private logs" '[[ ${#logs[@]} == 2 ]] && grep -l "first run" "${logs[@]}" >/dev/null && grep -l "second run" "${logs[@]}" >/dev/null && [[ "$(ls -l "${logs[0]}" | cut -c1-10)" == "-rw-------" && "$(ls -l "${logs[1]}" | cut -c1-10)" == "-rw-------" ]]'
+ok "C1: each run prints its own log path" 'p1="$(grep -oE "$cache/[^ ]+\.log" <<<"$err1")"; p2="$(grep -oE "$cache/[^ ]+\.log" <<<"$err2")"; [[ -n "$p1" && -n "$p2" && "$p1" != "$p2" ]] && grep -q "first run" "$p1" && grep -q "second run" "$p2"'
+
+# C2: while a report is being written, its saved path holds nothing; then the whole report. A run
+# stopped part-way leaves neither a report nor a partial file. A stand-in cat pauses part-way
+# through the model output (cat-pause: wait until the file is removed, at most 10 s).
+cat >"$bin/cat" <<'STUB'
+#!/usr/bin/env bash
+if [[ "${1:-}" == */body.md && -e "$STUB_DIR/cat-pause" ]]; then
+  head -c 5 "$1"; echo "$$" >"$STUB_DIR/cat-paused"
+  for ((i = 0; i < 100; i++)); do [[ -e "$STUB_DIR/cat-pause" ]] || break; sleep 0.1; done
+  tail -c +6 "$1"; exit 0
+fi
+exec /bin/cat "$@"
+STUB
+chmod +x "$bin/cat"
+paused() { for ((i = 0; i < 100; i++)); do [[ -s "$STUB_DIR/cat-paused" ]] && return 0; sleep 0.1; done; return 1; }
+reset; printf '1 major\n\nM1: a long finding body\n' >"$STUB_DIR/codex-out"; touch "$STUB_DIR/cat-pause"
+scripts/codex-review pr 7 >"$STUB_DIR/out" 2>"$STUB_DIR/err" & spid=$!
+paused; mid="$(ls "$cache"/*.md 2>/dev/null || true)"
+rm -f "$STUB_DIR/cat-pause"; wait "$spid"; rc=$?
+ok "C2: no report at the saved path while it is written" '[[ -s "$STUB_DIR/cat-paused" && -z "$mid" ]]'
+ok "C2: then the complete report, no partial file left" '[[ $rc == 0 ]] && saved="$(cat "$STUB_DIR/out")" && grep -q "M1: a long finding body" "$saved" && head -1 "$saved" | grep -q "^## Codex review" && [[ -z "$(ls -A "$cache" | grep -v "\.md$" || true)" ]]'
+reset; touch "$STUB_DIR/cat-pause"
+scripts/codex-review pr 7 >/dev/null 2>"$STUB_DIR/err" & spid=$!
+paused; kill -TERM "$spid"; rm -f "$STUB_DIR/cat-pause"; wait "$spid" 2>/dev/null || true
+ok "C2: a run stopped part-way leaves no report and no partial file" '[[ -s "$STUB_DIR/cat-paused" && -z "$(ls -A "$cache")" ]]'
+rm -f "$bin/cat"
+
 reset; { echo "reading docs: the ChatGPT plan quota is not metered"; for i in 1 2 3 4 5 6; do echo "step $i"; done; echo "Error: sandbox crashed"; } >"$STUB_DIR/codex-fail-gpt-6.2-astra"; run pr 7
 ok "quota text early in the log -> exit 1, not 75" '[[ $got == 1 && $(calls codex-calls) == 1 ]]'
 
