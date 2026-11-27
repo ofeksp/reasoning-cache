@@ -1,8 +1,9 @@
 """The showcase's run record and report page (M5/10b1 B3r, B4, B4r, B4i). Standard library only,
 run as `python3 -I`; no network. Commands (all called by scripts/showcase):
 
-  record RUN_DIR MODE HEAD DIRTY REPLAY DEMO_DIR STEP...
-                                                 write RUN_DIR/run.json (REPLAY "-" is null)
+  record RUN_DIR MODE HEAD DIRTY REPLAY DEMO_DIR GOLDEN_REFUSED STEP...
+                                                 write RUN_DIR/run.json (REPLAY "-" is null;
+                                                 GOLDEN_REFUSED "-" or a GOLDEN_REFUSED key)
   steps RUN_DIR                                  print the listed steps, one per line
   owned RUN_DIR                                  exit 0 if RUN_DIR (not a symlink) is the user's
                                                  and not group or world writable; reads nothing in it
@@ -14,7 +15,8 @@ run as `python3 -I`; no network. Commands (all called by scripts/showcase):
                                                  resume moves them aside; every other reader refuses)
   golden RUN_DIR STEP                            exit 0 if STEP's answer line equals the golden
   s-golden RUN_DIR STEP                          write STEP's answer as inputs/golden.txt (M5/12
-                                                 B3a); exit 1 if it has none or holds a backslash
+                                                 B3a); exit 1 if it has none, 3 if it holds a
+                                                 backslash, 4 if it ends with the cut marker
   s-golden-check RUN_DIR STEP                    exit 0 if inputs/golden.txt is STEP's answer, byte
                                                  for byte (a live resume without a committed golden)
   summary RUN_DIR                                one line per serve step (B3's summary)
@@ -52,6 +54,14 @@ MAX_STEPS = 16
 # M5/12 B2d: run.json's demo_dir, relative to the repository (or absolute, replay only)
 DEMO_DIR_RE = re.compile(r"[A-Za-z0-9._/-]{1,4096}\Z")
 STEP_FILES = ("argv", "stdout", "stderr", "status", "ms")
+# M5/12 B3a (fix r3, row 2): an S answer line that is not S's bytes is never the golden. `arc
+# solve` prints `answer {escaped_cut(answer, 1024)}` (crates/arc-cli/src/solve.rs): escape.rs
+# doubles `\` and writes control characters as `\u{..}`, and a cut answer ends with CUT_MARKER
+# (crates/arc-build/src/display.rs). run.json's `golden_refused` holds the key; the sweep reads it
+# (scripts/lib/seed_sweep.py) as the seed result `golden refused` with this reason.
+CUT_MARKER = "\u2026[cut]"
+GOLDEN_REFUSED = {"backslash": "S's answer line holds a backslash (arc solve escaped it), so it is not S's bytes",
+                  "cut": "S's answer line ends with arc solve's cut marker (cut at 1024 bytes), so it is not S's bytes"}
 
 
 class Refused(Exception):
@@ -388,6 +398,8 @@ def build_page(rec):
     p.stream("transcript (the build's --transcript)", "inputs/transcript.txt")
     if rec.has("inputs/golden.txt"):
         p.stream("golden", "inputs/golden.txt")
+    elif rec.run.get("golden_refused") in GOLDEN_REFUSED:  # B3a: S's answer was not lossless
+        p.add(f"<p>golden: none ({p.esc(GOLDEN_REFUSED[rec.run['golden_refused']])}; the run stopped before the build)</p>\n")
     else:  # M5/12 B3a: no golden.txt in the seed, and S gave no answer
         p.add("<p>golden: none (the seed has no golden.txt and S gave no answer)</p>\n")
     flagged = {step: (line, ok) for step, line, ok in summary_lines(rec)}
@@ -429,10 +441,14 @@ def main(argv):
         return 2
     cmd, run_dir, rest = argv[0], argv[1], argv[2:]
     if cmd == "record":
-        mode, head, dirty, replay, demo_dir, steps = rest[0], rest[1], rest[2], rest[3], rest[4], rest[5:]
+        mode, head, dirty, replay, demo_dir, refused, steps = rest[0], rest[1], rest[2], rest[3], rest[4], rest[5], rest[6:]
         doc = {"format": "arc-showcase-run", "version": 1, "mode": mode, "head": head,
                "dirty": dirty == "true", "replay": None if replay == "-" else replay, "demo_dir": demo_dir,
                "steps": steps}
+        if refused != "-":
+            if refused not in GOLDEN_REFUSED:
+                raise Refused("record: unknown golden_refused key")
+            doc["golden_refused"] = refused
         write_new(os.path.join(run_dir, "run.json"), (json.dumps(doc, indent=1) + "\n").encode())
         return 0
     if cmd == "owned":  # before RUN_DIR/lock is taken: nothing in the directory is read
@@ -462,7 +478,11 @@ def main(argv):
         if "\\" in answer:  # arc solve escapes `\\` and control characters (escape.rs): not S's bytes
             print("showcase report: S's answer line holds a backslash (an escaped answer), so it cannot be "
                   "the golden; give the seed a golden.txt", file=sys.stderr)
-            return 1
+            return 3
+        if answer.endswith(CUT_MARKER):  # escaped_cut cut it: the golden would be a prefix of S's answer
+            print("showcase report: S's answer line ends with arc solve's cut marker (a cut answer), so it "
+                  "cannot be the golden; give the seed a golden.txt", file=sys.stderr)
+            return 4
         write_new(os.path.join(rec.path, "inputs", "golden.txt"), answer.encode("utf-8"))
     elif cmd == "s-golden-check":  # a live resume: inputs/golden.txt is what s-golden wrote
         _, answer = answer_of(rec.text(f"steps/{rest[0]}/stdout", 1 << 20))

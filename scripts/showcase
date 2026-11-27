@@ -15,11 +15,19 @@
 #                     inside the repository, every input tracked, nothing modified, staged or
 #                     untracked under DIR, and caps.env within the absolute ceilings
 #                     BUILD_CAP_USD <= 10, SOLVE_CAP_USD <= 0.5, SERVE_CAP_USD <= 0.5,
-#                     SERVE_COUNT <= 12. run.json records DIR (`demo_dir`); --serves-only uses
-#                     the recorded DIR and refuses another
+#                     SERVE_COUNT <= 12; the same checks run again on the run's own snapshot
+#                     (RUN_DIR/inputs) before any paid step, and the run uses only that snapshot.
+#                     run.json records DIR (`demo_dir`); --serves-only uses the recorded DIR and
+#                     refuses another. An S answer line that is not lossless (a backslash: arc
+#                     solve escaped it; or arc solve's cut marker at its end) is never the golden:
+#                     the run stops before the build and run.json records `golden_refused`
 #   --check           only the input checks (caps, variants, the golden rule; with --live also
 #                     DIR's git state and the ceilings): exit 0 or 2, nothing created, no arc
 #                     command run, no secret read (B2c)
+#   ARC_SHOWCASE_ADMITTED_USD  live: the worst case a caller (scripts/seed-sweep) admitted for
+#                     this seed (B6a: solve, build, every serve and the variant solves, a dollar
+#                     amount); the run refuses (exit 2) before any paid step when its snapshot's
+#                     worst case is above it (M5/12 fix r3, row 1)
 #   ARC_SHOWCASE_RUN_ID  live: the prefix of each step's own ARC_RUN_ID (B3c; default
 #                     `showcase-`; 1 to 64 of A-Z a-z 0-9 . _ -, not `live-lite-...`). The id is
 #                     saved as RUN_DIR/steps/<step>/run_id before the step starts; an inherited
@@ -136,6 +144,16 @@ check_variants() { # $1: inputs dir; sets variants ("id<TAB>file" per validated 
 small_file() { # PATH MAX: a regular file (no symlink) of at most MAX bytes
   [[ -f "$1" && ! -L "$1" ]] && (($(wc -c <"$1") <= $2))
 }
+ceilings() { # B2b: the caps read last within the absolute ceilings, or exit 2
+  awk -v b="$BUILD_CAP_USD" -v s="$SOLVE_CAP_USD" -v v="$SERVE_CAP_USD" 'BEGIN { exit !(b <= 10 && s <= 0.5 && v <= 0.5) }' ||
+    die 2 "live mode: $1 is over the ceilings BUILD_CAP_USD <= 10, SOLVE_CAP_USD <= 0.5, SERVE_CAP_USD <= 0.5"
+}
+set_build_cap() { # the build's ARC_BUDGET_USD: ARC_SHOWCASE_BUILD_CAP, at most the caps read last
+  build_cap="${ARC_SHOWCASE_BUILD_CAP-$BUILD_CAP_USD}" # set but empty is refused, not defaulted
+  [[ "$build_cap" =~ ^[0-9]+(\.[0-9]{1,6})?$ ]] &&
+    awk -v a="$build_cap" -v b="$BUILD_CAP_USD" 'BEGIN { exit !(a > 0 && a <= b) }' ||
+    die 2 "ARC_SHOWCASE_BUILD_CAP must be a dollar amount above 0 and at most $BUILD_CAP_USD"
+}
 # --- the demo directory (B2): every read of the inputs goes through $src ---------------------
 rel_of() { # a resolved directory: its path relative to the repository, else the absolute path
   case "$1" in "$repo"/?*) echo "${1#"$repo"/}" ;; *) echo "$1" ;; esac
@@ -178,8 +196,10 @@ if [[ "$mode" == live ]]; then # B2b, before any arc command: DIR committed, cap
   done
   changed="$(git -C "$repo" status --porcelain --untracked-files=all -- "$demo_rel")" || die 2 "live mode: git status failed"
   [[ -z "$changed" ]] || die 2 "live mode: $demo_rel has modified, staged or untracked files (commit them first)"
-  awk -v b="$BUILD_CAP_USD" -v s="$SOLVE_CAP_USD" -v v="$SERVE_CAP_USD" 'BEGIN { exit !(b <= 10 && s <= 0.5 && v <= 0.5) }' ||
-    die 2 "live mode: $demo_rel/caps.env is over the ceilings BUILD_CAP_USD <= 10, SOLVE_CAP_USD <= 0.5, SERVE_CAP_USD <= 0.5"
+  ceilings "$demo_rel/caps.env"
+  admitted="${ARC_SHOWCASE_ADMITTED_USD-}"
+  [[ -z "${ARC_SHOWCASE_ADMITTED_USD+x}" || "$admitted" =~ ^[0-9]+(\.[0-9]{1,6})?$ ]] ||
+    die 2 "ARC_SHOWCASE_ADMITTED_USD must be a dollar amount"
 fi
 if [[ -n "$serves_only" && "$mode" == live ]]; then # the run's snapshot must be what is committed
   for f in "${files[@]}"; do # every committed input, query.txt and a committed golden.txt included
@@ -192,10 +212,7 @@ if [[ -n "$serves_only" && "$mode" == live ]]; then # the run's snapshot must be
       die 2 "--serves-only: the run's inputs/golden.txt is not its solve step's answer"
   fi
 fi
-build_cap="${ARC_SHOWCASE_BUILD_CAP-$BUILD_CAP_USD}" # set but empty is refused, not defaulted
-[[ "$build_cap" =~ ^[0-9]+(\.[0-9]{1,6})?$ ]] &&
-  awk -v a="$build_cap" -v b="$BUILD_CAP_USD" 'BEGIN { exit !(a > 0 && a <= b) }' ||
-  die 2 "ARC_SHOWCASE_BUILD_CAP must be a dollar amount above 0 and at most $BUILD_CAP_USD"
+set_build_cap
 solve=1
 [[ "$SOLVE_STEP" == transcript || -n "$transcript" || -n "$serves_only" ]] && solve=0
 [[ "$SOLVE_STEP" == transcript && -z "$transcript" && -z "$serves_only" ]] &&
@@ -279,6 +296,28 @@ else
   steps=()
 fi
 in="$run/inputs"
+if [[ "$mode" == live ]]; then # M5/12 fix r3, row 1: what the run uses is what is committed
+  # The checks above read DIR; DIR can change before (or while) it is copied. The run reads only
+  # its snapshot from here on, so the snapshot is checked: every input's bytes against HEAD, the
+  # ceilings, the build cap, and the worst case a caller admitted. Nothing paid has run yet.
+  read_caps "$in/caps.env"
+  check_variants "$in"
+  files=(caps.env query.txt variants.tsv dev.tsv "${variants[@]#*$'\t'}")
+  ((has_golden == 0)) || files+=(golden.txt)
+  for f in "${files[@]}"; do
+    small_file "$in/$f" 65536 || die 2 "live mode: the run's inputs/$f is not a regular file of at most 64 KiB"
+    git -C "$repo" cat-file blob "HEAD:${src#"$repo"/}/$f" 2>/dev/null | cmp -s - "$in/$f" ||
+      die 2 "live mode: the run's inputs/$f differs from $demo_rel/$f at HEAD (DIR changed while the run started)"
+  done
+  ceilings "the run's inputs/caps.env"
+  set_build_cap
+  if [[ -n "${ARC_SHOWCASE_ADMITTED_USD+x}" ]]; then # B6a over the snapshot, as the caller computed it
+    worst="$(python3 -I "$repo/scripts/lib/sweep_report.py" worst "$in")" ||
+      die 2 "live mode: cannot compute the worst case of the run's inputs"
+    awk -v w="$worst" -v a="$admitted" 'BEGIN { exit !(w <= a) }' ||
+      die 2 "live mode: the run's inputs have a worst case of \$$worst, above the \$$admitted admitted for this seed"
+  fi
+fi
 if [[ -n "$serves_only" ]]; then # the record keeps the build's provenance
   read -r _ head dirty _ <<<"$old"
 else
@@ -286,7 +325,8 @@ else
   dirty=false
   [[ -n "$(git -C "$repo" status --porcelain 2>/dev/null)" ]] && dirty=true
 fi
-record() { py record "$run" "$mode" "$head" "$dirty" "${replay:--}" "$demo_rel" ${steps[@]+"${steps[@]}"}; }
+golden_refused=- # B3a: why S's answer could not be the golden (run.json `golden_refused`), else -
+record() { py record "$run" "$mode" "$head" "$dirty" "${replay:--}" "$demo_rel" "$golden_refused" ${steps[@]+"${steps[@]}"}; }
 
 # --- live preflight (exit 1, nothing sent) ----------------------------------------------------
 preflight() { # no preflight command sees the key
@@ -387,7 +427,17 @@ if [[ -z "$serves_only" ]]; then
     if ((has_golden)); then
       py golden "$run" "${steps[0]}" || { echo "showcase: S's answer is missing or differs from golden.txt" >&2; finish 1; }
     else # B3a: S's answer is the golden
-      py s-golden "$run" "${steps[0]}" || { echo "showcase: S gave no answer, and $demo_rel has no golden.txt" >&2; finish 1; }
+      grc=0
+      py s-golden "$run" "${steps[0]}" || grc=$?
+      case "$grc" in
+        0) ;;
+        3 | 4) # not lossless: never passed on altered; a seed result for the sweep, read from run.json
+          golden_refused="$( ((grc == 3)) && echo backslash || echo cut)"
+          record || die 1 "cannot write $run/run.json"
+          echo "showcase: S's answer line is not lossless ($golden_refused), so it cannot be the golden: the run stops before the build" >&2
+          finish 1 ;;
+        *) echo "showcase: S gave no answer, and $demo_rel has no golden.txt" >&2; finish 1 ;;
+      esac
     fi
     source_model=(--source-model claude-opus-5-5) # S's default model; live refuses ARC_MODEL_*
   else

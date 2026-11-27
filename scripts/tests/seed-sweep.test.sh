@@ -175,6 +175,9 @@ refuse "--live with --replay" "${live_env[@]}" -- --live --replay "$t/rp" --budg
 refuse "a replay seed without its replay directory" -- --replay "$t/home" --out "$t/sw/x7" "${seeds[@]}"
 refuse "a replay sweep without --replay (no committed seed fixtures; fix r2 row 15)" -- --out "$t/sw/x8" "${seeds[@]}"
 check "B4a the replay refusal names --replay DIR, not a missing default fixture directory" grep -q 'replay needs --replay DIR' "$t/out"
+# fix r3 row 4: a relative HOME would make the sweep read another ledger than the showcase's steps write
+refuse "a relative HOME in live mode (fix r3 row 4)" "${live_env[@]}" HOME=relhome -- --live --budget 50 --out "$t/sw/x9" "${seeds[@]}"
+check "B4a the relative-HOME refusal names it" grep -q 'absolute HOME' "$t/out"
 
 # --- B4b: one bad seed refuses before any step --------------------------------------------------
 cp -R "$repo/demo/seeds/$A" "$repo/demo/seeds/bad-seed"
@@ -300,10 +303,33 @@ stops "a failed variant solve" vsolve-03
 check "B4d after a failed variant solve no further one runs" test "$(solves $A)" = "solve-02 solve-03 "
 check "B5d a stopped seed's variant solves count in totals.cost (02 and 03, \$0.001 each; fix r2 row 8)" \
   test "$(sj 'doc["totals"]["cost"]["variant_solves"]')" = 0.002000
+# fix r3 row 6: a copy of this stopped sweep (nothing finished, so merge accepts both) has the same
+# run id prefix; named with the original it would count every ledger line twice
+cp -Rp "$sw" "$sw.copy"
+rc6=0; env -i PATH="$PATH" HOME="$t/home" TMPDIR="$t/tmp" "$repo/scripts/seed-sweep" report --out "$t/rdup" "$sw" "$sw.copy" >"$t/rdup.out" 2>&1 || rc6=$?
+check "B5a a copied sweep directory named with its original is refused by its run id prefix (exit 2, nothing written; fix r3 row 6)" \
+  test "$rc6" = 2 -a -n "$(grep -F 'named twice' "$t/rdup.out")" -a ! -e "$t/rdup/summary.json"
 reset; echo 1 >"$t/ctl/$A.solve.rc"
 stops "a failed seed solve" solve
 reset; printf 'no answer here\n' >"$t/ctl/$A.solve.out"
 stops "a seed solve without an answer (S said none)" solve
+
+# --- fix r3 row 2 (B3a, B4d): an S answer line that is not lossless is the seed result `golden refused`
+for m in backslash cut; do
+  reset
+  if [[ $m == backslash ]]; then printf 'answer $\\\\boxed{36}$\n' >"$t/ctl/$A.solve.out" # arc solve doubled S's `\`
+  else printf 'answer %s\xe2\x80\xa6[cut]\n' "$(head -c 1020 /dev/zero | tr '\0' 7)" >"$t/ctl/$A.solve.out"; fi # arc's cut marker
+  live --budget 50 "${seeds[@]}"
+  why="$(st $A | cut -d'|' -f2)"
+  check "B4d golden refused ($m): $A is 'golden refused' with the reason, never built, $B runs (exit 0)" \
+    test "$rc" = 0 -a "$(st $A | cut -d'|' -f1)" = "golden refused" -a "$(st $B)" = "done|" \
+    -a -z "$(keys | grep -E "^$A\.(build|show|calibrate|serve|vsolve)")" -a -n "$(called "$A.solve" && echo y)" -a ! -e "$sw/$A/run/inputs/golden.txt"
+  case $m in backslash) want='backslash' ;; *) want='cut marker' ;; esac
+  check "B4d golden refused ($m): the reason comes from the run record and names it" grep -q "$want" <<<"$why"
+  check "B5d golden refused ($m): excluded from every rate (hit rate over $B's 5 match variants), counted beside" \
+    test "$(sj 'doc["totals"]["hit_rate"]["den"]')" = 5 -a "$(sj 'doc["totals"]["excluded"]["seeds"]')" = "{'golden refused': 1}" \
+    -a "$(sj 'doc["totals"]["excluded"]["variants"]')" = "{'golden refused': 7}"
+done
 
 # --- B4e/B4d 1: spend from the ledger and the budget rule ---------------------------------------
 # Each seed's worst case is $9.00. With --budget 18.5, seed B runs only if seed A spent at most $9.50.
@@ -350,6 +376,19 @@ budget_stop "a ledger line whose ts is not a timestamp is unreadable: $A at its 
 reset; printf '%s\n' '{"v":true,"ts":"2026-11-27T10:00:00Z","kind":"reserve","reservation_id":"x","run_id":"RUNID","role":"S","model":"m","estimate_micro_usd":1}' >"$t/ctl/$A.serve-07.ledger"
 live --budget 17.99 "${seeds[@]}"
 budget_stop "a ledger line with v true is unreadable (fix r2 row 11)"
+reset; printf '%s\n' '{"v":1,"ts":"2026-11-27T10:00:00","kind":"reserve","reservation_id":"x","run_id":"RUNID","role":"S","model":"m","estimate_micro_usd":1}' \
+  '{"v":1,"ts":"2026-11-27T10:00:00","kind":"release","reservation_id":"x","run_id":"RUNID","role":"S","model":"m","cost_micro_usd":0}' >"$t/ctl/$A.serve-07.ledger"
+live --budget 17.99 "${seeds[@]}"
+budget_stop "a ledger line whose ts has no offset is unreadable, as the guard's jiff Timestamp (fix r3 row 8)"
+for f in badid noid; do # fix r3 row 7: per-seed figures by the seed's own run id prefix <tag>-NN-
+  reset; big settled; : >"$t/ctl/$A.build.$f"
+  live --budget 50 "${seeds[@]}"
+  check "B5b per-seed costs by the seed's run id prefix, whatever its run_id files say ($f): $A \$9.614 with its build \$9.60, $B \$0.015 (fix r3 row 7)" \
+    test "$rc" = 0 -a "$(sj 'doc["totals"]["cost"]["per_seed"]["bike-rental"]')" = 9.614000 \
+    -a "$(sj '[s for s in doc["seeds"] if s["name"] == "bike-rental"][0]["cost"]["build"]')" = 9.600000 \
+    -a "$(sj '[s for s in doc["seeds"] if s["name"] == "bike-rental"][0]["cost"]["partial"]')" = False \
+    -a "$(sj 'doc["totals"]["cost"]["per_seed"]["coffee-blend"]')" = 0.015000
+done
 reset; printf '%s' '{"v":1,"ts":"2026-11-27T10:00:00Z","kind":"reserve"' >"$t/ctl/$A.vsolve-05.ledger" # the last ledger write of seed A
 live --budget 17.99 "${seeds[@]}"
 check "B4e a trailing partial ledger line is ignored: $B runs" test "$(st $B)" = "done|"
@@ -372,11 +411,12 @@ check "B4e a seed's source caps lowered after it started: the fallback still cou
 held_edit mv
 check "B4e a started seed's caps.env gone, ledger unreadable: exit 4, record, summary, lock released, stop recorded" \
   test "$src" = 4 -a -n "$(summary && echo y)" -a "$(js 'doc["stop"]["exit"]')" = 4 -a "$(st $A)" = "done|"
-# the security m3 race: the seed's caps change after the pre-check, before the showcase's snapshot
-reset; printf '%s\n' "perl -pi -e 's/^SOLVE_CAP_USD=.*/SOLVE_CAP_USD=0.25/' '$repo/demo/seeds/$A/caps.env'" >"$t/ctl/help.hook"
-live --budget 50 "${seeds[@]}"
-check "B4c a snapshot whose caps differ from the admitted ones: no variant solve, the sweep stops (exit 1)" \
-  test "$rc" = 1 -a -z "$(solves $A)" -a -n "$(grep -F 'differs from the one the budget rule admitted' "$sw/sweep.json")"
+# the security MJ1 race: the seed's caps change after the showcase checked DIR, before its snapshot
+# (help.hook runs in that window). Fix r3 row 1: the showcase checks the snapshot it uses.
+reset; printf '%s\n' "perl -pi -e 's/^SOLVE_CAP_USD=.*/SOLVE_CAP_USD=3/; s/^SERVE_CAP_USD=.*/SERVE_CAP_USD=5/' '$repo/demo/seeds/$A/caps.env'" >"$t/ctl/help.hook"
+live --budget 10 "${seeds[@]}"
+check "B4c an uncommitted caps raise inside the showcase's window reaches no paid step (exit 1, $A stopped; security MJ1)" \
+  test "$rc" = 1 -a -z "$(keys | grep "^$A\.")" -a "$(st $A | cut -d'|' -f1)" = stopped -a "$(st $B)" = "not run|"
 git -C "$repo" checkout -q -- "demo/seeds/$A"
 # the budget rule uses the worst case admitted at the pre-check, not the source read again later
 reset; big settled; printf '%s\n' "perl -pi -e 's/^BUILD_CAP_USD=.*/BUILD_CAP_USD=0.1/' '$repo/demo/seeds/$B/caps.env'" >"$t/ctl/help.hook"
@@ -390,14 +430,49 @@ live --budget 50 "${seeds[@]}"
 check "B4d 1 a seed whose caps were raised and committed after the pre-check does not start (exit 1)" \
   test "$rc" = 1 -a "$(st $B)" = "not run|" -a -z "$(keys | grep "^$B\.")" -a -n "$(grep -F 'changed since the pre-check' "$sw/sweep.json")"
 git -C "$repo" reset -q --hard HEAD~1
+# reviewer-tests m1: the same re-read compares the worst case too (E 1 -> 0, caps unchanged)
+reset; printf '%s\n' "printf ' ' >>'$repo/demo/seeds/$B/variants/01-same.txt' && git -C '$repo' -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false commit -qam vary" >"$t/ctl/help.hook"
+live --budget 50 "${seeds[@]}"
+check "B4d 1 a seed whose same variant changed after the pre-check (worst case + SOLVE cap, caps unchanged) does not start (exit 1)" \
+  test "$rc" = 1 -a "$(st $B)" = "not run|" -a -z "$(keys | grep "^$B\.")"
+git -C "$repo" reset -q --hard HEAD~1
+
+# --- fix r3 row 1: committed changes inside the showcase's own window (after its checks of DIR,
+# before its snapshot; help.hook) are judged on the snapshot against what the sweep admitted
+commit_hook() { # PERL-EXPR FILE: help.hook edits the seed file and commits it
+  printf '%s\n' "perl -pi -e '$1' '$repo/demo/seeds/$A/$2' && git -C '$repo' -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false commit -qam window" >"$t/ctl/help.hook"
+}
+window() { # WHAT: after the hook and ctl files are set, a live sweep; then the commit is undone
+  live --budget 50 "${seeds[@]}"
+  check "B4c $1: no paid step of $A, the sweep stops (exit 1, $A stopped, $B not run)" \
+    test "$rc" = 1 -a -z "$(keys | grep "^$A\.")" -a "$(st $A | cut -d'|' -f1)" = stopped -a "$(st $B)" = "not run|" \
+    -a -n "$(grep -F 'admitted' "$sw/$A/showcase.log")"
+  git -C "$repo" reset -q --hard HEAD~1
+}
+reset; commit_hook 's/^BUILD_CAP_USD=.*/BUILD_CAP_USD=3/' caps.env
+window "a committed caps raise in the window (worst \$10.00 above the admitted \$9.00)"
+reset; commit_hook 's/$/ /' variants/01-same.txt
+window "a committed variant edit in the window (E 1 -> 0: worst \$9.50 above the admitted \$9.00)"
+reset; commit_hook 's/^BUILD_CAP_USD=.*/BUILD_CAP_USD=3/' caps.env; echo 1 >"$t/ctl/$A.build.rc"; echo "$runcap" >"$t/ctl/$A.build.err"
+window "a committed caps raise in the window, the build set to end 'build failed' (Codex r2-lead 1)"
+# within the admitted worst case but other caps: a result is not accepted from caps never admitted
+reset; commit_hook 's/^SOLVE_CAP_USD=.*/SOLVE_CAP_USD=0.25/' caps.env; echo 1 >"$t/ctl/$A.build.rc"; echo "$runcap" >"$t/ctl/$A.build.err"
+live --budget 50 "${seeds[@]}"
+check "B4d a build failed under caps other than the admitted ones (lowered in the window) is a stop, not a result (exit 1)" \
+  test "$rc" = 1 -a "$(st $A | cut -d'|' -f1)" = stopped -a "$(st $B)" = "not run|" -a -n "$(grep -F 'differs from the one the budget rule admitted' "$sw/sweep.json")"
+git -C "$repo" reset -q --hard HEAD~1
 
 # --- fix r2 row 21: a signal between seeds or after the last one --------------------------------
 reset; : >"$t/ctl/$A.vsolve-05.sigparent"
 live --budget 50 "${seeds[@]}"
 check "B4g a signal as seed $A's last step ends: exit 130, $B not run" test "$rc" = 130 -a "$(st $B)" = "not run|"
+check "B4g a signal while seed $A's last step is waited on: $A is stopped, not done (fix r3 row 3)" test "$(st $A)" = "stopped|interrupted (SIGINT)"
 reset; : >"$t/ctl/$B.vsolve-05.sigparent"
 live --budget 50 "${seeds[@]}"
 check "B4g a signal as the last seed's last step ends: exit 130, not 0" test "$rc" = 130 -a "$(js 'doc["stop"]["exit"]')" = 130
+check "B4g the last seed, signalled during its last step, is stopped and out of every rate (hit rate over $A's 5; fix r3 row 3)" \
+  test "$(st $A)" = "done|" -a "$(st $B)" = "stopped|interrupted (SIGINT)" -a "$(sj 'doc["totals"]["hit_rate"]["den"]')" = 5 \
+  -a "$(sj 'doc["totals"]["excluded"]["seeds"]')" = "{'stopped': 1}"
 
 # --- fix r2 row 9: the SIGKILL grace outlasts arc's container cleanup -----------------------------
 g="$(sed -n 's/^GRACE = \([0-9][0-9]*\)$/\1/p' "$root/scripts/lib/seed_sweep.py")"
@@ -487,6 +562,13 @@ i=0; while [[ ! -s "$t/held.pid" ]] && ((i < 200)); do sleep 0.1; i=$((i + 1)); 
 sw="$t/sw/$((n + 1))"
 check "K10 B4f sweep.json after variant solve 02, while 03 runs, records it" test "$(st $A)" = "stopped|in progress (variant solves done: 02)"
 touch "$t/ctl/release"; wait "$pid" || true; n=$((n + 1))
+
+# fix r3 row 8 (reviewer-tests m3, Codex r2 m8): a sweep lock that cannot be removed is a non-zero exit
+reset; printf '%s\n' "mkdir -p '$t/sw/$((n + 1))/lock/stray'" >"$t/ctl/help.hook"
+live --budget 50 "${seeds[@]}"
+check "B4f a sweep lock it cannot remove: exit 1 (not 0), named, both seeds done" \
+  test "$rc" = 1 -a -n "$(grep -F 'cannot remove' "$t/out")" -a "$(st $A)" = "done|" -a "$(st $B)" = "done|"
+rm -rf "$sw/lock"
 
 echo
 if ((fails)); then echo "$fails failed"; exit 1; fi

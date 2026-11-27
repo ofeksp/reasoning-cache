@@ -130,6 +130,13 @@ check("B5c a hit whose serve stderr is missing has an unknown path, not hit fast
 check("B5f a variant id that is not two digits marks the seed unknown (row 14)", seeds["beta"]["unknown"] is not None and "\r" not in md)
 '
 else fail "report with a missing trace and a bad id:"; sed 's/^/     /' "$t/rm.out"; fi
+cp -Rp "$t/fx/a" "$t/fx/rid"
+perl -pi -e 's/^02\t/01\t/' "$t/fx/rid/beta/run/inputs/variants.tsv"
+if rep report --out "$t/rrid" "$t/fx/rid" >"$t/rrid.out" 2>&1; then
+  asserts "$t/rrid" '
+check("B5f a repeated variant id (two 01 rows) marks the seed unknown (fix r3 row 8)", seeds["beta"]["unknown"] is not None and seeds["alpha"]["unknown"] is None)
+'
+else fail "report with a repeated variant id:"; sed 's/^/     /' "$t/rrid.out"; fi
 cp -Rp "$t/fx/b" "$t/fx/n"
 python3 -I -c 'import sys; open(sys.argv[1], "w").write("[" * 20000 + "]" * 20000)' "$t/fx/n/zeta/run/calibration.json"
 : >"$(echo "$t"/fx/n/zeta/run/steps/*-calibrate)/stdout" # as replay: the min_score is read from calibration.json

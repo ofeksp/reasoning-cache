@@ -28,7 +28,10 @@
 #
 # Stop rules (B4d): a seed whose build failed its own checks, was refused by its own run cap or
 # ended with the D66 stop verdict (exit 3) is `build failed`, and one whose dev scores do not
-# separate is `calibration refused`; the sweep goes on. Any other failed step (a solve, a
+# separate is `calibration refused`, and one whose S answer line is not lossless (a backslash or
+# arc solve's cut marker; never passed on as the golden, no build run) is `golden refused`; the
+# sweep goes on. Live: HOME must be absolute, and each seed's showcase gets the worst case admitted
+# for it (ARC_SHOWCASE_ADMITTED_USD) and refuses a snapshot above it. Any other failed step (a solve, a
 # serve, a monthly-cap refusal, a transport error, an interrupted build, a missing or unparsable
 # build summary) stops the sweep. SIGINT or SIGTERM stops it after ending every process it
 # started (their process groups only); the seed in flight is `stopped`.

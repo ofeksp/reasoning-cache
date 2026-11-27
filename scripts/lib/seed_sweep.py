@@ -19,7 +19,7 @@ from decimal import Decimal, InvalidOperation
 
 sys.dont_write_bytecode = True  # no __pycache__ next to the scripts
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from showcase_report import Record, Refused, answer_of, write_new  # noqa: E402
+from showcase_report import GOLDEN_REFUSED, Record, Refused, answer_of, write_new  # noqa: E402
 from sweep_report import (FUNC_RE, MAX_SEEDS, MICRO, REPO, SEED_NAME_RE, Unreadable,  # noqa: E402
                           Usage, cmd_report, ledger_path, read_caps, read_ledger, spend, worst_case)
 
@@ -122,6 +122,9 @@ def run_child(argv, env, out, err):
             pass
     if alive(p.pid):  # a member outlived the leader (a stray background child): not left running
         stop_group(p)
+    # A signal that arrived while the child was waited on (the wait returned its status first) is
+    # seen here, while the seed is still current: it ends `stopped`, never `done` (fix r3, row 3).
+    check_pending()
     return rc
 
 
@@ -165,7 +168,7 @@ def build_result(stderr, status):
 
 def classify(run_dir, rc):
     """B4d after a seed's showcase: ("done", None), a result ("build failed" | "calibration
-    refused", reason) or ("stop", reason)."""
+    refused" | "golden refused", reason) or ("stop", reason)."""
     try:
         rec = Record(run_dir, strict=False)
         for step in rec.steps:
@@ -186,6 +189,12 @@ def classify(run_dir, rc):
                 if m:
                     return "calibration refused", "the dev scores do not separate the labels"
             return "stop", f"step {step} exited {status}"
+        # B3a (fix r3, row 2): S answered, but its answer line is not lossless; the showcase
+        # recorded why in run.json and stopped before the build. Read from the record, not stderr.
+        refused = rec.run.get("golden_refused")
+        if (rc == 1 and isinstance(refused, str) and refused in GOLDEN_REFUSED
+                and [x[3:] for x in rec.steps] == ["solve"]):
+            return "golden refused", GOLDEN_REFUSED[refused]
     except Refused as e:
         return "stop", f"the showcase left no readable record ({e})"
     if rc != 0:
@@ -248,25 +257,32 @@ class Sweep:
                 "--arc", a["arc"]] + (["--live"] if self.mode == "live" else ["--replay", os.path.join(a["replay"], name)])
         log = os.path.join(base, "showcase.log")
         print(f"seed-sweep: {name}: showcase", flush=True)
-        rc = run_child(argv, self.env({"ARC_SHOWCASE_RUN_ID": prefix}), log, None)
+        extra = {"ARC_SHOWCASE_RUN_ID": prefix}
+        if self.mode == "live":  # the showcase refuses a snapshot above it before any paid step (fix r3, row 1)
+            extra["ARC_SHOWCASE_ADMITTED_USD"] = str(a["worst"][name])
+        rc = run_child(argv, self.env(extra), log, None)
         state, reason = classify(os.path.join(base, "run"), rc)
         if state == "stop":
             raise Stop(reason)
+        self.admitted_caps(base)  # a result too: nothing is accepted from caps never admitted
         if state != "done":
             entry.update(state=state, reason=reason)
             return
         self.variant_solves(entry, base, prefix)
         entry.update(state="done", reason=None)
 
+    def admitted_caps(self, base):
+        """The run's snapshot caps are the ones the budget rule admitted for the seed, else Stop."""
+        rec = Record(os.path.join(base, "run"), strict=False)
+        if read_caps(rec.text("inputs/caps.env", 65536)) != self.a["caps"][os.path.basename(base)]:
+            raise Stop("the run's caps.env differs from the one the budget rule admitted")
+
     def variant_solves(self, entry, base, prefix):
         """B4c: S's answer to every hit whose variant is not byte-equal to the seed's query."""
         run = os.path.join(base, "run")
         rec = Record(run, strict=False)
         query = rec.read("inputs/query.txt", 32768)[0]
-        admitted = self.a["caps"][os.path.basename(base)]
-        if read_caps(rec.text("inputs/caps.env", 65536)) != admitted:  # the budget rule reserved these caps
-            raise Stop("the run's caps.env differs from the one the budget rule admitted")
-        cap = admitted["SOLVE_CAP_USD"]
+        cap = self.a["caps"][os.path.basename(base)]["SOLVE_CAP_USD"]  # the snapshot's, checked by admitted_caps
         rows, done = rec.variants(), []
         for step in rec.steps:
             m = re.fullmatch(r"[0-9]{2}-serve-([0-9]{2})", step)
@@ -370,6 +386,11 @@ def parse(argv):
         if not (os.environ.get("ARC_SHOWCASE_LIVE") == "1" and os.environ.get("ARC_LIVE") == "1"
                 and os.environ.get("ANTHROPIC_API_KEY")):
             raise Usage("live mode needs ARC_SHOWCASE_LIVE=1, ARC_LIVE=1 and ANTHROPIC_API_KEY")
+        # The showcase's steps run from the repository (it cds there) and the variant solves from
+        # here: a relative HOME would put their ledgers apart and the budget rule would read one
+        # of them only (security M1, fix r3 row 4).
+        if not os.environ.get("HOME", "").startswith("/"):
+            raise Usage("live mode needs an absolute HOME (the budget guard's ledger is found from it)")
     else:  # no recorded seed fixtures are committed yet: replay names its directory (fix r2, row 15)
         if not a["replay"]:
             raise Usage("replay needs --replay DIR (no recorded seed-sweep fixtures are committed)")

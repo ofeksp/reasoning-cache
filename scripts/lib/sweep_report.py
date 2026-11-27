@@ -3,13 +3,16 @@ library only, run as `python3 -I`; no network. Commands (scripts/seed-sweep call
 
   report --out DIR SWEEP_DIR...   DIR/summary.md and DIR/summary.json over one or more sweeps
   cost [SEED_DIR...]              each seed's worst case and the total (default: demo/seeds/*)
+  worst DIR                       DIR's worst case alone (scripts/showcase on its run's inputs/)
   spend RUN_ID...                 what the ledger holds for these run ids (exit 1 if unreadable)
 
 A sweep directory (scripts/seed-sweep, B4f): SWEEP_DIR/sweep.json (`arc-seed-sweep` version 1:
 mode, head, dirty, budget, stop, and `seeds`, each {name, state, reason?}), the showcase run of
 each seed under SWEEP_DIR/<name>/run (read with showcase_report's checked `Record`), each
 variant solve under SWEEP_DIR/<name>/solve-<id>/ (argv, stdout, stderr, status, ms, run_id), and
-every paid step's ledger run id in a `run_id` file of its step directory (B3c).
+every paid step's ledger run id in a `run_id` file of its step directory (B3c). A live sweep's
+costs come from the ledger by run id prefix (`run_id_prefix`, and `<prefix>NN-` for its NN-th
+seed), not from those files; an older record without a prefix falls back to the files.
 
 Every byte from a run is untrusted (B5f): decoded as UTF-8 with replacement, local paths
 rewritten (<run>, <repo>, ~), control characters replaced, cut at 120 characters with a marker,
@@ -33,8 +36,8 @@ from showcase_report import NUM_RE, Record, Refused, answer_of, open_owned, path
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 SEED_NAME_RE = re.compile(r"[a-z0-9-]{1,64}")
 RUN_ID_RE = re.compile(r"[A-Za-z0-9._-]{1,128}")
-STATES = ("done", "build failed", "calibration refused", "stopped", "not run")
-FINISHED = ("done", "build failed", "calibration refused")
+STATES = ("done", "build failed", "calibration refused", "golden refused", "stopped", "not run")
+FINISHED = ("done", "build failed", "calibration refused", "golden refused")
 MATCH = ("same", "new numbers", "reworded", "both", "subject")
 MAX_SEEDS = 32
 SWEEP_JSON_CAP = 256 << 10
@@ -350,8 +353,10 @@ def hit_label(stderr, outcome):
 class Seed:
     """One seed's figures from its sweep directory; any figure it cannot read is None."""
 
-    def __init__(self, tree, sweep_dir, name, entry, ledger, subs, sweep=0):
-        self.name, self.state, self.sweep = name, entry["state"], sweep
+    def __init__(self, tree, sweep_dir, name, entry, ledger, subs, sweep=0, prefix=None):
+        """`prefix`: the seed's own run id prefix `<tag>-NN-` (a live sweep with a readable ledger):
+        every figure is then the ledger's for the ids under it, whatever the run_id files say."""
+        self.name, self.state, self.sweep, self.prefix = name, entry["state"], sweep, prefix
         self.reason = clean(entry["reason"], subs) if entry.get("reason") else None
         self.tree, self.ledger, self.subs = tree, ledger, subs
         self.unknown = None
@@ -385,6 +390,19 @@ class Seed:
 
     def micro(self, rel_dir, reported=None):
         """A step's cost in micro-dollars: the ledger by its run id, else what arc reported."""
+        if self.ledger is not None and self.prefix is not None:  # fix r3, row 7: no run_id file read
+            # The showcase's ids are `<prefix><its run tag>-<NN-step>` (scripts/showcase run_step),
+            # the variant solves' `<prefix>vsolve-<id>` (seed_sweep.py).
+            step = rel_dir.rsplit("/", 1)[-1]
+            p, vs = re.escape(self.prefix), self.prefix + "vsolve-"
+            if rel_dir.startswith("run/steps/"):
+                pat = re.compile(p + r"[A-Za-z0-9._-]+-" + re.escape(step))
+                ids = {e[0] for e in self.ledger.values() if pat.fullmatch(e[0]) and not e[0].startswith(vs)}
+            else:  # solve-<id>
+                ids = {vs + step[len("solve-"):]}
+            total, opened, _ = spend(self.ledger, ids)
+            self.cost["open"] += opened
+            return total
         if self.ledger is not None:
             raw = self.read_text(f"{rel_dir}/run_id", 256)
             rid = raw.strip() if raw else None
@@ -433,6 +451,9 @@ class Seed:
         parts = [self.cost[k] for k in ("solve", "build", "serves", "variant_solves")]
         self.cost["partial"] = None in parts
         self.cost["total"] = sum(p for p in parts if p is not None)
+        if self.prefix is not None:  # every ledger line of this seed, a step without a directory included
+            mine = {e[0] for e in self.ledger.values() if e[0].startswith(self.prefix)}
+            self.cost["total"], self.cost["open"], _ = spend(self.ledger, mine)
 
     def read_build(self, step):
         status = self.status(step)
@@ -590,6 +611,15 @@ def sweep_spend(doc, ledger):
     vs = {r for r in mine if re.fullmatch(re.escape(prefix) + r"[0-9]{2}-vsolve-[0-9]{2}", r)}
     total, opened, _ = spend(ledger, mine)
     return total, opened, spend(ledger, vs)[0]
+
+
+def seed_prefix(doc, name, ledger):
+    """`<run_id_prefix>NN-`, NN the seed's place in its sweep (seed_sweep.py `Sweep.seed`), or None
+    (replay, no readable ledger, no prefix in the runner's form)."""
+    prefix = doc.get("run_id_prefix")
+    if ledger is None or not isinstance(prefix, str) or not PREFIX_RE.fullmatch(prefix):
+        return None
+    return f"{prefix}{[s['name'] for s in doc['seeds']].index(name) + 1:02d}-"
 
 
 def totals(seeds, by_sweep=()):
@@ -795,7 +825,8 @@ def cmd_report(args):
                      "dirty": doc.get("dirty") is True, "budget": clean(str(doc.get("budget")), base),
                      "stop": clean(json.dumps(doc.get("stop")), base), "cost_source": source,
                      "runner_spend": clean(json.dumps(doc.get("spend")), base)})
-    seeds = [Seed(sweeps[i][0], sweeps[i][0].path, name, entry, ledgers[i], base, i) for name, i, entry in chosen]
+    seeds = [Seed(sweeps[i][0], sweeps[i][0].path, name, entry, ledgers[i], base, i, seed_prefix(sweeps[i][1], name, ledgers[i]))
+             for name, i, entry in chosen]
     t, sc = totals(seeds, [sweep_spend(doc, ledger) for (_, doc), ledger in zip(sweeps, ledgers)])
     os.makedirs(out, mode=0o700, exist_ok=True)
     doc = {"format": "arc-seed-sweep-summary", "version": 1, "sweeps": meta,
@@ -828,6 +859,11 @@ def main(argv):
         return cmd_cost(rest)
     if cmd == "spend":
         return cmd_spend(rest)
+    if cmd == "worst":
+        if len(rest) != 1:
+            raise Usage("usage: sweep_report.py worst DIR")
+        print(worst_case(rest[0])[0])
+        return 0
     raise Usage(f"unknown command {clean(cmd)}")
 
 
@@ -839,4 +875,4 @@ if __name__ == "__main__":
         sys.exit(2)
     except Refused as e:
         print(f"sweep report: refused: {e}", file=sys.stderr)
-        sys.exit(2 if sys.argv[1:2] == ["cost"] else 1)
+        sys.exit(2 if sys.argv[1:2] in (["cost"], ["worst"]) else 1)

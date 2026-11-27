@@ -81,7 +81,8 @@ cp "$here/showcase/transcript.txt" "$t/transcript.txt"
 # hold-<sub> / hold-serve-NN (once: writes a line to $t/held.fifo, then waits for a line on
 # $t/release.fifo; see hold_open),
 # no-calibrate (calibrate --help fails), record-fixtures (serve --help
-# lists it). Each call: $t/log/NNN/{argv,env}.
+# lists it), help.hook (a one-shot script run by `calibrate --help`: the live refusals, after the
+# checks of DIR and before the snapshot). Each call: $t/log/NNN/{argv,env}.
 cat >"$t/bin/arc" <<EOF
 #!/bin/bash
 T="$t"
@@ -99,6 +100,7 @@ arg() { local want="$1"; shift; while [ $# -gt 0 ]; do [ "$1" = "$want" ] && { e
 sub="${1:-}"
 [ "${2:-}" = --help ] || [ "$sub" = --help ] && {
   [ "$sub" = calibrate ] && [ -e "$T/ctl/no-calibrate" ] && exit 2
+  [ "$sub" = calibrate ] && mv "$T/ctl/help.hook" "$T/ctl/help.hook.ran" 2>/dev/null && bash "$T/ctl/help.hook.ran"
   [ "$sub" = serve ] && [ -e "$T/ctl/record-fixtures" ] && echo "  --record-fixtures"
   [ "$sub" = --help ] && [ -e "$T/ctl/arc-broken" ] && exit 1
   exit 0; }
@@ -773,6 +775,14 @@ sc -- --replay "$t/fx" --serves-only "$t/runs/ks"
 check "--serves-only after an interrupted show: show again (no build), then calibrate and the serves; the page has the cache" bash -c '
   [[ $1 == 0 ]] && [[ "$2" == "show $(printf "serve %.0s" 1 2 3 4 5 6 7)" ]] && [[ -f "$3/steps/03-show/status" ]] &&
   grep -q "\"04-calibrate\"" "$3/run.json" && grep -q "functions: 1" "$3/report.html"' _ "$rc" "$(calls | tr '\n' ' ')" "$t/runs/ks"
+# fix r3 row 5 (reviewer-tests M1): a show ended by a signal on resume ends the run before the paid steps
+reset; touch "$t/ctl/kill-show"
+{ sc -- --replay "$t/fx" --out "$t/runs/ks2"; } 2>/dev/null
+rmdir "$t/runs/ks2/lock" 2>/dev/null || true
+reset; echo 143 >"$t/ctl/rc-show"
+sc -- --replay "$t/fx" --serves-only "$t/runs/ks2"
+check "--serves-only: a show ended by a signal (143) on resume ends the run (exit 1, no calibrate or serve; fix r3 row 5)" \
+  test "$rc" = 1 -a "$(calls | tr '\n' ' ')" = "show "
 # Codex r2 #1: an unlisted name is never printed (newline, terminal control)
 rm -rf "$t/runs/kn"; cp -R "$t/runs/r2" "$t/runs/kn"; mkdir "$t/runs/kn/steps/09-x"$'\n\e[31m'"FORGED"
 reset
@@ -886,6 +896,18 @@ sc -- --replay "$t/fx" --demo-dir demo/alt --out "$t/runs/alt2e"
 check "B3a no golden.txt and an escaped answer (a backslash): the run stops before the build (fix r2 row 7)" bash -c '
   [[ $1 == 1 ]] && [[ "$(tr "\n" " " <<<"$2")" == "solve " ]] && [[ ! -e "$3/inputs/golden.txt" ]] && grep -q "holds a backslash" "$4"' \
   _ "$rc" "$(calls)" "$t/runs/alt2e" "$t/out"
+golden_refused() { python3 -I -c 'import json, sys; sys.exit(json.load(open(sys.argv[1])).get("golden_refused") != sys.argv[2])' "$1/run.json" "$2"; }
+check "B3a an escaped answer: run.json records golden_refused backslash (fix r3 row 2)" golden_refused "$t/runs/alt2e" backslash
+reset; printf 'answer %s\xe2\x80\xa6[cut]\n' "$(head -c 1020 /dev/zero | tr '\0' 7)" >"$t/ctl/solve.out" # arc solve cut it at 1024 bytes
+sc -- --replay "$t/fx" --demo-dir demo/alt --out "$t/runs/alt2cut"
+check "B3a no golden.txt and a cut answer (arc's cut marker): the run stops before the build, no altered golden (fix r3 row 2)" bash -c '
+  [[ $1 == 1 ]] && [[ "$(tr "\n" " " <<<"$2")" == "solve " ]] && [[ ! -e "$3/inputs/golden.txt" ]] && grep -q "cut marker" "$4"' \
+  _ "$rc" "$(calls)" "$t/runs/alt2cut" "$t/out"
+check "B3a a cut answer: run.json records golden_refused cut (fix r3 row 2)" golden_refused "$t/runs/alt2cut" cut
+reset; echo "answer none" >"$t/ctl/solve.out"
+sc -- --replay "$t/fx" --demo-dir demo/alt --out "$t/runs/alt2n"
+check "B3a S answers none: no golden_refused in run.json (a stop, not a result)" python3 -I -c '
+import json, sys; sys.exit("golden_refused" in json.load(open(sys.argv[1])))' "$t/runs/alt2n/run.json"
 reset; printf 'S thinks\n' >"$t/ctl/solve.out"
 sc -- --replay "$t/fx" --demo-dir demo/alt --out "$t/runs/alt2b"
 check "B3a no golden.txt and no answer line: the run stops before the build (exit 1)" test "$rc" = 1 -a "$(calls | tr '\n' ' ')" = "solve "
@@ -971,6 +993,31 @@ for c in BUILD_CAP_USD=10 SOLVE_CAP_USD=0.5 SERVE_CAP_USD=0.5; do
   check "B2b exactly at the ceiling $c passes --check --live" test "$rc" = 0
 done
 set_alt_cap BUILD_CAP_USD 8
+# fix r3 row 1 (security MJ1): live judges the run's own snapshot (after the copy, before any paid
+# step), not only DIR read earlier; help.hook changes DIR between the two
+snap_refused() { # WHAT GREP: after the hook is set, a live run of demo/alt
+  sc "${live_env[@]}" -- --live --demo-dir demo/alt --out "$t/runs/r3snap"
+  check "B2b live (fix r3 row 1): $1: refused (exit 2), no paid step" \
+    test "$rc" = 2 -a -z "$(paid_calls)" -a -n "$(grep -F -- "$2" "$t/out")" -a ! -e "$t/ctl/help.hook"
+  rm -rf "$t/runs/r3snap"
+}
+alt_commit="git -C '$repo' -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false commit -qam window"
+reset; touch "$t/ctl/record-fixtures"; printf '%s\n' "printf ' ' >>'$repo/demo/alt/query.txt'" >"$t/ctl/help.hook"
+snap_refused "query.txt changed after DIR's checks, before the snapshot" "inputs/query.txt differs"
+git -C "$repo" checkout -q -- demo
+reset; touch "$t/ctl/record-fixtures"; printf '%s\n' "perl -pi -e 's/^SERVE_CAP_USD=.*/SERVE_CAP_USD=0.4/' '$repo/demo/alt/caps.env'" >"$t/ctl/help.hook"
+snap_refused "caps.env changed (within the ceilings) after DIR's checks" "inputs/caps.env differs"
+git -C "$repo" checkout -q -- demo
+reset; touch "$t/ctl/record-fixtures"; printf '%s\n' "perl -pi -e 's/^BUILD_CAP_USD=.*/BUILD_CAP_USD=11/' '$repo/demo/alt/caps.env' && $alt_commit" >"$t/ctl/help.hook"
+snap_refused "BUILD_CAP_USD raised over its ceiling and committed after DIR's checks" "over the ceilings"
+git -C "$repo" reset -q --hard HEAD~1
+reset; touch "$t/ctl/record-fixtures"; printf '%s\n' "perl -pi -e 's/^SOLVE_CAP_USD=.*/SOLVE_CAP_USD=0.6/' '$repo/demo/alt/caps.env' && $alt_commit" >"$t/ctl/help.hook"
+snap_refused "SOLVE_CAP_USD raised over its ceiling and committed after DIR's checks" "over the ceilings"
+git -C "$repo" reset -q --hard HEAD~1
+reset; touch "$t/ctl/record-fixtures"; printf '%s\n' "true" >"$t/ctl/help.hook"
+sc "${live_env[@]}" -- --live --demo-dir demo/alt --out "$t/runs/snapok"
+check "B2b live (fix r3 row 1) control: the hook ran, DIR unchanged: every step runs" \
+  test "$rc" = 0 -a -n "$(paid_calls | grep -x build)" -a ! -e "$t/ctl/help.hook"
 # B3c per-step ARC_RUN_ID (live): distinct, saved in the step dir, never the inherited one
 reset; touch "$t/ctl/record-fixtures"
 sc "${live_env[@]}" ARC_RUN_ID=inherited-run-1 -- --live --demo-dir demo/alt --out "$t/runs/rid"
