@@ -94,7 +94,9 @@ async fn reference_example_builds_narrates_and_runs() {
 
 /// Every name the reference's API block imports, at the path its `use` lines state, compiles
 /// in a guest (rust review m1: `Loaded` lives at `arc_guest::host::Loaded`, not at the crate
-/// root). The candidate is those `use` lines plus a `run` that names each imported item.
+/// root). The candidate is those `use` lines plus a `run` that names each imported type and
+/// gives each imported helper its stated signature as a `fn` type (Codex r3 #2: a helper
+/// imported from `host` instead, same name, other signature, does not compile).
 #[tokio::test]
 async fn reference_import_paths_build() {
     let (api, _) = reference_blocks();
@@ -103,7 +105,11 @@ async fn reference_import_paths_build() {
     let source = format!(
         "{}\n\npub fn run() -> Result<(), String> {{\n    \
          let _: Option<(Entry, Loaded, HostError, Outputs, Error, Value)> = None;\n    \
-         let _ = (call, load, store);\n    narrate(\"imports\")?;\n    Ok(())\n}}\n",
+         let _: fn(&str) -> Result<Option<Entry>, Error> = load;\n    \
+         let _: fn(&str, &Value) -> Result<(), Error> = store;\n    \
+         let _: fn(&str, &Value) -> Result<Outputs, Error> = call;\n    \
+         let _: fn(&str) -> Result<(), Error> = narrate;\n    \
+         narrate(\"imports\")?;\n    Ok(())\n}}\n",
         uses.join("\n")
     );
     let host = HostConfig::default();

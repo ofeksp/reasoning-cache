@@ -192,7 +192,7 @@ top of the file (`use arc_guest::narrate;` or `use arc_guest::{{.., narrate}};`,
 `use arc_guest::*`). A bare `narrate(..)` does not count at all when the file defines or binds \
 another `narrate` anywhere or has any other glob import (such as `use std::collections::*;`), \
 and no call counts at all when the file binds the name `arc_guest` itself (an item, or a \
-`use .. as arc_guest`). Each call site counts once, even inside a loop, and `narrate(\"\")` does not count. The file passes \
+`use` of another crate's name `as arc_guest`). Each call site counts once, even inside a loop, and `narrate(\"\")` does not count. The file passes \
 when sites >= 1 + decision_points / {n}, the division rounded down: for example, \
 6 decision points need at least {example} narrate call sites."
     )

@@ -199,7 +199,9 @@ fn wit_block(wit: &str, opener: &str) -> String {
 /// The reference items the WIT defines (the `outputs` resource, the `loaded` record and the
 /// `host-error` variant), as [`rust_items`] writes them.
 fn wit_items(wit: &str) -> Vec<String> {
-    let aliases = wit_aliases(wit);
+    // Aliases in the `host` interface's scope only (Codex r3 #4).
+    let host = wit_block(wit, "interface host {");
+    let aliases = wit_aliases(&host);
     // The mapping below relies on `json` being an alias of `string` (JSON text, D26).
     assert_eq!(aliases.get("json"), Some(&"string"), "{aliases:?}");
     let methods: Vec<String> = wit_block(wit, "resource outputs {")
@@ -307,11 +309,15 @@ fn phase5_prompt_carries_the_reference() {
         "fn convert",
         "smart_convert",
         "invoke_tool",
-        "host::{",
-        "host::lm",
     ] {
         assert!(!system.contains(absent), "{absent} in the Phase 5 prompt");
     }
+    // No `host::` path but `Loaded`'s, which is a type, not a primitive (Codex r3 #3).
+    let others = system.replace("arc_guest::host::Loaded", "");
+    assert!(
+        !others.contains("host::"),
+        "a host:: path in the Phase 5 prompt"
+    );
     // The bare `HostError` has no `?` into `String`; the reference says how to convert it.
     for needle in [
         "no\n  `From<HostError> for String`",
@@ -404,7 +410,7 @@ fn stated_import_rules_match_the_check() {
     let rule = narration_rule(2);
     for needle in [
         "has any other glob import (such as `use std::collections::*;`)",
-        "binds the name `arc_guest` itself (an item, or a `use .. as arc_guest`)",
+        "binds the name `arc_guest` itself (an item, or a `use` of another crate's name `as arc_guest`)",
     ] {
         assert!(rule.contains(needle), "{needle:?} not in: {rule}");
     }
