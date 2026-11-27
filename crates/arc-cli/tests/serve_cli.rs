@@ -300,6 +300,70 @@ fn live_group_writable_calibration_refused_before_client() {
     assert!(stderr(&out).contains(NOT_YET), "{}", stderr(&out));
 }
 
+/// `base` then `extra`.
+fn joined<'a>(base: &[&'a str], extra: &[&'a str]) -> Vec<&'a str> {
+    [base, extra].concat()
+}
+
+/// M5/10b2 B1 (`serve_trace_flag_and_env`): `--trace` and `ARC_TRACE` on serve as on build. A
+/// bad level is a usage error (exit 2) and a bad `ARC_TRACE` an environment error naming only
+/// the variable (exit 1), both before anything is read or created; the flag wins over a bad
+/// variable, and a valid flag or variable lets the serve reach its next step.
+#[test]
+fn serve_trace_flag_and_env() {
+    let s = Sandbox::new();
+    let store = path_str(&s.file("store")).to_owned();
+    let replay = path_str(&s.file("replay")).to_owned();
+    let base = ["--store", store.as_str(), "--replay", replay.as_str()];
+    let with = |extra: &[&'static str]| joined(&base, extra);
+    for bad in ["loud", "INFO", ""] {
+        let out = s.serve(&with(&["--trace", bad]));
+        assert_eq!(out.status.code(), Some(2), "{bad:?}: {}", stderr(&out));
+        assert!(stderr(&out).contains("--trace"), "{}", stderr(&out));
+    }
+    let out = s.serve(&with(&["--trace", "info", "--trace", "debug"]));
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(stderr(&out).contains("--trace given more than once"));
+    let mut cmd = s.arc();
+    cmd.env("ARC_TRACE", "loud-SECRET")
+        .arg("serve")
+        .arg("--question")
+        .arg(s.file("question"))
+        .arg("--calibration")
+        .arg(s.file("calibration"))
+        .args(base);
+    let out = run(&mut cmd);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    let err = stderr(&out);
+    assert!(
+        err.contains("ARC_TRACE") && !err.contains("SECRET"),
+        "{err}"
+    );
+    assert!(!err.contains(NOT_YET), "{err}");
+    assert!(s.snapshot().is_empty());
+    // The flag wins over the bad variable; a valid variable alone is accepted.
+    let mut cmd = s.arc();
+    cmd.env("ARC_TRACE", "loud")
+        .arg("serve")
+        .arg("--question")
+        .arg(s.file("question"))
+        .arg("--calibration")
+        .arg(s.file("calibration"))
+        .args(with(&["--trace", "info"]));
+    let out = run(&mut cmd);
+    assert!(stderr(&out).contains(NOT_YET), "{}", stderr(&out));
+    let mut cmd = s.arc();
+    cmd.env("ARC_TRACE", "debug")
+        .arg("serve")
+        .arg("--question")
+        .arg(s.file("question"))
+        .arg("--calibration")
+        .arg(s.file("calibration"))
+        .args(base);
+    let out = run(&mut cmd);
+    assert!(stderr(&out).contains(NOT_YET), "{}", stderr(&out));
+}
+
 /// The store paths G5 must refuse for a log directory at `log` (present or not) under
 /// `app` (`<state dir>/reasoning-cache`, present): equal, inside and containing, each as
 /// written, through a symlink to `app` and as a case variant.

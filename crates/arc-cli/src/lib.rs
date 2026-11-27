@@ -95,11 +95,16 @@ pub fn run(args: Vec<OsString>, env: &Env) -> ExitCode {
             }
         }
         Command::ServeHelp => say(SERVE_HELP),
-        Command::Serve(serve_args) => {
+        Command::Serve(mut serve_args) => {
             let result = env
                 .check()
+                .and_then(|()| trace::level(serve_args.trace, &lookup))
                 .map_err(build::RunError::from)
-                .and_then(|()| serve::run(&serve_args, &lookup));
+                .and_then(|level| {
+                    // M5/10b2 B1: as for build, the flag, else `ARC_TRACE`.
+                    serve_args.trace = level;
+                    serve::run(&serve_args, &lookup)
+                });
             if let Err(e) = result {
                 note(&format!("arc serve: {}", e.message));
                 return ExitCode::from(e.code);

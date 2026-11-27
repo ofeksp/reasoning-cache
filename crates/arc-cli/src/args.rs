@@ -17,11 +17,12 @@ usage:
   arc                 print the model role table
   arc build --query FILE --transcript FILE --golden FILE [--store DIR] [--replay DIR] [--primitives]
             [--embedder gemma|recorded] [--embedding-dim 768|512|256|128] [--record-embeddings DIR]
-            [--trace error|warn|info|debug|trace] [--source-model ID]
+            [--trace error|warn|info|debug|trace] [--source-model ID] [--print-tests]
+            [--judge-committee 1|2]
   arc build --help    explain the build options
   arc serve --question FILE --store DIR --calibration FILE [--replay DIR]
             [--embedder gemma|recorded] [--embedding-dim 768|512|256|128] [--max-serve-cost USD]
-            [--log-raw-question]
+            [--log-raw-question] [--trace LEVEL]
                       answer a question from a built cache, or from the source model
   arc serve --help    explain the serve options
   arc show --store DIR
@@ -45,6 +46,7 @@ arc build: build a reasoning cache from one solved example (paper §2.2.1)
 usage: arc build --query FILE --transcript FILE --golden FILE [--store DIR] [--replay DIR] [--primitives]
                  [--embedder gemma|recorded] [--embedding-dim 768|512|256|128]
                  [--record-embeddings DIR] [--trace LEVEL] [--source-model ID]
+                 [--print-tests] [--judge-committee N]
 
   --query FILE       the user input (UTF-8, at most the builder's max_query_bytes)
   --transcript FILE  the source model's visible solution (at most max_transcript_bytes)
@@ -82,6 +84,15 @@ usage: arc build --query FILE --transcript FILE --golden FILE [--store DIR] [--r
                      characters; refused when it holds an Anthropic key marker (sk-ant-,
                      x-api-key) or a Hugging Face token (hf_ then 20 or more letters or
                      digits); a refused value is not shown
+  --print-tests      after the outcome, print each accepted function's Phase 5 test cases
+                     on stdout: `function K: ID`, then per case `  test I input: JSON` and
+                     `  test I output: JSON` (what J accepted), each value escaped and cut at
+                     1 KiB, at most 32 cases per function; a case that may hold a secret (an
+                     API key) is printed as `  test I: withheld (secret marker)`. Only for a
+                     saved cache. These cases are not in the manifest
+  --judge-committee N
+                     how many judge members must each pass every check: 1 (default) or 2
+                     (D38; each member is a J call)
 
 Without --replay the build is paid: it needs ARC_LIVE=1, ANTHROPIC_API_KEY and ARC_BUDGET_USD
 (the budget guard), and the build's own cost cap applies on top. It compiles model-written Rust
@@ -122,7 +133,7 @@ arc serve: answer a question from a built cache, or from the source model (paper
 
 usage: arc serve --question FILE --store DIR --calibration FILE [--replay DIR]
                  [--embedder gemma|recorded] [--embedding-dim 768|512|256|128]
-                 [--max-serve-cost USD] [--log-raw-question]
+                 [--max-serve-cost USD] [--log-raw-question] [--trace LEVEL]
 
   --question FILE     the question (UTF-8, at most the builder's max_query_bytes)
   --store DIR         the cache `arc build` saved (signed with this user's store key)
@@ -143,6 +154,12 @@ usage: arc serve --question FILE --store DIR --calibration FILE [--replay DIR]
                       values, T's equivalence differences, a cache fault's detail and the
                       source model's answer line (default: only a keyed digest of the
                       question, and none of the rest)
+  --trace LEVEL       print the serve's spans to stderr at LEVEL (error, warn, info, debug or
+                      trace): at info one per step (serve, match, extract, check, dispatch,
+                      equivalence, source) with its outcome and milliseconds, and the model
+                      calls with tokens and cost. ARC_TRACE=LEVEL does the same; the flag wins.
+                      Off by default. Only ids, counts, durations and fixed names: never the
+                      question, values, answer or replies (those are on stdout)
 
 Without --replay the serve is paid: it needs ARC_LIVE=1, ANTHROPIC_API_KEY and ARC_BUDGET_USD
 (the budget guard), and --max-serve-cost applies on top. Every check runs before anything is
@@ -193,6 +210,8 @@ pub(crate) struct ServeArgs {
     pub(crate) max_serve_cost: MaxServeCost,
     /// `--log-raw-question` (F2).
     pub(crate) log_raw_question: bool,
+    /// `--trace LEVEL` (M5/10b2 B1, D66); `ARC_TRACE` is read only when it is absent.
+    pub(crate) trace: Option<tracing::Level>,
 }
 
 /// The default per-serve cap in dollars (E6; the manager, 2026-11-25).
@@ -233,6 +252,10 @@ pub(crate) struct BuildArgs {
     /// `--source-model ID` (M5/08g G3): S's model as declared, checked at parse time
     /// ([`source_model`]); `None`: the provenance says `unknown`.
     pub(crate) source_model: Option<String>,
+    /// `--print-tests` (M5/10b2 B5).
+    pub(crate) print_tests: bool,
+    /// `--judge-committee N` (M5/10b2 B9): J members per check, 1 (default) or 2 (D38).
+    pub(crate) judge_committee: u8,
 }
 
 /// Where `arc build`'s vectors come from (D63 a). The fake has no spelling.
@@ -251,7 +274,7 @@ pub(crate) struct UsageError(String);
 
 /// The value flags of `arc build`, only to register them: [`parse_build`] reads each value by
 /// name.
-const BUILD_VALUE_FLAGS: [&str; 10] = [
+const BUILD_VALUE_FLAGS: [&str; 11] = [
     "query",
     "transcript",
     "golden",
@@ -262,10 +285,11 @@ const BUILD_VALUE_FLAGS: [&str; 10] = [
     "record-embeddings",
     "trace",
     "source-model",
+    "judge-committee",
 ];
 
 /// The value flags of `arc serve` (M5/08g G1), registered like [`BUILD_VALUE_FLAGS`].
-const SERVE_VALUE_FLAGS: [&str; 7] = [
+const SERVE_VALUE_FLAGS: [&str; 8] = [
     "question",
     "store",
     "calibration",
@@ -273,6 +297,7 @@ const SERVE_VALUE_FLAGS: [&str; 7] = [
     "embedder",
     "embedding-dim",
     "max-serve-cost",
+    "trace",
 ];
 
 /// Value flags whose value is never echoed in a message (M5/08g G3: a source model id may be
@@ -333,11 +358,17 @@ fn value_flag(name: &'static str) -> Arg {
 /// strings) and refused by [`parse`] with its own message.
 fn command() -> ClapCommand {
     let build = BUILD_VALUE_FLAGS.into_iter().fold(
-        base("build").arg(
-            Arg::new("primitives")
-                .long("primitives")
-                .action(ArgAction::Count),
-        ),
+        base("build")
+            .arg(
+                Arg::new("primitives")
+                    .long("primitives")
+                    .action(ArgAction::Count),
+            )
+            .arg(
+                Arg::new("print-tests")
+                    .long("print-tests")
+                    .action(ArgAction::Count),
+            ),
         |cmd, name| cmd.arg(value_flag(name)),
     );
     let container_context =
@@ -577,16 +608,23 @@ fn parse_build(m: &ArgMatches, top_help: bool) -> Result<Command, UsageError> {
     let record = single_value(m, "record-embeddings")?;
     let trace = single_value(m, "trace")?;
     let source = single_value(m, "source-model")?;
+    let committee = single_value(m, "judge-committee")?;
     let primitives = match count(m, "primitives")? {
         0 => false,
         1 => true,
         _ => return Err(usage("--primitives given more than once".to_owned())),
+    };
+    let print_tests = match count(m, "print-tests")? {
+        0 => false,
+        1 => true,
+        _ => return Err(usage("--print-tests given more than once".to_owned())),
     };
     let options = || {
         let embedder = embedder_source(embedder.as_deref(), replay.is_some())?;
         let embedding_dim = embedding_dim(dim.as_deref())?;
         let trace = trace_level(trace.as_deref())?;
         source_model(source.as_deref())?;
+        judge_committee(committee.as_deref())?;
         if record.is_some() && embedder != EmbedderSource::Gemma {
             return Err(usage(
                 "--record-embeddings records what the real model computes, so it needs \
@@ -614,6 +652,7 @@ fn parse_build(m: &ArgMatches, top_help: bool) -> Result<Command, UsageError> {
     let transcript = required(transcript, "transcript")?;
     let golden = required(golden, "golden")?;
     let (embedder, embedding_dim, trace) = options()?;
+    let judge_committee = judge_committee(committee.as_deref())?;
     Ok(Command::Build(BuildArgs {
         query,
         transcript,
@@ -626,6 +665,8 @@ fn parse_build(m: &ArgMatches, top_help: bool) -> Result<Command, UsageError> {
         record_embeddings: record.map(PathBuf::from),
         trace,
         source_model: source,
+        print_tests,
+        judge_committee,
     }))
 }
 
@@ -640,6 +681,7 @@ fn parse_serve(m: &ArgMatches, top_help: bool) -> Result<Command, UsageError> {
     let embedder = single_value(m, "embedder")?;
     let dim = single_value(m, "embedding-dim")?;
     let cost = single_value(m, "max-serve-cost")?;
+    let trace = single_value(m, "trace")?;
     let log_raw_question = match count(m, "log-raw-question")? {
         0 => false,
         1 => true,
@@ -648,6 +690,7 @@ fn parse_serve(m: &ArgMatches, top_help: bool) -> Result<Command, UsageError> {
     let embedder = embedder_source(embedder.as_deref(), replay.is_some())?;
     let embedding_dim = embedding_dim(dim.as_deref())?;
     let max_serve_cost = max_serve_cost(cost.as_deref())?;
+    let trace = trace_level(trace.as_deref())?;
     if top_help {
         return Ok(Command::Help);
     }
@@ -668,6 +711,7 @@ fn parse_serve(m: &ArgMatches, top_help: bool) -> Result<Command, UsageError> {
         embedding_dim,
         max_serve_cost,
         log_raw_question,
+        trace,
     }))
 }
 
@@ -739,6 +783,19 @@ fn source_model(value: Option<&str>) -> Result<(), UsageError> {
         ));
     }
     Ok(())
+}
+
+/// `--judge-committee N` (M5/10b2 B9): `1` (the default, so existing fixtures replay) or `2`,
+/// the J members that must each pass every check (D38's `judge_committee_size`).
+fn judge_committee(value: Option<&str>) -> Result<u8, UsageError> {
+    match value {
+        None | Some("1") => Ok(1),
+        Some("2") => Ok(2),
+        Some(other) => Err(usage(format!(
+            "--judge-committee: {} is not 1 or 2",
+            display_safe(other)
+        ))),
+    }
 }
 
 /// `--trace`: one of the five lowercase level names (D66).
@@ -888,6 +945,8 @@ mod tests {
                 record_embeddings: None,
                 trace: None,
                 source_model: None,
+                print_tests: false,
+                judge_committee: 1,
             }
         );
         let mut list = REQUIRED.to_vec();
@@ -1681,6 +1740,81 @@ mod tests {
         let mut list = SERVE.to_vec();
         list.extend(["--embedding-dim", "7", "--help"]);
         assert!(parse(args(&list)).is_err());
+    }
+
+    /// M5/10b2 B1: serve's `--trace` is parsed as build's (same messages, checked before help).
+    #[test]
+    fn serve_trace_takes_a_level() {
+        assert_eq!(serve(&SERVE).trace, None);
+        for (text, level) in [
+            ("error", tracing::Level::ERROR),
+            ("info", tracing::Level::INFO),
+            ("trace", tracing::Level::TRACE),
+        ] {
+            let mut list = SERVE.to_vec();
+            list.extend(["--trace", text]);
+            assert_eq!(serve(&list).trace, Some(level), "{text}");
+        }
+        let mut list = SERVE.to_vec();
+        list.extend(["--trace", "loud\u{7}"]);
+        assert_eq!(
+            err(args(&list)),
+            "--trace: unknown level loud\\u{7}; use error, warn, info, debug or trace"
+        );
+        let mut list = SERVE.to_vec();
+        list.extend(["--trace", "info", "--trace=debug"]);
+        assert_eq!(err(args(&list)), "--trace given more than once");
+        let mut list = SERVE.to_vec();
+        list.push("--trace");
+        assert_eq!(err(args(&list)), "--trace: missing value");
+        assert!(parse(args(&["serve", "--trace", "INFO", "--help"])).is_err());
+        assert!(SERVE_HELP.contains("--trace LEVEL") && SERVE_HELP.contains("ARC_TRACE"));
+        assert!(USAGE.contains("[--log-raw-question] [--trace LEVEL]"));
+    }
+
+    /// M5/10b2 B5 and B9: `--print-tests` is a flag given at most once; `--judge-committee N`
+    /// is 1 (the default) or 2, given at most once; anything else is a usage error.
+    #[test]
+    fn build_print_tests_and_judge_committee() {
+        let b = build(&REQUIRED);
+        assert!(!b.print_tests);
+        assert_eq!(b.judge_committee, 1);
+        let mut list = REQUIRED.to_vec();
+        list.extend(["--print-tests", "--judge-committee", "2"]);
+        let b = build(&list);
+        assert!(b.print_tests);
+        assert_eq!(b.judge_committee, 2);
+        let mut list = REQUIRED.to_vec();
+        list.push("--judge-committee=1");
+        assert_eq!(build(&list).judge_committee, 1);
+        let mut list = REQUIRED.to_vec();
+        list.extend(["--print-tests", "--print-tests"]);
+        assert_eq!(err(args(&list)), "--print-tests given more than once");
+        let mut list = REQUIRED.to_vec();
+        list.push("--print-tests=yes");
+        assert_eq!(err(args(&list)), "--print-tests takes no value");
+        for bad in ["0", "3", "x", "", "01", "+1", "2\u{1b}"] {
+            let attached = format!("--judge-committee={bad}");
+            let mut list = REQUIRED.to_vec();
+            list.push(&attached);
+            let e = err(args(&list));
+            assert!(e.starts_with("--judge-committee: "), "{bad:?}: {e}");
+            assert!(e.contains("is not 1 or 2"), "{bad:?}: {e}");
+            assert!(!e.contains('\u{1b}'), "{e}");
+        }
+        let mut list = REQUIRED.to_vec();
+        list.extend(["--judge-committee", "1", "--judge-committee", "2"]);
+        assert_eq!(err(args(&list)), "--judge-committee given more than once");
+        let mut list = REQUIRED.to_vec();
+        list.extend(["--judge-committee", "3", "--help"]);
+        assert!(parse(args(&list)).is_err());
+        for needle in ["--print-tests", "--judge-committee N"] {
+            assert!(BUILD_HELP.contains(needle), "{needle}");
+            assert!(
+                USAGE.contains(needle.split(' ').next().unwrap()),
+                "{needle}"
+            );
+        }
     }
 
     #[test]

@@ -444,6 +444,8 @@ mod tests {
             record_embeddings: None,
             trace: None,
             source_model: None,
+            print_tests: false,
+            judge_committee: 1,
         }
     }
 

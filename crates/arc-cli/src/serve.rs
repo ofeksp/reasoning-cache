@@ -42,6 +42,7 @@ use crate::build::{
 use crate::embedder::{Choice, ServeSetup};
 use crate::input::{read_bounded, read_bounded_bytes, read_trusted_bytes};
 use crate::note;
+pub(crate) use output::escaped_cut;
 use output::{Report, serve_error_message, write_report};
 
 /// What `arc serve` read before the store-path checks.
@@ -263,24 +264,27 @@ fn open_serve_print(
         key,
         first_signal,
     } = opened;
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| {
-            let message = format!("tokio runtime: {}; nothing was sent", safe_chain(&e));
-            errors.refuse("runtime", Some(&key), message)
-        })?;
+    // M5/10b2 B1 (D66): `--trace` / `ARC_TRACE` for this invocation only, on the calling
+    // thread and every thread of its runtime (workers and blocking tasks: IS1's scoring, a
+    // dispatch), as `arc build`'s.
+    let dispatch = crate::trace::dispatch(args.trace);
+    let runtime = crate::trace::runtime(dispatch.clone()).map_err(|e| {
+        let message = format!("tokio runtime: {}; nothing was sent", safe_chain(&e));
+        errors.refuse("runtime", Some(&key), message)
+    })?;
     let store = CacheStore::new(&args.store, key.clone());
-    let ran = runtime.block_on(async {
-        let stop = async move {
-            match first_signal.await {
-                Ok(signal) => signal,
-                // The signal thread is gone: nothing can stop the serve any more.
-                Err(_) => std::future::pending().await,
-            }
-        };
-        let serve = open_and_serve(store, env, lookup, errors.question);
-        until_stopped(Box::pin(serve), stop).await
+    let ran = crate::trace::scoped(dispatch.as_ref(), || {
+        runtime.block_on(async {
+            let stop = async move {
+                match first_signal.await {
+                    Ok(signal) => signal,
+                    // The signal thread is gone: nothing can stop the serve any more.
+                    Err(_) => std::future::pending().await,
+                }
+            };
+            let serve = open_and_serve(store, env, lookup, errors.question);
+            until_stopped(Box::pin(serve), stop).await
+        })
     });
     // Waits for the serve's blocking tasks (a guest run ends under its own limits).
     drop(runtime);
@@ -326,7 +330,8 @@ async fn open_and_serve(
 }
 
 /// G2 and F4: the log's outcome on stderr (never the exit code's business), then the answer
-/// on `out` (exit 0) or the error (exit 1). The serve's trace is never printed (A16).
+/// on `out` (exit 0) or the error (exit 1). The serve's [`arc_serve::Trace`] is never printed
+/// (A16); `--trace` prints only the content-free spans (B1).
 fn finish(serving: Serving, out: &mut dyn Write) -> Result<(), RunError> {
     if let Logged::Failed(e) = &serving.log {
         note(&log_failure_line(e));

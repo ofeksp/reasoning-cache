@@ -81,6 +81,7 @@ impl Fixture {
             embedding_dim: EMBEDDING_DIM,
             max_serve_cost: MaxServeCost::from_usd(0.5).unwrap(),
             log_raw_question: false,
+            trace: None,
         }
     }
 

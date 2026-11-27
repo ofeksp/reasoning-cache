@@ -3,6 +3,17 @@
 //! `CacheInvocationError`; which failures are reasons and which end the serve as an error is
 //! this project's policy (E2: a transport or API error, a replay miss or a guard refusal of T
 //! or S is never a fallback).
+//!
+//! Spans (M5/10b2 B1, D69 b, under D66's rule): `serve` around the whole serve (`outcome`
+//! `hit`, `fallback` or `error`), then one per step that ran, each with its `outcome` (`ok`, a
+//! [`Reason`] code or a [`ServeError`] code) and `ms`: `match` (IS1: `keys`, `entries`, the
+//! outcome `selected` or the reason), `extract` (IS2), `check` (D3–D6: `coverage` and
+//! `fast_accept` when it passed), `dispatch` (IS3: `fault`, the [`FaultClass`] code or
+//! `none`), `equivalence` (E4: `verdict`; no span when the fast accept skipped the call) and
+//! `source` (E5). The model calls' `complete` spans nest inside their step, and IS1's blocking
+//! task runs inside `match` under the serve's subscriber. Every field is a fixed name, a count,
+//! a boolean or a duration: never the question, a value, the answer, the narration or a reply
+//! (those stay in 08g's stdout lines). [`Trace`] and the log record are unchanged.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -10,9 +21,11 @@ use std::time::Instant;
 use arc_build::{DispatchError, EntryRecord};
 use arc_llm::{MicroUsd, Role};
 use serde_json::Value;
+use tracing::field::{Empty, display};
+use tracing::{Instrument as _, Span};
 
 use crate::Reason;
-use crate::check::{Accounting, Coverage, Fallback, ValueCheck, check};
+use crate::check::{Accounting, Coverage, Fallback, FaultClass, ValueCheck, check};
 use crate::error::ServeError;
 use crate::log::{LogError, Written};
 use crate::model::{SourceAnswer, equivalence, extract};
@@ -241,6 +254,31 @@ fn ms(t: Instant) -> u64 {
     u64::try_from(t.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
+/// Ends a step's span (B1): its `outcome`, a fixed name, and `ms` since `t`, which it returns.
+fn end(span: &Span, outcome: &'static str, t: Instant) -> u64 {
+    let ms = ms(t);
+    span.record("outcome", display(outcome));
+    span.record("ms", ms);
+    ms
+}
+
+/// A step's outcome for its span: `ok`, the reason it sent the question to S, or the error.
+fn step_outcome<T>(result: &Result<Result<T, Reason>, ServeError>) -> &'static str {
+    match result {
+        Ok(Ok(_)) => "ok",
+        Ok(Err(reason)) => reason.code(),
+        Err(e) => e.code(),
+    }
+}
+
+/// D6's label as the `check` span names it.
+fn coverage_code(coverage: Coverage) -> &'static str {
+    match coverage {
+        Coverage::Witnessed => "witnessed",
+        Coverage::Extrapolated => "extrapolated",
+    }
+}
+
 impl ServeSession {
     /// Serves `question` (E2), in this order, cheapest first: the question checks (non-blank,
     /// at most `max_query_bytes`: an input error, nothing sent); the per-serve cap (S's worst
@@ -256,11 +294,25 @@ impl ServeSession {
     /// still runs). [`Serving::log`] is the log's outcome, apart from it.
     pub async fn serve(&self, question: &str) -> Serving {
         let start = Instant::now();
-        let mut trace = Trace::default();
-        let result = self.serve_traced(question, &mut trace).await;
-        trace.ms.push(("total", ms(start)));
-        let log = self.write_log(question, &trace, &result).await;
-        Serving { result, trace, log }
+        let span = tracing::info_span!("serve", outcome = Empty, ms = Empty);
+        let serving = async {
+            let mut trace = Trace::default();
+            let result = self.serve_traced(question, &mut trace).await;
+            trace.ms.push(("total", ms(start)));
+            let log = self.write_log(question, &trace, &result).await;
+            Serving { result, trace, log }
+        };
+        let serving = serving.instrument(span.clone()).await;
+        let outcome = match &serving.result {
+            Ok(Served {
+                outcome: Outcome::Hit(_),
+                ..
+            }) => "hit",
+            Ok(_) => "fallback",
+            Err(_) => "error",
+        };
+        end(&span, outcome, start);
+        serving
     }
 
     fn t_model(&self) -> String {
@@ -296,8 +348,13 @@ impl ServeSession {
         };
         trace.fallback = Some(fallback.clone());
         let t = Instant::now();
-        let settled = budget.send_source_settled().await;
-        trace.ms.push(("source", ms(t)));
+        let span = tracing::info_span!("source", outcome = Empty, ms = Empty);
+        let settled = budget.send_source_settled().instrument(span.clone()).await;
+        let outcome = settled
+            .result
+            .as_ref()
+            .map_or_else(ServeError::code, |_| "ok");
+        trace.ms.push(("source", end(&span, outcome, t)));
         let role_cost = RoleCost {
             target,
             source: Some(settled.cost),
@@ -382,18 +439,31 @@ impl ServeSession {
         trace: &mut Trace,
     ) -> Result<Result<Hit, Fallback>, ServeError> {
         let t = Instant::now();
-        let (entries, q) = (Arc::clone(&self.entries), question.to_owned());
         let handle =
             tokio::runtime::Handle::try_current().map_err(|e| ServeError::Runtime(Box::new(e)))?;
-        let embedded = (handle
-            .spawn_blocking(move || score_keys(&entries, &q))
-            .await)
+        let span = tracing::info_span!(
+            "match",
+            keys = Empty,
+            entries = Empty,
+            outcome = Empty,
+            ms = Empty
+        );
+        let (entries, q) = (Arc::clone(&self.entries), question.to_owned());
+        // The scoring's blocking task runs inside `match`, under this serve's subscriber (D66:
+        // scoped, never process-global; B1).
+        let (inside, subscriber) = (span.clone(), tracing::dispatcher::get_default(Clone::clone));
+        let scoring = move || {
+            tracing::dispatcher::with_default(&subscriber, || {
+                inside.in_scope(|| score_keys(&entries, &q))
+            })
+        };
+        let embedded = (handle.spawn_blocking(scoring).await)
             .map_err(|e| ServeError::Runtime(Box::new(e)))
             .and_then(|r| r.map_err(|e| ServeError::Embed(Box::new(e))));
         let scores = match embedded {
             Ok(scores) => scores,
             Err(e) => {
-                trace.ms.push(("is1", ms(t)));
+                trace.ms.push(("is1", end(&span, e.code(), t)));
                 return Err(e);
             }
         };
@@ -404,7 +474,10 @@ impl ServeSession {
             runner_up: selection.runner_up,
             margin: selection.margin,
         });
-        trace.ms.push(("is1", ms(t)));
+        span.record("keys", scores.keys().len());
+        span.record("entries", scores.entries().len());
+        let outcome = (selection.outcome.as_ref()).map_or_else(|r| r.code(), |_| "selected");
+        trace.ms.push(("is1", end(&span, outcome, t)));
         let entry: Arc<EntryRecord> = match selection.outcome {
             Ok(entry) => Arc::clone(entry),
             Err(reason) => return Ok(Err(reason.into())),
@@ -412,8 +485,13 @@ impl ServeSession {
         trace.root = Some(entry.root.clone());
         trace.template = Some(entry.template.clone());
         let t = Instant::now();
-        let extracted = extract(budget, &entry, question).await;
-        trace.ms.push(("is2", ms(t)));
+        let span = tracing::info_span!("extract", outcome = Empty, ms = Empty);
+        let extracted = (extract(budget, &entry, question))
+            .instrument(span.clone())
+            .await;
+        trace
+            .ms
+            .push(("is2", end(&span, step_outcome(&extracted), t)));
         let values = match extracted? {
             Ok(values) => values,
             Err(reason) => return Ok(Err(reason.into())),
@@ -422,8 +500,24 @@ impl ServeSession {
             .map(|p| values.get(&p.description).cloned().unwrap_or(Value::Null));
         trace.values = Some(Value::Array(raw.collect()));
         let t = Instant::now();
-        let checked = check(&entry, question, values, self.config.max_query_bytes);
-        trace.ms.push(("checks", ms(t)));
+        let span = tracing::info_span!(
+            "check",
+            outcome = Empty,
+            coverage = Empty,
+            fast_accept = Empty,
+            ms = Empty
+        );
+        let checked =
+            span.in_scope(|| check(&entry, question, values, self.config.max_query_bytes));
+        let outcome = match &checked {
+            Ok(checked) => {
+                span.record("coverage", display(coverage_code(checked.coverage())));
+                span.record("fast_accept", checked.fast_accept());
+                "ok"
+            }
+            Err(fallback) => fallback.reason.code(),
+        };
+        trace.ms.push(("checks", end(&span, outcome, t)));
         let checked = match checked {
             Ok(checked) => checked,
             Err(fallback) => {
@@ -441,9 +535,19 @@ impl ServeSession {
         trace.accounting = Some(checked.accounting());
         trace.coverage = Some(checked.coverage());
         let t = Instant::now();
-        let run = dispatch(checked, &self.library, &self.env, &self.meter, budget).await;
-        trace.ms.push(("is3", ms(t)));
-        let Dispatched { answered, run } = match run.map_err(busy)? {
+        let span = tracing::info_span!("dispatch", outcome = Empty, fault = Empty, ms = Empty);
+        let run = (dispatch(checked, &self.library, &self.env, &self.meter, budget))
+            .instrument(span.clone())
+            .await
+            .map_err(busy);
+        let (outcome, fault) = match &run {
+            Ok(Ok(_)) => ("ok", None),
+            Ok(Err(fallback)) => (fallback.reason.code(), fallback.fault),
+            Err(e) => (e.code(), None),
+        };
+        span.record("fault", display(fault.map_or("none", FaultClass::code)));
+        trace.ms.push(("is3", end(&span, outcome, t)));
+        let Dispatched { answered, run } = match run? {
             Ok(dispatched) => dispatched,
             Err(fallback) => {
                 trace.answer_check = match fallback.reason {
@@ -458,9 +562,35 @@ impl ServeSession {
         let fast_accept = answered.checked().fast_accept();
         trace.fast_accept = Some(fast_accept);
         let t = Instant::now();
-        let served = equivalence(budget, answered).await;
+        // No span when the fast accept skips T's call (B1).
+        let span = if fast_accept {
+            Span::none()
+        } else {
+            tracing::info_span!("equivalence", outcome = Empty, verdict = Empty, ms = Empty)
+        };
+        let served = (equivalence(budget, answered))
+            .instrument(span.clone())
+            .await;
+        let verdict = match &served {
+            Ok(Ok(_)) => Some(EquivalenceVerdict::Same),
+            Ok(Err(fallback)) => match fallback.reason {
+                Reason::NotEquivalent => Some(EquivalenceVerdict::Different),
+                Reason::EquivalenceUncertain => Some(EquivalenceVerdict::Uncertain),
+                _ => None,
+            },
+            Err(_) => None,
+        };
+        if let Some(verdict) = verdict {
+            span.record("verdict", display(verdict.code()));
+        }
+        let outcome = match &served {
+            Ok(Ok(_)) => "ok",
+            Ok(Err(fallback)) => fallback.reason.code(),
+            Err(e) => e.code(),
+        };
+        let ms = end(&span, outcome, t);
         if !fast_accept {
-            trace.ms.push(("equivalence", ms(t)));
+            trace.ms.push(("equivalence", ms));
         }
         let served = match served? {
             Ok(served) => {

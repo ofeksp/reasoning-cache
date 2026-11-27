@@ -33,6 +33,7 @@ use crate::flow::busy;
 
 mod opened;
 mod record;
+mod spans;
 use crate::{
     Calibration, Call, Coverage, Hit, LogSetting, Logged, MaxServeCost, OpenError, Outcome, Reason,
     ServeEnv, ServeError, ServeLog, ServeSession, Served, SourceFallback, SourceProblem,
@@ -54,6 +55,8 @@ impl Embedder for TopicEmbedder {
     }
 
     fn embed(&self, texts: &[&str]) -> Result<Vec<Embedding>, EmbedError> {
+        // B1: an event from inside IS1's blocking task, for the span tests (`spans.rs`).
+        tracing::debug!(target: "arc_serve::tests", "TOPIC-EMBEDDED");
         (texts.iter())
             .map(|t| {
                 if t.contains("zero-norm") {
