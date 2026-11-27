@@ -321,8 +321,12 @@ tolerance (2026-11-27: keep the residual if it reopens B1) applies.
   more), each with its byte offset in the query, the slot number when it fails at a slot, and an
   excerpt of the query from that point and of the
   template's text from that point, each at most 64 bytes (cut on a char boundary) and written as
-  a JSON string so whitespace differences show (`"A  B"` vs `"A B"`). It never quotes either text
-  whole. This is how B learns of a difference between Phase 1's `input` and the query, which its
+  a JSON string so whitespace differences show (`"A  B"` vs `"A B"`). It never quotes more than
+  that of either text (a text of 64 bytes or less may appear whole; *amended in round-1 triage*:
+  the bound is the rule), and the whole problem stays within the smallest supported
+  `max_reply_bytes` as sent on (the excerpts are budgeted by their escaped size). A template that
+  B's client scan flags has its excerpt withheld; such a template is re-asked in Phase 3, not
+  failed as an attempt (D68 b's attempt path is for text that reaches the save). This is how B learns of a difference between Phase 1's `input` and the query, which its
   Phase 3 request does not show.
 - [ ] A template that matches is accepted as today: no new re-ask, the same request bytes
   downstream. Every recorded replay fixture (`crates/*/tests/fixtures/**`) still replays
@@ -339,6 +343,13 @@ tolerance (2026-11-27: keep the residual if it reopens B1) applies.
   places (more failure points than Phase 3's re-asks can show). This PR adds one line to the M5/10 spec
   (`docs/slices/M5/10-showcase.md`): the showcase seed writes its numbers in shortest form
   (`2.5`, not `2.50`; `1000`, not `1,000`) and has scalar values only.
+
+- [ ] *Added in round-1 triage (lead Codex #3, security M1):* a Stage 2 tuple joins the entry's
+  `tested` list (the fast accept's witnesses) only when the template rendered with it also gives
+  back the seed query under C2's comparison. A tuple that passed its round but does not is still
+  a passed round, but never a witness. So a text value T extracted wrongly (`difference` from a
+  `sum` seed), with a root that ignores it, can never witness the `difference` question. Test:
+  `stage2_operator_cannot_witness_a_different_question`, from build to serve.
 
 **C2 The fast accept no longer folds internal whitespace** (#223 B2). D68 e, amending D67 c.
 - [ ] Serve's fast accept holds only when the rendering equals the question exactly, after
