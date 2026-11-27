@@ -26,8 +26,9 @@ the background); lead ~255k.
 ## Next
 1. **08f2** (spec "### 08f" Split, 08f2 bullet): round the per-key scores to 4 decimals (rust
    r1 m1); `LogError` is not `Clone`/`PartialEq` while `Served` derives both (rust r1 m4):
-   choose the return shape in the brief. Cost fix in `arc-build/src/cost.rs` only
-   (`phases.rs` only after #218 merges; manager).
+   choose the return shape in the brief. Cost fix in `arc-build/src/cost.rs`; `phases.rs` is
+   free since #218 merged (manager, 2026-11-27). 09c moves arc-serve's renderer and `same_words`
+   into arc-build: if 08f2 must touch `render.rs`, tell the manager first.
 2. **08g**: G5 (two `check_store_path` calls: before any write, and after the log dir exists);
    Codex spec B4 (calibration ACLs) and M8 (S text without an answer line) from the manager.
 3. Follow-up for the manager (proposed in PR #223): macOS ACLs (inherited entries included) on
