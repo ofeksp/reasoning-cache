@@ -173,7 +173,7 @@ check "replay default: steps replay from crates/arc-cli/tests/fixtures/mvp/<step
 
 # --- replay: a full run with an explicit directory ---------------------------------------------
 reset
-sc RUSTUP_HOME=/opt/rustup -- --replay "$t/fx" --out "$t/runs/r2"
+sc RUSTUP_HOME=/opt/rustup "ANTHROPIC_API_KEY=$keysent" ARC_BUDGET_USD=100 ARC_RECORD=1 -- --replay "$t/fx" --out "$t/runs/r2"
 run="$t/runs/r2"
 check "replay run exits 0" test "$rc" = 0
 check "step order: solve, build, show, serves" test "$(calls | tr '\n' ' ')" = \
