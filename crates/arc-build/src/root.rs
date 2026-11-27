@@ -32,8 +32,8 @@ use crate::artifacts::{Analysis, Contract, Contracts, Parameter, PlannedFunction
 use crate::cost::{BuildBudget, CostCapError, MeterBusy, ServeMeter};
 use crate::error::{Phase, PhaseError};
 use crate::implement::{
-    Feedback, HostEnv, HostFault, RunError, RunFailure, Stage, answer_feedback, feedback,
-    invoke_checked, run_function,
+    Feedback, HostEnv, HostFault, RunError, RunFailure, Stage, feedback, invoke_checked,
+    root_run_feedback, run_function,
 };
 use crate::judge::{CandidateRun, Judge, Reference, Verdict};
 use crate::library::FunctionLibrary;
@@ -422,10 +422,16 @@ pub enum RootFailReason {
         /// What they break.
         violations: Vec<Violation>,
     },
-    /// The root's run failed a check (D39 c), or in Stage 1 its answer broke the answer
-    /// contract (M5/13 A2, D72 a): the feedback entries.
+    /// The root's run failed a check (D39 c): the feedback entries.
     RunFailed {
         /// What went wrong (guest text: untrusted).
+        feedback: Vec<Feedback>,
+    },
+    /// The root's run finished and passed D39 c's checks, but what it stored is refused
+    /// before J (D72 a): it stored outputs other than its one planned output (M5/13 A6; any
+    /// stage), or in Stage 1 its answer broke the answer contract (M5/13 A2).
+    OutputsRefused {
+        /// Why (guest-named outputs and values, quoted: untrusted).
         feedback: Vec<Feedback>,
     },
     /// J failed the run.
@@ -777,9 +783,10 @@ impl Root<'_> {
     /// Runs the root on `payload` with Phase 5's dispatch and checks (D44 c), then has J
     /// judge it: the failure reason, or `None` when both pass. A run whose evidence is byte
     /// for byte one J already passed in this validation passes with no J call and no
-    /// reservation (D56); only passes are kept. With `answer` (Stage 1 only: the seed values),
-    /// the root's answer must also pass serve's answer rule against that contract before J
-    /// (M5/13 A2, D72 a): a failure is [`RootFailReason::RunFailed`] naming the rule.
+    /// reservation (D56); only passes are kept. Before J (and that reuse), the run must have
+    /// stored only its planned output (M5/13 A6, every stage) and, with `answer` (Stage 1 only:
+    /// the seed values), an answer that passes serve's answer rule against that contract
+    /// (M5/13 A2): a failure is [`RootFailReason::OutputsRefused`] (D72 a).
     async fn check(
         &mut self,
         stage: RootStage,
@@ -810,9 +817,9 @@ impl Root<'_> {
             Ok(run) => run,
             Err(feedback) => return Ok(Some(RootFailReason::RunFailed { feedback })),
         };
-        if let Some(problem) = answer.and_then(|c| answer_feedback(self.function, c, &run)) {
-            let feedback = vec![problem];
-            return Ok(Some(RootFailReason::RunFailed { feedback }));
+        let feedback = root_run_feedback(self.function, answer, &run);
+        if !feedback.is_empty() {
+            return Ok(Some(RootFailReason::OutputsRefused { feedback }));
         }
         let evidence = evidence(&run);
         if evidence.as_ref().is_some_and(|e| self.passed.contains(e)) {

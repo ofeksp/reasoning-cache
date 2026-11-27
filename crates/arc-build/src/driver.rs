@@ -465,6 +465,10 @@ fn failure_text(failure: &RootFailure) -> String {
             let messages: Vec<String> = feedback.iter().map(|f| f.message.clone()).collect();
             format!("the run failed: {}", safe_list(&messages))
         }
+        RootFailReason::OutputsRefused { feedback } => {
+            let messages: Vec<String> = feedback.iter().map(|f| f.message.clone()).collect();
+            format!("the root's outputs were refused: {}", safe_list(&messages))
+        }
         RootFailReason::JudgeFailed { member, critiques } => {
             format!("judge member {member} failed it: {}", safe_list(critiques))
         }
@@ -1146,7 +1150,7 @@ fn withhold_secrets(env: &BuildEnv, failure: &mut RootFailure) {
         RootFailReason::ContractBroken { violations } => {
             scrub(&mut violations.iter_mut().map(|v| &mut v.message));
         }
-        RootFailReason::RunFailed { feedback } => {
+        RootFailReason::RunFailed { feedback } | RootFailReason::OutputsRefused { feedback } => {
             scrub(&mut feedback.iter_mut().map(|f| &mut f.message));
         }
         RootFailReason::JudgeFailed { critiques, .. } => scrub(&mut critiques.iter_mut()),

@@ -15,7 +15,7 @@ use crate::implement::Stage;
 use crate::test_support::{
     ADD_DESC, ADD_RS, ENTRY_RS, Env, FRACTION, FailOn, GOLDEN, MORNING, MULTIPLY_DESC, MULTIPLY_RS,
     PASS, QUERY, ROOT_DESC, TRANSCRIPT, analysis, body, budget, builder_with, cost_of, data,
-    env_with, estimate, extracted, fail, judge_with, phase3_reply, reask_problems, script,
+    env_with, estimate, extracted, fail, judge_with, patched, phase3_reply, reask_problems, script,
     seed_query, seed_texts, system_text, texts,
 };
 
@@ -406,8 +406,9 @@ async fn stage1_refuses_an_answer_outside_the_answer_contract() {
         let o = validate_case(&case, &[&phase3_reply()], &[PASS], cfg(3, 2), &env).await;
         let f = failed(o.result);
         assert_eq!((f.stage, f.extracted), (RootStage::Correctness, None));
+        // A distinct reason, not "the run failed" (review round 1, rust m1).
         match f.reason {
-            RootFailReason::RunFailed { feedback } => {
+            RootFailReason::OutputsRefused { feedback } => {
                 assert_eq!(feedback.len(), 1, "{feedback:?}");
                 assert_eq!(feedback[0].stage, Stage::Outputs);
                 let m = &feedback[0].message;
@@ -418,6 +419,114 @@ async fn stage1_refuses_an_answer_outside_the_answer_contract() {
         }
         assert_eq!((o.t.len(), o.j.len()), (0, 0), "{needle}");
     }
+}
+
+/// The afternoon amount, an intermediate of the seed root (12 on the seed values).
+const AFTERNOON_OUT: &str = "apples picked in the afternoon";
+
+/// The seed root, also storing [`AFTERNOON_OUT`] before the total when `when` (a Rust
+/// condition on `morning`) holds.
+fn extra_store_root(when: &str) -> String {
+    let total = r#"store("total apples picked", &number_json(total))?;"#;
+    let both = format!(
+        "if {when} {{ store(\"{AFTERNOON_OUT}\", &number_json(afternoon))?; }}\n    {total}"
+    );
+    patched(ENTRY_RS, total, &both)
+}
+
+/// An environment whose library holds `source` as the root, with `case`'s planned inputs and
+/// outputs for every function.
+fn env_for(case: &Case<'_>, source: &str) -> Env {
+    let functions = &case.analysis.plan.functions;
+    let io = |desc: &str| {
+        let f = functions.iter().find(|f| f.description == desc).unwrap();
+        (strs(&f.inputs), strs(&f.outputs))
+    };
+    let (m, a, r) = (io(MULTIPLY_DESC), io(ADD_DESC), io(ROOT_DESC));
+    let host = HostConfig::default();
+    crate::test_support::env_full(
+        &host,
+        &host,
+        Arc::new(FakeEmbedder::new(256).unwrap()),
+        &[
+            (MULTIPLY_DESC, MULTIPLY_RS, &m.0, &m.1),
+            (ADD_DESC, ADD_RS, &a.0, &a.1),
+            (ROOT_DESC, source, &r.0, &r.1),
+        ],
+    )
+}
+
+/// M5/13 A6 (D72 a; review round 1, security M1's PoC): one root source storing the afternoon
+/// amount and the total, under two plans naming either as the root's one output. Before A6,
+/// J's requests were byte-identical for both (J sees every stored output) and the plan naming
+/// the intermediate was saved with it as the served answer. Now Stage 1 refuses both before J
+/// and T, naming the output the plan does not list; no entry.
+#[tokio::test]
+async fn stage1_refuses_a_root_storing_other_outputs_than_planned() {
+    let source = extra_store_root("true");
+    for (planned, extra) in [(TOTAL, AFTERNOON_OUT), (AFTERNOON_OUT, TOTAL)] {
+        let mut case = Case {
+            golden: "36",
+            ..Case::default()
+        };
+        let plan = &mut case.analysis.plan;
+        let root_id = plan.root.clone();
+        let root = plan.functions.iter_mut().find(|f| f.id == root_id).unwrap();
+        root.outputs = vec![planned.into()];
+        let env = env_for(&case, &source);
+        let o = validate_case(&case, &[&phase3_reply()], &[PASS; 4], cfg(1, 0), &env).await;
+        let f = failed(o.result);
+        assert_eq!((f.stage, f.extracted), (RootStage::Correctness, None));
+        match f.reason {
+            RootFailReason::OutputsRefused { feedback } => {
+                assert_eq!(feedback.len(), 1, "{feedback:?}");
+                assert_eq!(feedback[0].stage, Stage::Outputs);
+                let m = &feedback[0].message;
+                assert!(m.contains(extra), "{planned}: {m}");
+                assert!(m.contains("exactly one output"), "{planned}: {m}");
+            }
+            other => panic!("{planned}: expected refused outputs, got {other:?}"),
+        }
+        assert_eq!((o.t.len(), o.j.len()), (0, 0), "{planned}");
+    }
+}
+
+/// M5/13 A6: a Stage 2 round whose run stores another output than the planned one fails
+/// before J (here the root stores the afternoon amount only off the seed values, so Stage 1
+/// passes and the first round, with 30 apples, fails).
+#[tokio::test]
+async fn stage2_round_fails_when_the_root_stores_other_outputs() {
+    let case = Case::default();
+    let env = env_for(&case, &extra_store_root("morning != 24.0"));
+    let t = extracted(30, 0.5);
+    let o = validate_case(&case, &[&t], &[PASS; 4], cfg(2, 0), &env).await;
+    let f = failed(o.result);
+    assert_eq!(f.stage, RootStage::Extraction { round: 0 });
+    assert!(f.extracted.is_some());
+    match f.reason {
+        RootFailReason::OutputsRefused { feedback } => {
+            assert_eq!(feedback.len(), 1, "{feedback:?}");
+            assert!(feedback[0].message.contains(AFTERNOON_OUT), "{feedback:?}");
+        }
+        other => panic!("expected refused outputs, got {other:?}"),
+    }
+    // Stage 1's one J call; the failing round reaches neither J nor a second round.
+    assert_eq!((o.t.len(), o.j.len()), (1, 1));
+}
+
+/// M5/13 A2 (review round 1, tests M1): "Stage 2 is unchanged": the answer-contract check runs
+/// on the seed values only (Stage 2 checks the stored outputs, A6, not the contract). A Stage 2
+/// round whose answer (100 + 50 = 150) is above the answer contract's max (100) but which J
+/// passes still passes validation, as before 13a.
+#[tokio::test]
+async fn stage2_does_not_check_the_answer_contract() {
+    let env = env();
+    let mut case = Case::default();
+    case.analysis.contracts.answer.max = Some(100.into());
+    let t = extracted(100, 0.5);
+    let o = validate_case(&case, &[&t], &[PASS; 2], cfg(1, 0), &env).await;
+    passed(o.result);
+    assert_eq!((o.t.len(), o.j.len()), (1, 2));
 }
 
 #[tokio::test]

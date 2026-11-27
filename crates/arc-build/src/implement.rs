@@ -542,8 +542,13 @@ impl Builder {
     /// candidates until one builds, passes the narration check, runs, writes its planned
     /// outputs with narration of its own and is passed by `judge`, at most
     /// [`BuilderConfig::max_function_iterations`] candidates; that one is registered in
-    /// `library` under its planned description. `transcript` is S's visible solution (D20).
-    /// Before any B call: `judge` must share this builder's budget, the planned description
+    /// `library` under its planned description. The root's run must also store nothing but
+    /// its one planned output, and that answer must pass serve's answer rule against Phase 3's
+    /// answer contract, before J sees it ([`root_run_feedback`]; M5/13 A6, A1, D72 a).
+    /// `transcript` is S's visible solution (D20).
+    /// Before any B call: `analysis` must pass the parameter, plan and contracts checks
+    /// ([`validate::contracts`], so the answer contract is one a candidate can fit; D72 a),
+    /// `judge` must share this builder's budget, the planned description
     /// must not be registered yet, every planned callee must resolve exactly, the registry's
     /// threshold must be the executor's, and for the root, J's reference (Phase 1's expected
     /// output, D41 d) must pass the judge's caps.
@@ -615,16 +620,7 @@ impl Builder {
             let checks = Checks(env, library.registry(), cfg, self.budget());
             let outcome = (target.try_candidate(&reply, &checks).await)
                 .map_err(|e| this.fixed_payload(run_error(function(), e, iteration)))?;
-            // A1 (D72 a): a root whose answer serve would refuse is fed back, never judged.
-            let contract = &target.analysis.contracts.answer;
-            let outcome = outcome.and_then(|(built, run)| {
-                let problem =
-                    (target.root).then(|| answer_feedback(target.function, contract, &run));
-                match problem.flatten() {
-                    Some(problem) => Err(vec![problem]),
-                    None => Ok((built, run)),
-                }
-            });
+            let outcome = outcome.and_then(|accepted| target.judgeable(accepted));
             let found = match outcome {
                 Ok((built, run)) => {
                     let verdict = (judge.judge(&run, &reference).await)
@@ -711,6 +707,22 @@ impl Builder {
 }
 
 impl Target<'_> {
+    /// A6 and A1 (D72 a): a root run that stored other outputs than its planned one, or whose
+    /// answer serve would refuse, is fed back ([`root_run_feedback`]), never judged; a
+    /// helper's run goes to J as before.
+    fn judgeable(&self, (built, run): Accepted) -> Result<Accepted, Vec<Feedback>> {
+        let problems = if self.root {
+            root_run_feedback(self.function, Some(&self.analysis.contracts.answer), &run)
+        } else {
+            Vec::new()
+        };
+        if problems.is_empty() {
+            Ok((built, run))
+        } else {
+            Err(problems)
+        }
+    }
+
     /// The candidate J passed (D41 e, D60 d A2): its component published at acceptance only,
     /// never replacing, then registered and, if this call created it, recorded for reuse (A3:
     /// only components this environment created; a library hit's component may live elsewhere).
@@ -1112,6 +1124,68 @@ pub(crate) fn answer_feedback(
         validate::quote(&answer.to_string()),
     );
     Some(feedback(Stage::Outputs, m))
+}
+
+/// Most extra output names [`other_outputs_feedback`] lists; the rest are counted.
+const MAX_LISTED_OUTPUTS: usize = 4;
+
+/// The root's stored outputs (§2.2.1 Phase 5 and both root validation stages; M5/13 A6,
+/// D72 a): a judged root run must store exactly its planned outputs (one, after A3), since J
+/// judges every stored output while serve returns only the planned one, so an intermediate
+/// stored under the planned name and the answer under another would pass J and serve the
+/// intermediate. `None` when `run` stored nothing else ([`invoke_checked`] already refuses a
+/// missing planned output); else one [`Stage::Outputs`] entry with the count of the other
+/// outputs and up to [`MAX_LISTED_OUTPUTS`] of their names (quoted, cut and escaped by
+/// [`validate::quote`]), the host's text first.
+pub(crate) fn other_outputs_feedback(
+    function: &PlannedFunction,
+    run: &CandidateRun,
+) -> Option<Feedback> {
+    let stored = run.outputs.as_object()?;
+    let other: Vec<&String> = (stored.keys())
+        .filter(|k| !function.outputs.contains(k))
+        .collect();
+    if other.is_empty() {
+        return None;
+    }
+    let planned: Vec<String> = function
+        .outputs
+        .iter()
+        .map(|o| validate::quote(o))
+        .collect();
+    let mut names: Vec<String> = (other.iter().take(MAX_LISTED_OUTPUTS))
+        .map(|o| validate::quote(o))
+        .collect();
+    if other.len() > MAX_LISTED_OUTPUTS {
+        names.push(format!("and {} more", other.len() - MAX_LISTED_OUTPUTS));
+    }
+    let m = format!(
+        "the root stored {} {} besides its planned output {}: the root stores exactly one \
+         output, the final answer, and nothing else; the others are {}",
+        other.len(),
+        if other.len() == 1 {
+            "output"
+        } else {
+            "outputs"
+        },
+        planned.join(", "),
+        names.join(", "),
+    );
+    Some(feedback(Stage::Outputs, m))
+}
+
+/// What a judged root run stored, refused before J (D72 a): other outputs than the planned
+/// one ([`other_outputs_feedback`], A6), then, with the answer `contract` (Phase 5 and root
+/// validation's Stage 1: the seed values), an answer serve would refuse ([`answer_feedback`],
+/// A1/A2). Empty when J may judge the run.
+pub(crate) fn root_run_feedback(
+    function: &PlannedFunction,
+    contract: Option<&Contract>,
+    run: &CandidateRun,
+) -> Vec<Feedback> {
+    let other = other_outputs_feedback(function, run);
+    let answer = contract.and_then(|c| answer_feedback(function, c, run));
+    other.into_iter().chain(answer).collect()
 }
 
 /// Why a run of [`invoke_checked`] has no checked result, before any classification: the

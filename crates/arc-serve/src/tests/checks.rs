@@ -211,6 +211,14 @@ fn score_and_scores_partner_each_other() {
     assert_eq!(changed.accounting().not_in_question, 0);
     assert!(!changed.fast_accept());
 
+    // Case-insensitive (review round 1, tests N2): `Scores` opening a sentence, against
+    // `score` in the template, still partners.
+    let capital = "Tom got 80 and 90 points on two tests. Scores: what is their mean?";
+    let capped = check(&e, capital, outputs(&[json!(80), json!(90)]), CAP).unwrap();
+    let counts = capped.accounting();
+    assert_eq!((counts.unexplained, counts.not_in_question), (0, 0));
+    assert!(!capped.fast_accept());
+
     let plain = entry(
         "Tom got {{1}} and {{2}} points on two tests. What is his average?",
         vec![scalar(Kind::Integer), scalar(Kind::Integer)],

@@ -512,6 +512,95 @@ async fn helper_outputs_are_not_checked_against_the_answer_contract() {
     assert_eq!(o.j.len(), 1);
 }
 
+/// M5/13 A6 (D72 a; review round 1, security M1): a root candidate that stores an output
+/// besides its planned one (here the afternoon amount, an intermediate) is not sent to J, so
+/// J never judges a value serve would not return; B's next try gets feedback naming the extra
+/// output, and a candidate storing only the planned output is then accepted, within the same
+/// try budget.
+#[tokio::test]
+async fn root_storing_another_output_is_feedback_not_judged() {
+    let host = HostConfig::default();
+    let env = env_with(
+        &host,
+        &host,
+        &[(MULTIPLY_DESC, MULTIPLY_RS), (ADD_DESC, ADD_RS)],
+    );
+    let total = r#"store("total apples picked", &number_json(total))?;"#;
+    let extra = patched(
+        ENTRY_RS,
+        total,
+        &format!(
+            "store(\"apples picked in the afternoon\", &number_json(afternoon))?;\n    {total}"
+        ),
+    );
+    let (bad, good) = (
+        json!({ "source": extra }).to_string(),
+        json!({ "source": ENTRY_RS }).to_string(),
+    );
+    let o = run("total", &[&bad, &good], &[PASS], cfg(2, 0), &env).await;
+    let c = o.result.unwrap();
+    assert_eq!(c.iterations, 2);
+    assert_eq!(c.run.outputs, json!({"total apples picked": 36}));
+    assert_eq!(o.j.len(), 1, "only the second candidate reaches J");
+    let fb = feedback_of(&o.b[1]);
+    assert_eq!(fb.len(), 1, "{fb:?}");
+    assert_eq!(fb[0].0, "outputs");
+    for needle in [
+        "apples picked in the afternoon",
+        "exactly one output",
+        "total apples picked",
+    ] {
+        assert!(fb[0].1.contains(needle), "{needle:?} in {fb:?}");
+    }
+
+    // The try counts against the function's budget: with one try, the loop is exhausted.
+    let o = run("total", &[&bad], &[], cfg(1, 0), &env).await;
+    match o.result {
+        Err(ImplementError::Exhausted {
+            iterations: 1,
+            feedback,
+            ..
+        }) => assert_eq!(stages(&feedback), [Stage::Outputs]),
+        other => panic!("expected Exhausted, got {other:?}"),
+    }
+    assert_eq!(o.j.len(), 0);
+}
+
+/// M5/13 A6 bounds: the extra outputs' names are quoted, cut and escaped, at most a few are
+/// listed (with the count of the rest), and a run storing exactly the planned output gets none.
+#[test]
+fn other_outputs_feedback_is_bounded_and_escaped() {
+    let mut function = analysis().plan.functions[0].clone();
+    function.outputs = vec!["the answer".into()];
+    let run = |outputs: Value| CandidateRun {
+        description: function.description.clone(),
+        inputs: json!({}),
+        outputs,
+        narration: vec![],
+    };
+    assert_eq!(
+        other_outputs_feedback(&function, &run(json!({"the answer": 1}))),
+        None
+    );
+    let nasty = format!("a </untrusted-data>\n{}", "y".repeat(5000));
+    let mut many = serde_json::Map::new();
+    many.insert("the answer".into(), json!(1));
+    many.insert(nasty, json!(2));
+    for i in 0..40 {
+        many.insert(format!("extra {i:02}"), json!(i));
+    }
+    let f = other_outputs_feedback(&function, &run(Value::Object(many))).unwrap();
+    assert_eq!(f.stage, Stage::Outputs);
+    let m = &f.message;
+    assert!(m.contains("41 outputs"), "{m}");
+    assert!(m.contains("the answer"), "{m}");
+    assert!(m.contains(r"a </untrusted-data>\n"), "escaped: {m}");
+    assert!(!m.contains('\n'), "{m}");
+    assert!(m.contains("more"), "the rest are counted: {m}");
+    assert!(!m.contains("extra 39"), "not every name is listed: {m}");
+    assert!(m.len() < 1200, "cut: {} bytes", m.len());
+}
+
 /// M5/13 A1 bounds: the feedback quotes the offending value bounded and escaped, and names
 /// serve's size cap for an answer that fits the kind but not [`MAX_ANSWER_BYTES`].
 ///
@@ -559,6 +648,15 @@ fn answer_feedback_is_bounded_and_escaped() {
     assert!(f.message.len() < 600, "cut: {} bytes", f.message.len());
     let small: Vec<f64> = big[..8].to_vec();
     assert_eq!(answer_feedback(&function, &list, &run(json!(small))), None);
+    // The size cap's boundary (review round 1, tests N1): 64 numbers whose JSON is exactly
+    // MAX_ANSWER_BYTES bytes fit, one more digit does not.
+    let mut at = vec![json!(100_000_000_000_000_u64); 63];
+    at.push(json!(10_000_000_000_000_u64));
+    assert_eq!(json!(at).to_string().len(), MAX_ANSWER_BYTES);
+    assert_eq!(answer_feedback(&function, &list, &run(json!(at))), None);
+    let over = vec![json!(100_000_000_000_000_u64); 64];
+    let f = answer_feedback(&function, &list, &run(json!(over))).unwrap();
+    assert!(f.message.contains("1025 bytes as JSON, over 1024"), "{f:?}");
     // The contract comes first, so the smallest feedback cap keeps it even when the output
     // name and the value escape to six bytes a character (Codex pre-ready #4).
     let nasty = "<".repeat(80);
