@@ -9,6 +9,8 @@
 //! decimal places, 2.5 one), so a seed that writes a number otherwise cannot match (D68 d).
 
 use crate::artifacts::Parameter;
+use crate::phases::LONE_PROBLEM_BYTES;
+use crate::prompts::sent_text_len;
 use crate::render::{RenderTooLarge, render, render_value, same_text};
 use arc_core::Value;
 
@@ -19,6 +21,12 @@ const MAX_POINTS: usize = 3;
 
 /// Longest excerpt of the query or the template in a failure point, in bytes.
 const EXCERPT_BYTES: usize = 64;
+
+/// What [`describe`] writes for an excerpt of an empty text.
+const AT_END: &str = "nothing (its end)";
+
+/// What [`describe`] writes for a withheld template excerpt (D68 b).
+const WITHHELD: &str = "text not quoted here (it may hold a secret)";
 
 /// One piece of the (trimmed) template.
 #[derive(Debug, Clone, Copy)]
@@ -42,15 +50,21 @@ pub(super) fn check(
     quote_template: bool,
     problems: &mut Capped,
 ) {
-    let owned: Vec<Value> = params.iter().map(|p| p.value.clone()).collect();
-    let rendered = render(template, &owned, max_bytes);
+    // Borrowed: the seed values are never copied (Codex r1 M2).
+    let values: Vec<&Value> = params.iter().map(|p| &p.value).collect();
+    let rendered = render(template, &values, max_bytes);
     if rendered.as_ref().is_ok_and(|r| same_text(&r.text, query)) {
         return;
     }
-    let values: Vec<&Value> = owned.iter().collect();
     let t = template.trim();
     let pieces = pieces(t, values.len());
-    let problem = mismatch(t, &pieces, &values, query, quote_template).unwrap_or_else(|| {
+    let walked = Walked {
+        t,
+        pieces: &pieces,
+        values: &values,
+        max_bytes,
+    };
+    let problem = mismatch(&walked, query, quote_template).unwrap_or_else(|| {
         // The trimmed texts agree, so the rendering differs only in its length: serve would
         // refuse it as over cap (or, defensively, any other difference).
         match rendered {
@@ -102,63 +116,105 @@ struct Failure {
     slot: Option<usize>,
 }
 
-/// The seed-match problem, if the template `t` (trimmed, cut into `pieces`) filled with
-/// `values` does not give back `query`. One pass over both texts: a failure resumes at the
-/// first occurrence of the template's next non-empty literal piece at or after the failure
-/// point, so the reported points only move forward. `quote_template: false` withholds the
-/// template's excerpts (it may hold a secret, D68 b).
-fn mismatch(
-    t: &str,
-    pieces: &[Piece],
-    values: &[&Value],
-    query: &str,
-    quote_template: bool,
-) -> Option<String> {
+/// The template being walked: `t` (trimmed) cut into `pieces`, its seed `values`, and the cap
+/// an edge slot's rendering is built under.
+struct Walked<'a> {
+    t: &'a str,
+    pieces: &'a [Piece],
+    values: &'a [&'a Value],
+    max_bytes: usize,
+}
+
+/// The seed-match problem, if the walked template does not give back `query`. One pass over
+/// both texts: a failure resumes at the first occurrence of the template's next non-empty
+/// literal piece at or after the failure point, so the reported points only move forward.
+/// `quote_template: false` withholds the template's excerpts (it may hold a secret, D68 b).
+fn mismatch(w: &Walked<'_>, query: &str, quote_template: bool) -> Option<String> {
     let lead = query.len() - query.trim_start().len();
     let q = query.trim();
     let mut at = Cursor::default();
-    let mut points = Vec::new();
+    let mut failures = Vec::new();
     let mut more = false;
-    while let Some(failure) = walk(t, pieces, values, q, &mut at) {
-        if points.len() == MAX_POINTS {
+    while let Some(failure) = walk(w, q, &mut at) {
+        if failures.len() == MAX_POINTS {
             more = true;
             break;
         }
-        points.push(describe(&failure, lead, q, t, quote_template));
         // Resume at the next non-empty literal piece's first occurrence from the failure
         // point (never before it, so an earlier copy of that piece is not re-matched).
-        let next = pieces.get(at.piece + 1..).and_then(|rest| {
+        let next = w.pieces.get(at.piece + 1..).and_then(|rest| {
             rest.iter().enumerate().find_map(|(j, p)| match *p {
                 Piece::Text { start, end } if end > start => {
-                    Some((at.piece + 1 + j, &t[start..end]))
+                    Some((at.piece + 1 + j, &w.t[start..end]))
                 }
                 _ => None,
             })
         });
-        let Some((j, text)) = next else { break };
         let from = failure.query_at;
+        failures.push(failure);
+        let Some((j, text)) = next else { break };
         let Some(off) = q[from..].find(text) else {
             break;
         };
         (at.pos, at.piece) = (from + off, j);
     }
-    if points.is_empty() {
+    if failures.is_empty() {
         return None;
     }
-    let more = if more {
-        "; and more differences follow"
-    } else {
-        ""
+    let points = Points {
+        failures: &failures,
+        more,
+        lead,
+        q,
+        t: w.t,
+        quote_template,
     };
-    Some(format!(
-        "the template filled with its parameter values does not give back the query (the \
-         user's question exactly as asked, which may differ from the input you were given): \
-         {}{more}. Write the template as that query with each value replaced by its slot, \
-         keeping every other character, whitespace included. Each value must appear in the \
-         query exactly as it renders: text as is, a list as compact JSON, a number in its \
-         shortest form (2.5, not 2.50; 1000, not 1,000)",
-        points.join("; ")
-    ))
+    // The excerpts are budgeted by their size as sent (D57 c: JSON-escaped, `<` as six bytes),
+    // so the problem fits the smallest `max_reply_bytes` and a re-ask never replaces it with
+    // a count (Codex r1 M5): the frame is the problem with every excerpt empty, and the
+    // excerpts share the room left.
+    let frame = sent_text_len(&points.problem(0));
+    let room = LONE_PROBLEM_BYTES.saturating_sub(frame);
+    Some(points.problem(room / points.excerpts()))
+}
+
+/// The failure points of one problem, ready to write.
+struct Points<'a> {
+    failures: &'a [Failure],
+    more: bool,
+    /// The raw query's leading whitespace (offsets are reported in the raw query).
+    lead: usize,
+    q: &'a str,
+    t: &'a str,
+    quote_template: bool,
+}
+
+impl Points<'_> {
+    /// How many excerpts the problem quotes (at least one per failure point).
+    fn excerpts(&self) -> usize {
+        self.failures.len() * (1 + usize::from(self.quote_template))
+    }
+
+    /// The problem, every excerpt at most `budget` bytes as sent.
+    fn problem(&self, budget: usize) -> String {
+        let points: Vec<String> = (self.failures.iter())
+            .map(|f| describe(f, self, budget))
+            .collect();
+        let more = if self.more {
+            "; and more differences follow"
+        } else {
+            ""
+        };
+        format!(
+            "the template filled with its parameter values does not give back the query (the \
+             user's question exactly as asked, which may differ from the input you were given): \
+             {}{more}. Write the template as that query with each value replaced by its slot, \
+             keeping every other character, whitespace included. Each value must appear in the \
+             query exactly as it renders: text as is, a list as compact JSON, a number in its \
+             shortest form (2.5, not 2.50; 1000, not 1,000)",
+            points.join("; ")
+        )
+    }
 }
 
 /// Where the walk stands. Every field only moves forward, so the walk is one pass over the
@@ -171,21 +227,22 @@ struct Cursor {
     piece: usize,
 }
 
-/// Walks `pieces` from `at` until a piece fails (its failure) or both texts end (`None`). On
-/// a failure `at.piece` and `at.pos` are the failing piece and where it started in the query.
-fn walk(t: &str, pieces: &[Piece], values: &[&Value], q: &str, at: &mut Cursor) -> Option<Failure> {
+/// Walks the pieces from `at` until a piece fails (its failure) or both texts end (`None`).
+/// On a failure `at.piece` and `at.pos` are the failing piece and where it started in the
+/// query.
+fn walk(w: &Walked<'_>, q: &str, at: &mut Cursor) -> Option<Failure> {
     loop {
         let rest = &q[at.pos..];
-        match pieces.get(at.piece) {
+        match w.pieces.get(at.piece) {
             None => {
                 return (!rest.is_empty()).then_some(Failure {
                     query_at: at.pos,
-                    template_at: t.len(),
+                    template_at: w.t.len(),
                     slot: None,
                 });
             }
             Some(&Piece::Text { start, end }) => {
-                let text = &t[start..end];
+                let text = &w.t[start..end];
                 if !rest.starts_with(text) {
                     let same = common_prefix(text, rest);
                     return Some(Failure {
@@ -197,12 +254,7 @@ fn walk(t: &str, pieces: &[Piece], values: &[&Value], q: &str, at: &mut Cursor) 
                 at.pos += text.len();
             }
             Some(&Piece::Slot { k, start }) => {
-                // A rendering longer than the rest of the query cannot match.
-                let end = render_value(values[k - 1], rest.len())
-                    .ok()
-                    .filter(|text| rest.starts_with(text.as_str()))
-                    .map(|text| at.pos + text.len());
-                let Some(end) = end else {
+                let Some(end) = slot_end(w, at, rest, k) else {
                     return Some(Failure {
                         query_at: at.pos,
                         template_at: start,
@@ -216,6 +268,27 @@ fn walk(t: &str, pieces: &[Piece], values: &[&Value], q: &str, at: &mut Cursor) 
     }
 }
 
+/// Where slot `k` (the piece at `at`) ends in the query, if its rendering starts `rest`. A
+/// slot at an edge of the rendering loses its value's whitespace at that edge, as
+/// [`same_text`] trims the whole rendering (Codex r1 M4): at the start when nothing was
+/// rendered before it, at the end when only empty literal pieces follow it. Elsewhere a
+/// rendering longer than the rest of the query cannot match and is not built in full.
+fn slot_end(w: &Walked<'_>, at: &Cursor, rest: &str, k: usize) -> Option<usize> {
+    let first = at.pos == 0;
+    let last = (w.pieces.get(at.piece + 1..).unwrap_or_default())
+        .iter()
+        .all(|p| matches!(*p, Piece::Text { start, end } if start == end));
+    let cap = if first || last {
+        w.max_bytes
+    } else {
+        rest.len()
+    };
+    let text = render_value(w.values[k - 1], cap).ok()?;
+    let text = if first { text.trim_start() } else { &text };
+    let text = if last { text.trim_end() } else { text };
+    rest.starts_with(text).then(|| at.pos + text.len())
+}
+
 /// The byte length of the longest common prefix of `a` and `b`, on a char boundary.
 fn common_prefix(a: &str, b: &str) -> usize {
     a.char_indices()
@@ -224,34 +297,40 @@ fn common_prefix(a: &str, b: &str) -> usize {
         .map_or_else(|| a.len().min(b.len()), |((at, _), _)| at)
 }
 
-/// One failure point: its byte offset in the raw query, its slot, and capped excerpts of both
-/// texts from there.
-/// `quote_template: false` withholds the template's excerpt (D68 b).
-fn describe(f: &Failure, lead: usize, q: &str, t: &str, quote_template: bool) -> String {
+/// One failure point: its byte offset in the raw query, its slot, and excerpts of both texts
+/// from there, each at most `budget` bytes as sent; a withheld template excerpt (D68 b) says
+/// so instead.
+fn describe(f: &Failure, p: &Points<'_>, budget: usize) -> String {
     let slot = f.slot.map_or_default(|k| format!(" (slot {{{{{k}}}}})"));
-    let template = if quote_template {
-        excerpt(&t[f.template_at..])
+    let template = if p.quote_template {
+        excerpt(&p.t[f.template_at..], budget)
     } else {
-        "text not quoted here (it may hold a secret)".to_owned()
+        WITHHELD.to_owned()
     };
     format!(
         "at query byte {}{slot}, the query has {} where the template has {template}",
-        lead + f.query_at,
-        excerpt(&q[f.query_at..]),
+        p.lead + f.query_at,
+        excerpt(&p.q[f.query_at..], budget),
     )
 }
 
-/// The first [`EXCERPT_BYTES`] bytes of `s` (cut on a char boundary) as a JSON string, so
-/// whitespace shows; `…` after it when cut, `nothing (its end)` when empty.
-fn excerpt(s: &str) -> String {
+/// The longest prefix of `s` of at most [`EXCERPT_BYTES`] bytes, cut on a char boundary, whose
+/// JSON string takes at most `budget` bytes as sent ([`sent_text_len`]), written as that JSON
+/// string so whitespace shows; `…` after it when cut, [`AT_END`] when `s` is empty.
+fn excerpt(s: &str, budget: usize) -> String {
     if s.is_empty() {
-        return "nothing (its end)".to_owned();
+        return AT_END.to_owned();
     }
-    let mut cut = s.len().min(EXCERPT_BYTES);
-    while !s.is_char_boundary(cut) {
-        cut -= 1;
+    let json = |cut: usize| serde_json::to_string(&s[..cut]).unwrap_or_default();
+    let mut cut = 0;
+    for (at, c) in s.char_indices() {
+        let end = at + c.len_utf8();
+        if end > EXCERPT_BYTES || sent_text_len(&json(end)) > budget {
+            break;
+        }
+        cut = end;
     }
-    let quoted = serde_json::to_string(&s[..cut]).unwrap_or_default();
+    let quoted = json(cut);
     if cut < s.len() {
         format!("{quoted}…")
     } else {

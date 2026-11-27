@@ -181,23 +181,28 @@ pub fn parameters_for(p: &Parameters, input: &str, cfg: &BuilderConfig) -> Vec<S
 /// Phase 3 on the seed (D68 d): [`parameters_for`], plus the seed match: the template filled
 /// with its own values must give back `query`, the raw query the entry is registered under,
 /// every value written exactly as serve renders it. The problem is a template problem, capped
-/// like the others (D57 e), checked only once the template has no other problem. Phase 3 and
-/// root validation's input check apply it; Phases 4 and 5 (which run only after Phase 3
-/// accepted the template) and the loader's [`parameters`] do not.
+/// like the others (D57 e), checked only once the template has no other problem; its template
+/// excerpts are withheld when `secret` flags the template (D68 b). Phase 3 and root
+/// validation's input check apply it, both with B's client's scan; Phases 4 and 5 (which run
+/// only after Phase 3 accepted the template) and the loader's [`parameters`] do not.
 pub fn parameters_seeded(
     p: &Parameters,
     input: &str,
     query: &str,
     cfg: &BuilderConfig,
+    secret: &dyn Fn(&str) -> bool,
 ) -> Vec<String> {
-    parameters_checked(p, input, Some(query), cfg)
+    parameters_checked(p, input, Some((query, secret)), cfg)
 }
 
-/// [`parameters_for`], with the seed match when `query` is given.
+/// A secret scan over a text (D68 b).
+type Scan<'a> = &'a dyn Fn(&str) -> bool;
+
+/// [`parameters_for`], with the seed match when `seeded` gives the query and the scan.
 fn parameters_checked(
     p: &Parameters,
     input: &str,
-    query: Option<&str>,
+    seeded: Option<(&str, Scan<'_>)>,
     cfg: &BuilderConfig,
 ) -> Vec<String> {
     let mut problems = parameters_with(p, cfg, true);
@@ -211,24 +216,18 @@ fn parameters_checked(
     }
     // Only a template with no other problem is matched: a missing or malformed slot never
     // gives the query back, and one problem at a time keeps the re-ask readable.
-    if let Some(query) = query.filter(|_| problems.is_empty()) {
-        problems = seed_match(p, query, cfg.max_query_bytes);
+    if let Some((query, secret)) = seeded.filter(|_| problems.is_empty()) {
+        problems = seed_match(p, query, cfg.max_query_bytes, secret);
     }
     problems
 }
 
 /// The seed match alone (D68 d): the mismatch problem of [`parameters_seeded`], if any, capped
 /// (D57 e); an empty list means the template, rendered as serve renders it under
-/// `max_query_bytes`, gives back `query` (D68 e's comparison).
-/// A template holding a secret marker ([`arc_llm::has_secret_marker`]) is not quoted.
-pub fn seed_match(p: &Parameters, query: &str, max_query_bytes: usize) -> Vec<String> {
-    seed_match_scanned(p, query, max_query_bytes, &arc_llm::has_secret_marker)
-}
-
-/// [`seed_match`], where the template's excerpts are withheld when `secret` flags the
-/// template (D68 b: a text that may hold a secret is never echoed into a problem or an
-/// error). Phase 3 runs it last, on a reply with no other problem, with B's client's scan.
-pub fn seed_match_scanned(
+/// `max_query_bytes`, gives back `query` (D68 e's comparison). The template's excerpts are
+/// withheld when `secret` flags the template (D68 b: a text that may hold a secret is never
+/// echoed into a problem or an error).
+pub(crate) fn seed_match(
     p: &Parameters,
     query: &str,
     max_query_bytes: usize,
@@ -245,6 +244,15 @@ pub fn seed_match_scanned(
         &mut problems,
     );
     problems.finish()
+}
+
+/// Whether `scan` flags `text` in any of D68 b's forms: as it stands, as a JSON string (a key
+/// written with escapes in plain prose), or, when it holds a backslash, with its backslashes
+/// left out (a key with a backslash inside). A JSON encoding failure counts as a hit.
+pub(crate) fn flagged_in_any_form(scan: &dyn Fn(&str) -> bool, text: &str) -> bool {
+    scan(text)
+        || serde_json::to_string(text).map_or(true, |json| scan(&json))
+        || (text.contains('\\') && scan(&text.replace('\\', "")))
 }
 
 /// A well-formed slot body (D57 e) at the start of the text after a `{{`.

@@ -24,8 +24,11 @@ fn seeded(template: &str, values: &[Value], query: &str) -> Vec<String> {
         template: template.into(),
         parameters,
     };
-    parameters_seeded(&p, query, query, &BuilderConfig::default())
+    parameters_seeded(&p, query, query, &BuilderConfig::default(), &MARKERS)
 }
+
+/// The marker scan, as a scan argument.
+const MARKERS: fn(&str) -> bool = arc_llm::has_secret_marker;
 
 const MISMATCH: &str = "does not give back the query";
 
@@ -182,7 +185,7 @@ fn a_rendering_longer_than_the_query_is_a_problem_not_a_panic() {
             valid_range: String::new(),
         }],
     };
-    let problems = parameters_seeded(&p, "Say y", "Say y", &cfg);
+    let problems = parameters_seeded(&p, "Say y", "Say y", &cfg, &MARKERS);
     assert!(
         problems.iter().any(|p| p.contains(MISMATCH)),
         "{problems:?}"
@@ -256,9 +259,9 @@ fn a_template_holding_a_secret_marker_is_not_quoted() {
         }],
     };
     let q = "Ann has 3 apples. How many?";
-    let quoted = seed_match_scanned(&params, q, 4096, &|_| false).join(" ");
+    let quoted = seed_match(&params, q, 4096, &|_| false).join(" ");
     assert!(quoted.contains("KEY"), "{quoted}");
-    let withheld = seed_match_scanned(&params, q, 4096, &|t| t.contains("KEY")).join(" ");
+    let withheld = seed_match(&params, q, 4096, &|t| t.contains("KEY")).join(" ");
     assert!(
         !withheld.contains("KEY") && withheld.contains("not quoted"),
         "{withheld}"
@@ -289,7 +292,14 @@ fn the_unseeded_rules_do_not_apply_it() {
         Vec::<String>::new()
     );
     assert_eq!(
-        parameters_seeded(&p, "What is the sum of 5?", "What is the sum of 5?", &cfg).len(),
+        parameters_seeded(
+            &p,
+            "What is the sum of 5?",
+            "What is the sum of 5?",
+            &cfg,
+            &MARKERS
+        )
+        .len(),
         1
     );
 }
@@ -321,12 +331,106 @@ fn seed_and_serve_agree_at_render_cap() {
         }],
     };
     assert_eq!(
-        parameters_seeded(&p("   Add {{1}}"), "Add 5", "Add 5", &cfg),
+        parameters_seeded(&p("   Add {{1}}"), "Add 5", "Add 5", &cfg, &MARKERS),
         Vec::<String>::new()
     );
-    let problems = parameters_seeded(&p("    Add {{1}}"), "Add 5", "Add 5", &cfg);
+    let problems = parameters_seeded(&p("    Add {{1}}"), "Add 5", "Add 5", &cfg, &MARKERS);
     assert!(
         problems.len() == 1 && problems[0].contains("cap of 8 bytes"),
         "{problems:?}"
     );
+}
+
+/// Reviewer tests m2 (09c r1): an excerpt whose 64th byte falls inside a character is cut back
+/// to the previous boundary (63 bytes here, `"pears "` and 19 three-byte characters), never
+/// past it.
+#[test]
+fn excerpt_cuts_back_inside_a_multibyte_char() {
+    let tail = "日".repeat(30);
+    let q = format!("Ann has 3 pears {tail}");
+    let p = refused("Ann has {{1}} apples", &[json!(3)], &q);
+    let want = format!("the query has \"pears {}\"…", "日".repeat(19));
+    assert!(p.contains(&want), "{p}");
+}
+
+/// Reviewer tests m2 (09c r1): only a cut excerpt carries the `…` mark.
+#[test]
+fn only_a_cut_excerpt_is_marked() {
+    let p = refused("Ann has {{1}} apples", &[json!(3)], "Ann has 3 pears");
+    assert!(
+        p.contains("the query has \"pears\" where") && !p.contains('…'),
+        "{p}"
+    );
+}
+
+/// Reviewer tests m3 (09c r1): the walk resumes only at a non-empty literal piece; the empty
+/// piece after a final slot is not a resume point, so one difference is reported once.
+#[test]
+fn resume_skips_the_empty_piece_after_a_final_slot() {
+    let p = refused("Add {{1}} to {{2}}", &[json!(5), json!(3)], "Add 5 plus 3");
+    assert_eq!(p.matches("byte ").count(), 1, "{p}");
+    assert!(p.contains("byte 6") && !p.contains("its end"), "{p}");
+}
+
+/// Reviewer tests m4 (09c r1): a `{{` that starts no slot is text, both in the rendering and
+/// in the walk that places the failure points.
+#[test]
+fn stray_braces_are_text_in_the_seed_match() {
+    let one = Parameter {
+        description: "n".into(),
+        value: json!(5),
+        format_example: "5".into(),
+        valid_range: String::new(),
+    };
+    let p = Parameters {
+        template: "Say {{x } {{1}} now".into(),
+        parameters: vec![one],
+    };
+    assert_eq!(
+        seed_match(&p, "Say {{x } 5 now", 4096, &MARKERS),
+        Vec::<String>::new()
+    );
+    let got = seed_match(&p, "Say {{x } 6 now", 4096, &MARKERS);
+    assert!(got.len() == 1 && got[0].contains("slot {{1}}"), "{got:?}");
+}
+
+/// Codex r1 M4, rust m1 (09c): a slot at an edge of the rendering loses its value's
+/// whitespace at that edge, as `same_text` trims the whole rendering, so the walk does not
+/// blame a correct edge slot and reports the real difference.
+#[test]
+fn edge_slot_whitespace_reports_the_actual_literal_difference() {
+    let p = refused("{{1}} pays", &[json!(" Ann")], " Ann plays");
+    assert!(p.contains("byte 6") && !p.contains("(slot"), "{p}");
+    let p = refused("{{1}} x", &[json!(" a")], "a y");
+    assert!(p.contains("byte 2") && !p.contains("(slot"), "{p}");
+    let p = refused("x {{1}}", &[json!("a ")], "y a");
+    assert!(p.contains("byte 0") && !p.contains("(slot"), "{p}");
+    // After a resume, a correct last slot whose value ends in whitespace is not blamed.
+    let p = refused("A b {{1}} d {{2}}", &[json!(1), json!("e ")], "A z 1 d e");
+    assert_eq!(p.matches("byte ").count(), 1, "{p}");
+    assert!(p.contains("byte 2") && !p.contains("(slot"), "{p}");
+    // A last slot's trailing whitespace goes, its leading whitespace stays.
+    let p = refused("Ask {{1}}", &[json!(" Ann ")], "Ask Bob");
+    assert!(p.contains("byte 4") && p.contains("(slot {{1}})"), "{p}");
+}
+
+/// Codex r1 M5 (09c, spec C1 as amended in round-1 triage): the excerpts are budgeted by their
+/// size as sent, so the problem, with its offsets, fits the smallest supported
+/// `max_reply_bytes` however escape-heavy the texts are.
+#[test]
+fn escape_heavy_excerpts_fit_the_smallest_reply_cap() {
+    for unit in ["<", "\\", "\"", "\u{1}"] {
+        let noise = unit.repeat(64);
+        let q = format!("{noise} a 1 b 2 c 3 d 4 e");
+        let template = format!("X{noise} A {{{{1}}}} b {{{{2}}}} C {{{{3}}}} d {{{{4}}}} E");
+        let v: Vec<Value> = (1..=4).map(|i| json!(i)).collect();
+        let p = refused(&template, &v, &q);
+        let sent = prompts::sent_text_len(&p);
+        assert!(sent <= crate::phases::LONE_PROBLEM_BYTES, "{sent}: {p}");
+        assert_eq!(p.matches("byte ").count(), 3, "{p}");
+        assert!(p.contains("at query byte 0,"), "{p}");
+    }
+    // A single short failure keeps its excerpts whole.
+    let p = refused("Ann has {{1}} apples.", &[json!(4)], "Ann has 3 apples.");
+    assert!(p.contains(r#"the query has "3 apples.""#), "{p}");
 }

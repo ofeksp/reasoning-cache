@@ -1,5 +1,5 @@
 //! 09a A2 (D68): a secret in built text fails only what holds it. A Stage 2 tuple that may hold
-//! a secret is dropped and counted; a secret in B-written text fails that attempt (the next one
+//! a secret is dropped and counted (since 09c such a tuple is not a witness at all, D68 d); a secret in B-written text fails that attempt (the next one
 //! starts while attempts remain), found before the save; the save's whole-manifest scan stays
 //! the backstop. No secret text reaches an error, a log line or the outcome.
 
@@ -58,11 +58,13 @@ fn secret_multiply() -> String {
     format!("// build note: {}\n{MULTIPLY_RS}", marker())
 }
 
-/// A2 (first bullet): T's Stage 2 tuple holding a marker is dropped before the save; the rest of
-/// the cache (the seed tuple, the other tuple) is saved, the outcome counts one drop, and the
-/// warning names neither the value nor the marker.
+/// A2 (first bullet), with 09c's Stage 2 witness rule (D68 d): T's Stage 2 tuples (one
+/// holding a marker, one naming another picker) pass their rounds, since the root ignores the
+/// picker, but neither renders the seed query back, so neither is kept as a tested tuple. The
+/// marker never reaches the saved manifest, a log line or the outcome, and nothing is left for
+/// D68 b's drop to count.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_stage2_tuple_holding_a_secret_is_dropped_and_counted() {
+async fn a_stage2_tuple_holding_a_secret_never_reaches_the_save() {
     let rig = Rig::new(cfg(2));
     let a = analysis_with_picker();
     let mut models = attempt_replies(&a, ENTRY_RS);
@@ -71,26 +73,45 @@ async fn a_stage2_tuple_holding_a_secret_is_dropped_and_counted() {
     rig.script(&models, &[PASS; 6]);
     let (out, logs) = Box::pin(traced(rig.build())).await;
     let out = ok(out);
-    assert_eq!(out.secret_tuples_dropped, 1);
+    assert_eq!(out.secret_tuples_dropped, 0);
+    assert_eq!(rig.requests().0, models.len());
     let record = rig.load();
     let record = record.entry_points.registry().get_exact(QUERY).unwrap();
     assert_eq!(
         record.tested,
-        vec![
-            vec![json!(24), json!(0.5), json!("Maya")],
-            vec![json!(24), json!(0.5), json!("Ann")],
-        ]
+        vec![vec![json!(24), json!(0.5), json!("Maya")]]
     );
     let manifest = fs::read(rig.store().join(MANIFEST_FILE)).unwrap();
     clean(&String::from_utf8_lossy(&manifest));
     let logs = logs.text();
-    assert!(
-        logs.contains("WARN") && logs.contains("dropped 1 Stage 2 tested tuple"),
-        "{logs}"
-    );
     clean(&logs);
     clean(&out.to_string());
     clean(&format!("{:?}", out.summary));
+}
+
+/// 09c C1 (round-1 triage; lead Codex #3, security M1): T extracts a text value the seed query
+/// never says (`Ann` for the seed's `Maya`), and the root, which ignores it, passes the round.
+/// The tuple is a passed round but never a witness: the saved entry's tested tuples are the
+/// seed's alone, so serve's fast accept (which needs a tested tuple holding the question's
+/// text values, `arc-serve`'s half of this test) can never take the `Ann` question on the
+/// strength of this build.
+#[tokio::test(flavor = "multi_thread")]
+async fn stage2_operator_cannot_witness_a_different_question() {
+    let rig = Rig::new(cfg(2));
+    let a = analysis_with_picker();
+    let mut models = attempt_replies(&a, ENTRY_RS);
+    models.push(json!({"values": [24, 0.5, "Ann"]}).to_string());
+    // The same values as the seed: a duplicate, not a second witness.
+    models.push(json!({"values": [24, 0.5, "Maya"]}).to_string());
+    rig.script(&models, &[PASS; 6]);
+    ok(rig.build().await);
+    assert_eq!(rig.requests().0, models.len());
+    let record = rig.load();
+    let record = record.entry_points.registry().get_exact(QUERY).unwrap();
+    assert_eq!(
+        record.tested,
+        vec![vec![json!(24), json!(0.5), json!("Maya")]]
+    );
 }
 
 /// A2 (second bullet): a function source holding a marker fails that attempt; with one attempt
@@ -519,17 +540,17 @@ fn picker_replies(key: &str) -> Vec<String> {
     models
 }
 
-/// Codex 5: a Stage 2 tuple holding a key only one configured client knows (B and T's, J's,
-/// or a separate primitives client's) is dropped before the save, and the saved manifest does
-/// not hold it.
+/// Codex 5, with 09c's Stage 2 witness rule (D68 d): a Stage 2 tuple holding a key only one
+/// configured client knows (B and T's, J's, or a separate primitives client's) is never kept
+/// (it does not render the seed query back), and the saved manifest does not hold it.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_tuple_holding_any_clients_key_is_dropped() {
+async fn a_tuple_holding_any_clients_key_never_reaches_the_save() {
     for which in [Keyed::Models, Keyed::Judge, Keyed::Primitives] {
         let key = test_key("client");
         let rig = rig_keyed(which, &key);
         rig.script(&picker_replies(&key), &[PASS; 6]);
         let out = ok(rig.build().await);
-        assert_eq!(out.secret_tuples_dropped, 1, "{which:?}");
+        assert_eq!(out.secret_tuples_dropped, 0, "{which:?}");
         let manifest = fs::read(rig.store().join(MANIFEST_FILE)).unwrap();
         clean_of(&String::from_utf8_lossy(&manifest), &key);
     }
@@ -543,7 +564,13 @@ async fn the_save_refuses_the_primitives_clients_key() {
     let key = test_key("prims");
     let mut rig = rig_keyed(Keyed::Primitives, &key);
     rig.env.skip_secret_scan = true;
-    rig.script(&picker_replies(&key), &[PASS; 6]);
+    // A Stage 2 tuple no longer reaches the manifest (D68 d), so the key sits in a function
+    // source, which the skipped pre-save scan would have caught.
+    let source = format!("// build note: {key}\n{MULTIPLY_RS}");
+    let mut models = with_multiply(&analysis_with_picker(), &source);
+    models.push(json!({"values": [24, 0.5, "Maya"]}).to_string());
+    models.push(json!({"values": [24, 0.5, "Maya"]}).to_string());
+    rig.script(&models, &[PASS; 6]);
     let e = err(rig.build().await);
     assert!(
         matches!(&e.error, BuildError::Store(s) if matches!(**s, StoreError::SecretDetected)),

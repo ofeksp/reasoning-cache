@@ -2,6 +2,8 @@
 //! (D68 d), and the fast accept's comparison (D68 e). §2.2.1 Phase 3 writes the template
 //! `q(•1…•n)` with `{{k}}` slots; rendering puts each value back in its slot.
 
+use std::borrow::Borrow;
+
 use serde_json::{Number, Value};
 
 use crate::validate::{SlotRef, slot_number};
@@ -33,13 +35,14 @@ pub struct Rendering<'a> {
 /// number within ±2^53 without a fraction), text raw, booleans `true`/`false`, a list, table or
 /// record as compact JSON (keys in `serde_json`'s sorted order), so element and row boundaries
 /// stay visible. Each piece is checked against `max_bytes` before it is copied (a slot may
-/// repeat). One pass over the template.
+/// repeat). One pass over the template. `values` may be borrowed (`&[&Value]`): the build's
+/// seed match renders B's values without copying them.
 ///
 /// # Errors
 /// [`RenderTooLarge`] when the rendering would pass `max_bytes`.
-pub fn render<'a>(
+pub fn render<'a, V: Borrow<Value>>(
     template: &'a str,
-    values: &'a [Value],
+    values: &'a [V],
     max_bytes: usize,
 ) -> Result<Rendering<'a>, RenderTooLarge> {
     let mut r = Builder::new(max_bytes);
@@ -53,7 +56,7 @@ pub fn render<'a>(
             continue;
         };
         r.literal(&rest[..at])?;
-        r.value(&values[k - 1], k - 1, true)?;
+        r.value(values[k - 1].borrow(), k - 1, true)?;
         (rest, from) = (&rest[at + 2 + len..], 0);
     }
     r.literal(rest)?;
@@ -65,7 +68,7 @@ pub fn render<'a>(
 ///
 /// # Errors
 /// [`RenderTooLarge`] when the text would pass `max_bytes`.
-pub fn render_value(value: &Value, max_bytes: usize) -> Result<String, RenderTooLarge> {
+pub(crate) fn render_value(value: &Value, max_bytes: usize) -> Result<String, RenderTooLarge> {
     let mut r = Builder::new(max_bytes);
     r.value(value, 0, true)?;
     Ok(r.done().text)
@@ -185,6 +188,19 @@ mod tests {
         assert!(!same_text("A  B", "A B"));
         assert!(!same_text("A B", "A\nB"));
         assert!(!same_text("A B", "A\u{a0}B"));
+    }
+
+    /// Reviewer tests N1 (09c r1): the moved renderer's stray-brace and slot-index behaviour is
+    /// guarded in its own crate too: a `{{` that starts no slot is text, and each leaf keeps its
+    /// slot (0-based) whatever the slot order in the template.
+    #[test]
+    fn stray_braces_are_text_and_leaves_keep_their_slot() {
+        let values = [json!(5), json!("x")];
+        let r = render("a {{x } {{2}} {{1}}", &values, 64).unwrap();
+        assert_eq!(r.text, "a {{x } x 5");
+        let slots: Vec<usize> = r.numbers.iter().map(|&(_, k)| k).collect();
+        assert_eq!(slots, vec![0]);
+        assert_eq!(r.texts, vec![("x", 1)]);
     }
 
     #[test]

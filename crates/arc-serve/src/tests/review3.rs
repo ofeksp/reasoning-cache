@@ -234,3 +234,30 @@ fn quoted_whitespace_change_cannot_fast_accept() {
     assert!(fast("Is \"A  B\" the label of box 3?"));
     assert!(fast(" \n Is \"A  B\" the label of box 3?\t "));
 }
+
+// ---- M5/09c C1, round-1 triage (lead Codex #3, security M1; D68 d) ----
+
+/// Serve's half of `arc-build`'s `stage2_operator_cannot_witness_a_different_question`: a
+/// Stage 2 tuple holding a text the seed question never says (`Ann` for the seed's `Eve`) made
+/// that text a witness, so the `Ann` question was fast-accepted with an answer the root never
+/// computed for it. The build now keeps only tuples that render the seed question back (the
+/// seed's own here), and the same question takes the equivalence call.
+#[test]
+fn stage2_operator_cannot_witness_a_different_question() {
+    let q = question("Ann", 5, 3);
+    let values = || outputs(&[json!("Ann"), json!(5), json!(3)]);
+    // Before 09c's witness rule: the seed tuple and T's wrong extraction.
+    let mut before = seed();
+    before.push(vec![json!("Ann"), json!(2), json!(1)]);
+    assert!(
+        check(&named(before), &q, values(), CAP)
+            .unwrap()
+            .fast_accept()
+    );
+    // What the build writes now.
+    assert!(
+        !check(&named(seed()), &q, values(), CAP)
+            .unwrap()
+            .fast_accept()
+    );
+}

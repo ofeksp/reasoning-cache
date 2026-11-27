@@ -39,7 +39,7 @@ use crate::judge::{CandidateRun, Judge, Reference, Verdict};
 use crate::library::FunctionLibrary;
 use crate::phases::{Asker, Builder, check_len, checked};
 use crate::validate::contract::{Violation, same_tuple};
-use crate::{BuilderConfig, prompts, validate};
+use crate::{BuilderConfig, prompts, render, validate};
 
 /// One parameter as T sees it and an entry record keeps it: no value (D44 e, h). A store
 /// manifest keeps it with the same fields (D45 b).
@@ -356,6 +356,17 @@ impl ValidatedRoot {
     }
 }
 
+/// Whether a Stage 2 `tuple` that passed its round may be kept as a tested tuple, a fast-accept
+/// witness (D67 b): only when the template rendered with it gives back the seed `query` under
+/// the fast accept's comparison (D68 d, 09c C1, as amended in round-1 triage). T may extract
+/// a text value the query never says (`difference` from a `sum` seed), and a root that ignores
+/// it passes the round, but that value must never witness the question that does say it.
+fn witnesses(analysis: &Analysis, tuple: &[Value], query: &str, cfg: &BuilderConfig) -> bool {
+    let template = &analysis.parameters.template;
+    render::render(template, tuple, cfg.max_query_bytes)
+        .is_ok_and(|r| render::same_text(&r.text, query))
+}
+
 /// The texts one root validation is checked against (D44 a), by name so they cannot be
 /// swapped silently.
 #[derive(Debug, Clone, Copy)]
@@ -555,8 +566,10 @@ impl Builder {
         let phase3: Outputs = (descriptions.iter().zip(&seed))
             .map(|(d, v)| ((*d).to_owned(), v.clone()))
             .collect();
-        // D67 b: the distinct tuples that passed, in slot order.
+        // D67 b: the distinct tuples that passed, in slot order (Stage 2's only when they
+        // render the seed query back, [`witnesses`]).
         let mut tested = vec![seed];
+        let witness = |tuple: &[Value]| witnesses(analysis, tuple, query, self.config());
         let failed = |stage, reason, extracted| {
             Ok(RootValidation::Failed(RootFailure {
                 stage,
@@ -601,7 +614,9 @@ impl Builder {
             let round_trip = round_trip.instrument(tracing::info_span!("stage2", round));
             match round_trip.await? {
                 // Distinct by value (`2` is `2.0`, D67 b).
-                Ok(tuple) if !tested.iter().any(|t| same_tuple(t, &tuple)) => tested.push(tuple),
+                Ok(tuple) if !tested.iter().any(|t| same_tuple(t, &tuple)) && witness(&tuple) => {
+                    tested.push(tuple);
+                }
                 Ok(_) => {}
                 Err((reason, extracted)) => return failed(stage, reason, extracted),
             }
@@ -638,14 +653,17 @@ impl Builder {
         let cfg = self.config();
         let (input, params) = (&analysis.isolation.input, &analysis.parameters);
         let mut problems = validate::isolation(&analysis.isolation, cfg);
-        // The seed match (D68 d) reads the query only once it is within its cap.
         let text_problems = texts.problems(cfg);
-        problems.extend(if text_problems.is_empty() {
-            validate::parameters_seeded(params, input, texts.query, cfg)
+        let contracts = validate::contracts(&analysis.contracts, params, &analysis.isolation);
+        // The seed match (D68 d) runs only on a query within its cap and, as in Phase 3, on
+        // seeds that fit their contracts, so a seed of the wrong shape is refused before it is
+        // rendered (Codex r1 M2). It withholds the template with Phase 3's scan (D68 b).
+        let secret = |t: &str| self.template_secret(t);
+        problems.extend(if text_problems.is_empty() && contracts.is_empty() {
+            validate::parameters_seeded(params, input, texts.query, cfg, &secret)
         } else {
             validate::parameters_for(params, input, cfg)
         });
-        let contracts = validate::contracts(&analysis.contracts, params, &analysis.isolation);
         problems.extend(contracts);
         problems.extend(validate::plan(&analysis.plan, params, cfg));
         problems.extend(text_problems);

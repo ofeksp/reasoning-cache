@@ -2119,3 +2119,63 @@ async fn phase3_matches_the_canonical_integer_seed() {
 }
 
 mod typed;
+
+/// Reviewer tests m1 (09c r1): Phase 3 renders under the configured `max_query_bytes`, as serve
+/// and root validation do: a template whose own edge whitespace pushes the rendering over the
+/// cap is re-asked at Phase 3 rather than accepted and refused only at root validation.
+#[tokio::test]
+async fn phase3_seed_match_renders_under_the_query_cap() {
+    let query = "Add 1 to 2.";
+    let iso = Isolation {
+        input: query.into(),
+        expected_output: "3".into(),
+    };
+    let reply = typed_reply(
+        json!({"template": "    Add {{1}} to {{2}}.", "parameters": [
+        {"description": "the first number", "value": 1, "format_example": "1", "valid_range": ""},
+        {"description": "the second number", "value": 2, "format_example": "2", "valid_range": ""}]}),
+    );
+    let mut cfg = retries(0);
+    cfg.max_query_bytes = query.len();
+    let fake = Arc::new(FakeTransport::new());
+    script(&fake, &[&reply]);
+    let err = (builder(&fake, cfg))
+        .recognize_parameters(query, &iso, &decomp())
+        .await;
+    assert!(
+        matches!(&err, Err(PhaseError::Invalid { problems, .. })
+            if problems.iter().any(|p| p.contains("cap of 11 bytes"))),
+        "{err:?}"
+    );
+}
+
+/// Codex r1 M5 (09c; spec C1 as amended in round-1 triage): at the smallest supported
+/// `max_reply_bytes`, an escape-heavy mismatch (64 `<` in the query and the template, six bytes
+/// each as sent) still reaches B whole in the re-ask, with its offset, not replaced by a count.
+#[tokio::test]
+async fn seed_mismatch_keeps_its_offset_at_minimum_reply_cap() {
+    let noise = "<".repeat(64);
+    let query = format!("{noise} Add 1 to 2.");
+    let iso = Isolation {
+        input: query.clone(),
+        expected_output: "3".into(),
+    };
+    let template = format!("X{} Add {{{{1}}}} to {{{{2}}}}.", "<".repeat(63));
+    let reply = typed_reply(json!({"template": template, "parameters": [
+        {"description": "the first number", "value": 1, "format_example": "1", "valid_range": ""},
+        {"description": "the second number", "value": 2, "format_example": "2", "valid_range": ""}]}));
+    let mut cfg = retries(1);
+    cfg.max_reply_bytes = crate::config::MIN_REPLY_BYTES;
+    let fake = Arc::new(FakeTransport::new());
+    script(&fake, &[&reply, &reply]);
+    let err = (builder(&fake, cfg))
+        .recognize_parameters(&query, &iso, &decomp())
+        .await;
+    assert!(matches!(err, Err(PhaseError::Invalid { .. })), "{err:?}");
+    let reask = reask_problems(&texts(&fake.requests()[1]).remove(2).1);
+    assert_eq!(reask.len(), 1, "{reask:?}");
+    assert!(
+        reask[0].contains("does not give back the query") && reask[0].contains("at query byte 0,"),
+        "{reask:?}"
+    );
+}

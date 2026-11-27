@@ -166,42 +166,61 @@ fn expected_record(env: &Env) -> EntryRecord {
     }
 }
 
-/// C0 (D67 b): the tested tuples are the distinct value tuples, in slot order, of Stage 1 and
-/// each passing Stage 2 round: at most `1 + N`, integer leaves canonical (`30.0` is `30`).
+/// C0 (D67 b), with 09c's Stage 2 witness rule (D68 d, round-1 triage F1): the tested tuples
+/// are the distinct value tuples, in slot order, of Stage 1 and each passing Stage 2 round
+/// whose values render the seed query back. A round that passes with other values (`30` for
+/// the seed's `24`) is still a passed round, but its tuple is never a fast-accept witness; a
+/// tuple equal to the seed by value (`24.0`) is the seed's.
 #[tokio::test]
-async fn tested_tuples_are_distinct_in_slot_order_and_capped() {
+async fn tested_tuples_are_the_seed_and_the_tuples_that_render_it_back() {
     let env = env();
-    let (seed, thirty) = (phase3_reply(), extracted(30, 0.5));
-    let again = extracted(30.0, 0.5);
-    let o = validate(&[&seed, &thirty, &again], &[PASS; 4], cfg(3, 0), &env).await;
+    let seed = vec![json!(24), json!(0.5)];
+    let (thirty, again) = (extracted(30, 0.5), extracted(24.0, 0.5));
+    assert!(again.contains("24.0"), "{again}");
+    let o = validate(
+        &[&phase3_reply(), &thirty, &again],
+        &[PASS; 4],
+        cfg(3, 0),
+        &env,
+    )
+    .await;
+    // Every round ran (T once per round).
+    assert_eq!(o.t.len(), 3);
     let tested = &passed(o.result).record().tested.clone();
-    let tuple = |m: Value, f: Value| vec![m, f];
-    assert_eq!(
-        tested,
-        &[tuple(json!(24), json!(0.5)), tuple(json!(30), json!(0.5))]
-    );
-    // Equal by value in a number slot too (Codex r1 B2): `2` and `2.0` are one tuple.
-    let (two, two_f) = (extracted(12, 2), extracted(12, 2.0));
-    assert!(two_f.contains("2.0"), "{two_f}");
-    let o = validate(&[&two, &two_f], &[PASS; 4], cfg(2, 0), &env).await;
-    let tested = &passed(o.result).record().tested.clone();
-    assert_eq!(
-        tested,
-        &[tuple(json!(24), json!(0.5)), tuple(json!(12), json!(2))]
-    );
-    // All distinct: 1 + N tuples, Stage 1's first, then the rounds in order.
+    assert_eq!(tested, std::slice::from_ref(&seed));
+    // All rounds with other values: the seed alone.
     let replies = [extracted(30, 0.5), extracted(40, 0.25), extracted(8, 2)];
     let replies: Vec<&str> = replies.iter().map(String::as_str).collect();
     let o = validate(&replies, &[PASS; 4], cfg(3, 0), &env).await;
-    let tested = passed(o.result).record().tested.clone();
-    let want = [
-        (24, json!(0.5)),
-        (30, json!(0.5)),
-        (40, json!(0.25)),
-        (8, json!(2)),
+    assert_eq!(passed(o.result).record().tested, vec![seed]);
+}
+
+/// D68 b's drop of a Stage 2 tuple that may hold a secret, on the validated root itself: since
+/// 09c's witness rule (D68 d) a build keeps a Stage 2 tuple only when it renders the seed query
+/// back, so the drop is shown here. The seed tuple is never dropped; the rest keep their order.
+#[tokio::test]
+async fn drop_tested_keeps_the_seed_and_the_order_of_the_rest() {
+    let o = validate_case(
+        &Case::default(),
+        &[&phase3_reply()],
+        &[PASS, PASS],
+        cfg(1, 0),
+        &env(),
+    )
+    .await;
+    let mut root = passed(o.result);
+    root.record.tested = vec![
+        vec![json!("secret")],
+        vec![json!("a")],
+        vec![json!("secret")],
+        vec![json!("b")],
     ];
-    let want: Vec<Vec<Value>> = want.into_iter().map(|(m, f)| tuple(json!(m), f)).collect();
-    assert_eq!(tested, want);
+    let dropped = root.drop_tested(|t| t[0] == json!("secret"));
+    assert_eq!(dropped, 1);
+    assert_eq!(
+        root.record().tested,
+        vec![vec![json!("secret")], vec![json!("a")], vec![json!("b")]]
+    );
 }
 
 /// A root whose second planned output ("item count") holds the same number as the total.
@@ -563,7 +582,7 @@ async fn first_failing_round_stops_stage2() {
     ));
     let values = json!({MORNING: 14, FRACTION: 0.5});
     assert_eq!(f.extracted.map(Value::Object), Some(values));
-    assert_eq!((o.t.len(), o.j.len()), (3, 4));
+    assert_eq!(o.t.len(), 3);
 }
 
 #[tokio::test]
@@ -887,6 +906,56 @@ async fn a_template_that_does_not_give_back_the_query_is_caller_error() {
         other => panic!("expected InvalidInput, got {other:?}"),
     }
     assert_eq!((o.t.len(), o.j.len()), (0, 0));
+}
+
+/// Codex r1 M2 (09c): as in Phase 3, the seed match runs only on seeds that fit their
+/// contracts, so a seed of the wrong shape (a list for a scalar) is refused by its contract
+/// before it is rendered, and the input check carries that one problem.
+#[tokio::test]
+async fn a_seed_of_the_wrong_shape_is_refused_before_the_seed_match() {
+    let mut case = Case::default();
+    case.analysis.parameters.parameters[0].value = json!([24, 24, 24]);
+    let o = validate_case(&case, &[&phase3_reply()], &[PASS, PASS], cfg(1, 0), &env()).await;
+    let Err(RootError::InvalidInput { problems }) = o.result else {
+        panic!("expected InvalidInput, got {:?}", o.result)
+    };
+    assert!(!problems.is_empty(), "{problems:?}");
+    assert!(
+        problems
+            .iter()
+            .all(|p| !p.contains("does not give back the query")),
+        "{problems:?}"
+    );
+    assert_eq!((o.t.len(), o.j.len()), (0, 0));
+}
+
+/// rust m2, security N1 (09c): root validation's seed match withholds the template with
+/// Phase 3's scan, B's client's (here a client that knows a test key, as a live client knows
+/// its own), not the markers alone.
+#[tokio::test]
+async fn the_seed_match_withholds_a_template_bs_client_flags() {
+    // Built at run time, as `secrets.rs` builds its test keys, so no source line holds it.
+    let key = &["key", "root", "SYNTHETIC", "4242"].concat();
+    let (t_fake, j_fake) = (
+        Arc::new(FakeTransport::new()),
+        Arc::new(FakeTransport::new()),
+    );
+    let c = cfg(1, 0);
+    let roles = RoleConfigs::defaults();
+    let client = LlmClient::fake_with_test_key(roles, Arc::clone(&t_fake), key);
+    let b = Builder::new(Arc::new(client), c.clone(), budget(&c)).unwrap();
+    let j = judge_with(&b, &j_fake, c);
+    let mut case = Case::default();
+    let template = &mut case.analysis.parameters.template;
+    *template = template.replace("picks", &format!("picks {key}"));
+    let library = env().library();
+    let result = (b.validate_root(&case.analysis, case.texts(), &env(), &j, &library)).await;
+    let Err(RootError::InvalidInput { problems }) = result else {
+        panic!("expected InvalidInput, got {result:?}")
+    };
+    let all = problems.join(" ");
+    assert!(all.contains("does not give back the query"), "{all}");
+    assert!(all.contains("not quoted") && !all.contains(key), "{all}");
 }
 
 #[tokio::test]
