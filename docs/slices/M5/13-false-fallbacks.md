@@ -8,7 +8,8 @@ and the serve gate (D4 accounting in 13a, T's equivalence prompt in 13b).
 **Reviewers:** spec, tests, rust, security, codex (both sub-slices).
 **Size:** 13a about 150 production lines (two `arc-build` checks with their feedback text, one
 `arc-serve` accounting rule, one report helper in `scripts/lib/`); 13b about 80 (prompt text, the
-answer contract in Phase 5's root data, fixture bookkeeping). Each fits one implementer context.
+answer contract in Phase 5's root data, fixture bookkeeping; plus B1a's seed files and two
+script-test bounds, data only). Each fits one implementer context.
 
 **One-way door:** no. No format, WIT or trust-boundary change: 13a only refuses more at build time
 and partners two spellings of one unvalued word at serve; 13b changes prompt text (reversible).
@@ -60,8 +61,8 @@ the causes the data shows, without any change that can create a wrong hit.
   lake-cycle 4-5, test-average 1) and 3 hits reclassified from `unparsed` to `correct`.
 - **13b, prompt changes:** causes 3, 5 (soup-lentils), plus the up-front statements matching
   13a's checks (so B passes them at the first try; until 13b, a root that formats its answer
-  costs one failing try). Expected: about 9 more (7 names/pronouns, 2 soup-lentils). Cause 4 is
-  held for the manager's decision (B2 below). It changes B's Phase 3-5 requests and T's equivalence
+  costs one failing try). Expected: about 9 more (7 names/pronouns, 2 soup-lentils). Cause 4 stays
+  (B2 below: the manager kept today's rule, 2026-11-28). It changes B's Phase 3-5 requests and T's equivalence
   request, so the real recordings `crates/arc-cli/tests/fixtures/mvp/` (the showcase run that
   `e2e_mvp` replays) and `crates/arc-build/tests/fixtures/q6_spike/` go stale: 13b needs the
   manager's paid re-record before merge (13b Fixtures).
@@ -119,16 +120,27 @@ leaves the root's output form, the answer check and T's prompt unspecified; the 
   The sweep's seed set gains at least one near-miss variant that differs from its seed only by
   moving quantities or actions between two named people (spec review: the sweep has no negative
   case for the guard); a hit on it in the manager's live sweep blocks 13b.
-- [ ] **B2 (cause 4): held, not in 13b unless the manager decides otherwise.** Spec review
-  (major, walked): admitting the bound as an untested value can serve a finite wrong answer at
-  0 (a default branch, a `max`), which Stage 2 never tests, so it loosens the parameter check.
-  Options for the manager: (i) keep today's rule (4 false fallbacks stay); (ii) the prompt text
-  below with that residual recorded as an accepted loosening; (iii) the prompt text plus a serve
-  rule that an untested tuple with a value at a contract bound falls back (a new reason code, so
-  a serve-record change: its own slice). The prompt text for (ii)/(iii): Phase 3's prompt states that a restriction excluding only a bound itself
-  ("positive", "more than 0", "non-zero" for a quantity that cannot be negative) is written as
-  that inclusive bound (`min 0`) in the contract and kept in `valid_range`, and does not by itself
-  set `other_conditions`; every other restriction keeps today's rule.
+  **B1a (the variant, lead 2026-11-28).** No existing seed has one: in painting-rooms the answer
+  depends only on the two rates' sum, so a swap cannot change it, and every other seed has one
+  person. 13b adds a 16th seed in the showcase layout under `demo/seeds/` with two named people
+  and one directed action between them that the template cannot carry as a value (who pays
+  whom), e.g. "Ben has 45 dollars. Ana pays him 7 dollars for a book and 12 dollars for a lamp.
+  How many dollars does Ben have now?" Its `near miss` variant keeps every name and number and
+  reverses who does the action (e.g. "... He pays Ana 7 dollars ..."), so the right answer
+  changes (64 against 26) while D3 and D4 pass and only T's equivalence check can refuse it; its
+  `subject` variant renames both people with their pronouns, consistently, word for word in
+  place (B1's positive case with two names). The seed follows every rule in
+  `demo/seeds/README.md` and `scripts/tests/seeds.test.sh` (the seed itself needs no relation
+  between its quantities: the asked person only receives); the README gets its row and says
+  that this seed's near miss moves an action between people. `seeds.test.sh`'s count bound goes
+  from 12-15 to 12-16 (M5/12 B1a amended here) and `sweep-report.test.sh`'s committed-seeds
+  total becomes `$144.00 (16 seeds)`.
+- [x] **B2 (cause 4): decided, not in 13b.** The manager chose option (i), keep today's rule, on
+  2026-11-28: (ii) admits a possible wrong hit at a bound value (spec review, major, walked:
+  a finite answer at 0 from a default branch or a `max`, which Stage 2 never tests), and (iii)
+  is a later follow-up, "serve fallback for untested values at a bound" (After MVP; a new
+  reason code, so a serve-record change). The 4 `unchecked-condition` fallbacks stay. Phase 3's
+  prompt keeps its current text on bounds and `other_conditions`. D72 (b) records the decision.
 - [ ] **B3 (cause 5, soup-lentils).** Phase 3's prompt states that the reference amount of a rate
   or price ("per 100 grams", "every 3 hours") is a parameter like any other value a similar
   problem could change.
@@ -137,7 +149,11 @@ leaves the root's output form, the answer check and T's prompt unspecified; the 
 - [ ] **B5 (with A1).** Phase 5's data for the root carries the answer contract (kind, shape,
   bounds), and the prompt states that the root stores the answer as a JSON value of that kind,
   never a formatted string (no currency sign, unit, padding or fixed decimals).
-- [ ] **D72 (b)** records B1-B5 with the wrong-hit argument below.
+- [ ] **B6 (13a follow-up, tests N1 on #256).** A test pins `other_outputs_refusal`'s list at
+  exactly `MAX_LISTED_OUTPUTS` (4) extra outputs: all 4 listed and no "and 0 more"; a fifth is
+  counted ("and 1 more"). It kills the surviving `>` to `>=` mutant at `implement.rs`. The
+  feedback text itself does not change.
+- [ ] **D72 (b)** records B1, B3-B5, the B2 decision and the new seed, with the wrong-hit argument below.
 - [ ] **13b Fixtures.** The PR states which recorded fixtures the changed requests invalidate. The
   Q6 recording is deleted as M5/11 did (its live test is ignored; the manager re-records it,
   D65). `e2e_mvp`'s fixture is replaced by the manager's re-record on the PR head (approval
@@ -166,9 +182,11 @@ leaves the root's output form, the answer check and T's prompt unspecified; the 
 - **B1:** the guard keeps role changes a difference. None of the 15 near misses differs by a name
   or pronoun. Residual: T is a model; a two-person role swap stated only through pronouns relies
   on T applying the guard. The sweep's near-miss and two-person seeds (painting-rooms) check it.
-- **B2 (held):** the only newly admitted untested value is the bound itself (e.g. 0). A root that
-  divides by it produces a non-finite number or traps, which fail closed; but a finite result at
-  the bound (a default branch, a `max`) is untested and can be wrong. Hence the hold.
+- **B2 (not taken, manager 2026-11-28):** the only newly admitted untested value would be the
+  bound itself (e.g. 0). A root that divides by it produces a non-finite number or traps, which
+  fail closed; but a finite result at the bound (a default branch, a `max`) is untested and can
+  be wrong. Hence option (i): nothing changes.
+- **B1a, B6:** a seed and a test; no serve or build path changes.
 - **B3:** D4 still refuses any value T computes instead of copying; a new parameter adds the same
   generic risk as every parameter (a root hard-coding a value instead of loading it), which Stage
   2 with J checks today and M6's build-time variant check will tighten.
@@ -195,7 +213,7 @@ leaves the root's output form, the answer check and T's prompt unspecified; the 
   against a template without `score` is still unexplained (A4).
 - 13a scripts: `scripts/tests/sweep-report.test.sh` cases for A5's examples.
 - 13b: request-content tests that T's equivalence request carries B1's rule and its role guard,
-  Phase 3's carries B3 (and B2 if the manager picks it), Phase 4's B4, and the root's Phase 5 request the answer contract
+  Phase 3's carries B3 (B2 was not taken), Phase 4's B4, and the root's Phase 5 request the answer contract
   and B5's rule (a non-root function's request does not carry the contract). The behaviour is
   checked by the manager's live sweep, not by tests (no live calls in tests).
 
