@@ -9,7 +9,7 @@
 //! decimal places, 2.5 one), so a seed that writes a number otherwise cannot match (D68 d).
 
 use crate::artifacts::Parameter;
-use crate::render::render_value;
+use crate::render::{RenderTooLarge, render, render_value, same_text};
 use arc_core::Value;
 
 use super::{Capped, SlotRef, slot_number};
@@ -29,22 +29,41 @@ enum Piece {
     Slot { k: usize, start: usize },
 }
 
-/// Pushes the seed-match problems of `template` with `params`' values over `query` into
-/// `problems`: one if the template does not give back the query, with up to [`MAX_POINTS`]
-/// failure points.
+/// Pushes the seed-match problem of `template` with `params`' values over `query` into
+/// `problems`, if any. The match itself is serve's: [`render`] under `max_bytes` (the cap
+/// serve renders under, `max_query_bytes`), then [`same_text`]. Only a template that does not
+/// match is walked, for up to [`MAX_POINTS`] failure points; an over-cap rendering the walk
+/// cannot place is its own problem.
 pub(super) fn check(
     template: &str,
     params: &[Parameter],
     query: &str,
+    max_bytes: usize,
     quote_template: bool,
     problems: &mut Capped,
 ) {
-    let values: Vec<&Value> = params.iter().map(|p| &p.value).collect();
+    let owned: Vec<Value> = params.iter().map(|p| p.value.clone()).collect();
+    let rendered = render(template, &owned, max_bytes);
+    if rendered.as_ref().is_ok_and(|r| same_text(&r.text, query)) {
+        return;
+    }
+    let values: Vec<&Value> = owned.iter().collect();
     let t = template.trim();
     let pieces = pieces(t, values.len());
-    if let Some(problem) = mismatch(t, &pieces, &values, query, quote_template) {
-        problems.push(|| problem);
-    }
+    let problem = mismatch(t, &pieces, &values, query, quote_template).unwrap_or_else(|| {
+        // The trimmed texts agree, so the rendering differs only in its length: serve would
+        // refuse it as over cap (or, defensively, any other difference).
+        match rendered {
+            Err(RenderTooLarge { cap }) => format!(
+                "the template filled with its parameter values is over the query cap of {cap} \
+                 bytes (whitespace at its start and end included): remove that whitespace"
+            ),
+            Ok(_) => "the template filled with its parameter values does not give back the \
+                      query"
+                .to_owned(),
+        }
+    });
+    problems.push(|| problem);
 }
 
 /// `t`'s literal pieces and its slots `1..=n` (any other `{{` is text, as [`render_value`]'s

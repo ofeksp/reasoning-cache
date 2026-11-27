@@ -60,8 +60,8 @@ pub fn render<'a>(
     Ok(r.done())
 }
 
-/// The text [`render`] writes for one slot's `value`, within `max_bytes` (the seed match's
-/// non-number slots, D68 d).
+/// The text [`render`] writes for one slot's `value`, within `max_bytes` (every slot of the
+/// seed match's walk, D68 d).
 ///
 /// # Errors
 /// [`RenderTooLarge`] when the text would pass `max_bytes`.

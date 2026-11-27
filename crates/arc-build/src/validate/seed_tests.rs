@@ -256,9 +256,9 @@ fn a_template_holding_a_secret_marker_is_not_quoted() {
         }],
     };
     let q = "Ann has 3 apples. How many?";
-    let quoted = seed_match_scanned(&params, q, &|_| false).join(" ");
+    let quoted = seed_match_scanned(&params, q, 4096, &|_| false).join(" ");
     assert!(quoted.contains("KEY"), "{quoted}");
-    let withheld = seed_match_scanned(&params, q, &|t| t.contains("KEY")).join(" ");
+    let withheld = seed_match_scanned(&params, q, 4096, &|t| t.contains("KEY")).join(" ");
     assert!(
         !withheld.contains("KEY") && withheld.contains("not quoted"),
         "{withheld}"
@@ -291,5 +291,42 @@ fn the_unseeded_rules_do_not_apply_it() {
     assert_eq!(
         parameters_seeded(&p, "What is the sum of 5?", "What is the sum of 5?", &cfg).len(),
         1
+    );
+}
+
+/// r3 Codex 3: the match is the rendering against the query under the fast accept's
+/// comparison, so a text value's own edge whitespace at either end of the template is
+/// trimmed with the rendering, as serve trims it.
+#[test]
+fn edge_text_slot_whitespace_matches_the_rendered_seed() {
+    matches("Ask {{1}}", &[json!("Ann ")], "Ask Ann ");
+    matches("{{1}} asks", &[json!(" Ann")], " Ann asks");
+    // Inside the query a value's whitespace still counts.
+    refused("Ask {{1}} now", &[json!("Ann ")], "Ask Ann now");
+}
+
+/// r3 Codex 4: the template is rendered as serve renders it, edge whitespace included, under
+/// `max_query_bytes`; a rendering serve would refuse as over cap is a problem here too.
+#[test]
+fn seed_and_serve_agree_at_render_cap() {
+    let mut cfg = BuilderConfig::default();
+    cfg.max_query_bytes = 8;
+    let p = |template: &str| Parameters {
+        template: template.into(),
+        parameters: vec![Parameter {
+            description: "n".into(),
+            value: json!(5),
+            format_example: "5".into(),
+            valid_range: String::new(),
+        }],
+    };
+    assert_eq!(
+        parameters_seeded(&p("   Add {{1}}"), "Add 5", "Add 5", &cfg),
+        Vec::<String>::new()
+    );
+    let problems = parameters_seeded(&p("    Add {{1}}"), "Add 5", "Add 5", &cfg);
+    assert!(
+        problems.len() == 1 && problems[0].contains("cap of 8 bytes"),
+        "{problems:?}"
     );
 }

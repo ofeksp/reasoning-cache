@@ -274,7 +274,8 @@ impl Builder {
             if problems.is_empty() {
                 // A template that may hold a secret is not quoted back (D68 b, d).
                 let secret = |t: &str| self.client.may_contain_secret(t);
-                problems = validate::seed_match_scanned(&p, query, &secret);
+                problems =
+                    validate::seed_match_scanned(&p, query, self.config.max_query_bytes, &secret);
             }
             for param in &mut p.parameters {
                 param.valid_range = validate::canonical_range(&param.valid_range).to_owned();

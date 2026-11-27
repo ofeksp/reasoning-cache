@@ -1882,21 +1882,26 @@ fn exponent_reply(n: usize, len: usize) -> String {
 /// sizes and no reply text; the accepted parameters then pass Phase 4's input check.
 #[tokio::test]
 async fn phase3_reasks_parameters_that_grow_past_the_cap_when_serialised() {
-    let cap = 1500;
+    // The cap is the corrected reply's length (below), so only the `1e15` reply grows past it.
+    let cap = (exponent_reply(64, 1 << 16).replace("1e15", "1000000000000000"))
+        .trim_end()
+        .len();
     let mut c = retries(1);
     c.max_reply_bytes = cap;
-    let grown = exponent_reply(60, cap);
+    let grown = exponent_reply(64, cap);
     assert_eq!(grown.len(), cap);
+    // The fix B sends: the same template and values (so the same seed query, D68 d), each
+    // number written as the integer, unpadded; it stays within the cap once serialised.
+    let fixed = grown.replace("1e15", "1000000000000000");
+    let fixed = fixed.trim_end();
+    assert_eq!(seed_of(fixed), seed_of(&grown));
     let fake = Arc::new(FakeTransport::new());
-    // The seed query is the grown reply's (D68 d), so PARAMS (another template) answers the
-    // re-ask only once that problem is reached; the re-ask itself is what is tested here.
-    script(&fake, &[&grown, &grown, PLAN]);
+    script(&fake, &[&grown, fixed, PLAN]);
     let b = builder(&fake, c);
-    let err = b
+    let got = b
         .recognize_parameters(&seed_of(&grown), &iso(), &decomp())
-        .await;
-    assert!(matches!(err, Err(PhaseError::Invalid { .. })), "{err:?}");
-    let got = typed();
+        .await
+        .unwrap();
     let reqs = fake.requests();
     assert_eq!(reqs.len(), 2);
     let problems = reask_problems(&texts(&reqs[1]).remove(2).1);

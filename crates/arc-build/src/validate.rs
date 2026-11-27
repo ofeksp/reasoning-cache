@@ -212,16 +212,17 @@ fn parameters_checked(
     // Only a template with no other problem is matched: a missing or malformed slot never
     // gives the query back, and one problem at a time keeps the re-ask readable.
     if let Some(query) = query.filter(|_| problems.is_empty()) {
-        problems = seed_match(p, query);
+        problems = seed_match(p, query, cfg.max_query_bytes);
     }
     problems
 }
 
 /// The seed match alone (D68 d): the mismatch problem of [`parameters_seeded`], if any, capped
-/// (D57 e); an empty list means the template gives back `query`.
+/// (D57 e); an empty list means the template, rendered as serve renders it under
+/// `max_query_bytes`, gives back `query` (D68 e's comparison).
 /// A template holding a secret marker ([`arc_llm::has_secret_marker`]) is not quoted.
-pub fn seed_match(p: &Parameters, query: &str) -> Vec<String> {
-    seed_match_scanned(p, query, &arc_llm::has_secret_marker)
+pub fn seed_match(p: &Parameters, query: &str, max_query_bytes: usize) -> Vec<String> {
+    seed_match_scanned(p, query, max_query_bytes, &arc_llm::has_secret_marker)
 }
 
 /// [`seed_match`], where the template's excerpts are withheld when `secret` flags the
@@ -230,6 +231,7 @@ pub fn seed_match(p: &Parameters, query: &str) -> Vec<String> {
 pub fn seed_match_scanned(
     p: &Parameters,
     query: &str,
+    max_query_bytes: usize,
     secret: &dyn Fn(&str) -> bool,
 ) -> Vec<String> {
     let mut problems = Capped::default();
@@ -238,6 +240,7 @@ pub fn seed_match_scanned(
         &p.template,
         &p.parameters,
         query,
+        max_query_bytes,
         quote_template,
         &mut problems,
     );
