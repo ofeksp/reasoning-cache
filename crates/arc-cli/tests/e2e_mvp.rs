@@ -190,13 +190,15 @@ fn run_with(cmd: &mut Command, input: Option<Vec<u8>>, timeout: Duration) -> Out
     panic!("{cmd:?} did not finish within {timeout:?}");
 }
 
-/// Whether process group `group` has a member (`kill -0 -- -<group>`).
+/// Whether process group `group` has a member (`kill -0 -- -<group>`). A probe that cannot
+/// run counts as alive, so it never skips the SIGKILL; a failing probe (no such group, or one
+/// not ours) counts as gone.
 fn group_alive(group: u32) -> bool {
     Command::new("kill")
         .args(["-0", "--", &format!("-{group}")])
         .stderr(Stdio::null())
         .status()
-        .is_ok_and(|s| s.success())
+        .map_or(true, |s| s.success())
 }
 
 /// Whether process `pid` has gone, waiting up to 5 s for it to go (a killed process may take
