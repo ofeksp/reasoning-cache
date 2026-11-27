@@ -1,0 +1,39 @@
+q6-spike report (D65): cap $4.000000
+role-config S model=claude-opus-5-5 effort=high max_tokens=16000 cache=none
+role-config B model=claude-opus-5-5 effort=high max_tokens=16000 cache=5m
+role-config J model=claude-opus-5-5 effort=high max_tokens=16000 cache=none
+role-config T model=claude-haiku-5-5 effort=low max_tokens=2048 cache=none
+call 1 S solve served=claude-opus-5-5 in=77 out=83 cache_read=0 cache_write=0 bytes=436 format=no stop=end_turn reserved=$0.355837 cost=$0.001968 ms=1485
+call 2 B phase 1 served=claude-opus-5-5 in=701 out=58 cache_read=0 cache_write=0 bytes=1835 format=yes schema_bytes=162 excess=-1134 stop=end_turn reserved=$0.404193 cost=$0.003964 ms=1964
+call 3 B phase 2 served=claude-opus-5-5 in=2181 out=205 cache_read=0 cache_write=0 bytes=4390 format=yes schema_bytes=2050 excess=-2209 stop=end_turn reserved=$0.426677 cost=$0.012824 ms=3799
+call 4 B phase 3 served=claude-opus-5-5 in=2662 out=546 cache_read=0 cache_write=0 bytes=6270 format=yes schema_bytes=1561 excess=-3608 stop=end_turn reserved=$0.443221 cost=$0.021568 ms=5634
+call 5 B phase 4 served=claude-opus-5-5 in=1579 out=385 cache_read=0 cache_write=0 bytes=4210 format=yes schema_bytes=546 excess=-2631 stop=end_turn reserved=$0.425093 cost=$0.014016 ms=3947
+call 6 J verdict served=claude-opus-5-5 in=984 out=17 cache_read=0 cache_write=0 bytes=2697 format=yes schema_bytes=174 excess=-1713 stop=end_turn reserved=$0.411779 cost=$0.004276 ms=1180
+call 7 T extraction served=claude-haiku-5-5 in=1214 out=18 cache_read=0 cache_write=0 bytes=2952 format=yes schema_bytes=585 excess=-1738 stop=end_turn reserved=$0.013385 cost=$0.000131 ms=1256
+role S calls=1 reserved=1 refused=0 in=77 out=83 cache_read=0 cache_write=0 cost=$0.001968
+role B calls=4 reserved=4 refused=0 in=7123 out=1194 cache_read=0 cache_write=0 cost=$0.052372
+role J calls=1 reserved=1 refused=0 in=984 out=17 cache_read=0 cache_write=0 cost=$0.004276
+role T calls=1 reserved=1 refused=0 in=1214 out=18 cache_read=0 cache_write=0 cost=$0.000131
+total calls=7 reserved=7 refused=0 in=9398 out=1312 cache_read=0 cache_write=0 cost=$0.058747
+guard:
+run q6-spike-20261127T132757Z-25733
+role   calls  refused  open           cost
+S          1        0     0      $0.001968
+B          4        0     0      $0.052372
+T          1        0     0      $0.000131
+G          0        0     0      $0.000000
+J          1        0     0      $0.004276
+total                           $0.058747
+n-check claude-opus-5-5 structured_output_tokens=4096 max_excess=-1134 (call 2) status=ok
+n-check claude-haiku-5-5 structured_output_tokens=4096 max_excess=-1738 (call 7) status=ok
+prompt-cache B cache_write=0 cache_read=0 reasks=0
+prompt-cache note: B's Phases 1-4 request no caching (D70 c), so nothing is read back
+outcome S solve: pass tries=1
+outcome B phase 1: pass tries=1
+outcome B phase 2: pass tries=1
+outcome B phase 3: pass tries=1
+outcome B phase 4: pass tries=1
+outcome J verdict: pass tries=1
+outcome T extraction: pass tries=1
+plumbing: ok
+result: PASS
