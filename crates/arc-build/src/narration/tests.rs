@@ -540,3 +540,100 @@ fn another_crate_named_arc_guest_disables_the_qualified_path() {
         "use arc_guest;\n{IMPORT}pub fn run() {{ narrate(\"x\"); }}"
     ));
 }
+
+/// The counted sites' lines of a source the check passes (host faults and refusals fail).
+fn site_lines(src: &str) -> Vec<usize> {
+    counted_sites(src, &BuilderConfig::default())
+        .unwrap()
+        .unwrap()
+}
+
+/// M5/10a A1: a `narrate` in a comment, in a string literal, an empty `narrate("")`, a call in
+/// an unreached function and a method `x.narrate(..)` are not sites; the real calls are, with
+/// their 1-based lines (a call spread over lines is at its `narrate` token's line).
+#[test]
+fn counted_sites_are_the_checks_sites_with_their_lines() {
+    let src = "use arc_guest::{load, narrate, store};\n\
+               // narrate(\"in a comment\");\n\
+               fn helper() -> Result<(), String> {\n\
+               \x20   narrate(\"in a helper\")\n\
+               }\n\
+               fn unreached() { narrate(\"never reached\"); }\n\
+               pub fn run() -> Result<(), String> {\n\
+               \x20   let s = \"narrate(\\\"in a string\\\")\";\n\
+               \x20   narrate(\"\")?;\n\
+               \x20   s.narrate(\"a method\");\n\
+               \x20   arc_guest::narrate(\"first\")?;\n\
+               \x20   helper()?;\n\
+               \x20   narrate(\n\
+               \x20       &format!(\"spread {}\", s),\n\
+               \x20   )\n\
+               }\n";
+    assert_eq!(site_lines(src), vec![4, 11, 13]);
+}
+
+/// Two sites on one line are two sites (each counts once, as in the check).
+#[test]
+fn counted_sites_keep_two_sites_on_one_line() {
+    let src = format!("{IMPORT}pub fn run() {{ narrate(\"a\"); narrate(\"b\"); }}");
+    assert_eq!(site_lines(&src), vec![2, 2]);
+}
+
+/// A source the check refuses gives the check's own problems, not sites: the rule is shared.
+#[test]
+fn counted_sites_refuse_what_the_check_refuses() {
+    let config = BuilderConfig::default();
+    for src in [
+        format!("{IMPORT}pub fn run() {{ if a {{}} }}"),
+        "pub fn run() { narrate(\"x\"); }".to_owned(),
+        "fn run(".to_owned(),
+        "x".repeat(config.max_narration_source_bytes + 1),
+    ] {
+        let problems = counted_sites(&src, &config).unwrap().unwrap_err();
+        assert_ne!(problems, Vec::<String>::new());
+        assert_eq!(problems, check(&src, &config), "{src}");
+    }
+}
+
+/// Lines count `\n` only: a `\r` does not start a line.
+#[test]
+fn counted_sites_count_lines_on_newline_only() {
+    let src = format!("{IMPORT}// a\r comment\r\npub fn run() {{\r\n narrate(\"a\");\r\n}}");
+    assert_eq!(site_lines(&src), vec![4]);
+}
+
+/// A `branches_per_narration` of 0 (refused by `BuilderConfig::validate`, but reachable
+/// through the public API with a hand-made config) is a typed config error before any parse,
+/// never a division by zero (round-1 triage #5).
+#[test]
+fn zero_branches_per_narration_is_a_config_error_not_a_panic() {
+    let mut config = BuilderConfig::default();
+    config.branches_per_narration = 0;
+    let src = format!("{IMPORT}pub fn run() {{ if a {{ narrate(\"x\"); }} }}");
+    for result in [
+        counted_sites(&src, &config).map(|_| ()),
+        super::check(&src, &config).map(|_| ()),
+        // Before the parse thread: even an unparsable source gives the config error.
+        counted_sites("fn run(", &config).map(|_| ()),
+    ] {
+        assert!(
+            matches!(
+                result,
+                Err(NarrationError::Config(ConfigError::Zero {
+                    field: "branches_per_narration"
+                }))
+            ),
+            "{result:?}"
+        );
+    }
+}
+
+/// A site whose path is split over lines (`arc_guest` / `::narrate(..)`) is listed at the
+/// `narrate` token's line, the path's last segment (round-1 triage #10).
+#[test]
+fn counted_sites_place_a_split_path_at_its_narrate_token() {
+    let src = format!("{IMPORT}pub fn run() {{\n    arc_guest\n        ::narrate(\"x\");\n}}\n");
+    assert_eq!(site_lines(&src), vec![4]);
+    let src = format!("{IMPORT}pub fn run() {{\n    arc_guest::\n\n narrate(\"x\");\n}}\n");
+    assert_eq!(site_lines(&src), vec![5]);
+}

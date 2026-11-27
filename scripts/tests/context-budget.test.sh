@@ -7,6 +7,7 @@
 # Run: scripts/tests/context-budget.test.sh
 # gate-weight: 8
 set -euo pipefail
+. "$(dirname "$0")/../lib/env-reset.sh" && gate_env_reset || exit 1
 here="$(cd "$(dirname "$0")" && pwd)"
 repo="$(cd "$here/../.." && pwd)"
 script="${CONTEXT_BUDGET_SCRIPT:-$here/../context-budget}"
@@ -482,6 +483,53 @@ printf '{"agentType":"reviewer-tests","inheritedWorktreePath":"%s"}' "$w3r" >"${
 touch -t 202601040000 "$c3l"; touch -t 202601050000 "$c3r"
 (cd "$w3" && set +e && "$script" >"$tmp/cout" 2>"$tmp/cerr"; echo $? >"$tmp/rc")
 [[ "$(cat "$tmp/rc")" == 0 ]] && grep -q 'agent=c3lead' "$tmp/cout" && ok "C2 an agent with inheritedWorktreePath does not own the worktree" || bad "C2 inherited: $(cat "$tmp/cout" "$tmp/cerr")"
+# M5/09b fix round 1 (Codex r1 #4): --recent's 64 KiB meta cap is its own; here a reviewer meta
+# padded past it still says inheritedWorktreePath, so the lead stays the worktree's agent.
+perl -e 'printf "{\"agentType\":\"reviewer-tests\",\"inheritedWorktreePath\":\"%s\",\"pad\":\"%s\"}", $ARGV[0], "x" x 70000' "$w3r" >"${c3r%.jsonl}.meta.json"
+(cd "$w3" && set +e && "$script" >"$tmp/cout" 2>"$tmp/cerr"; echo $? >"$tmp/rc")
+[[ "$(cat "$tmp/rc")" == 0 ]] && grep -q 'agent=c3lead' "$tmp/cout" && ok "C2 a padded (> 64 KiB) inherited meta still does not own the worktree" || bad "C2 padded inherited: $(cat "$tmp/cout" "$tmp/cerr")"
+printf '{"agentType":"reviewer-tests","inheritedWorktreePath":"%s"}' "$w3r" >"${c3r%.jsonl}.meta.json"
+# Codex r2 #2: an unrelated agent's 64 GiB sparse meta is read only up to its 16 MiB cap (that
+# candidate is skipped), so the lookup still finds the lead.
+# M5/09b r3 (Codex r2 #5): its first cwd is this worktree and it is the newest, so treating the
+# oversized meta as an empty one (the cwd fallback) would pick it over the lead. No wall-clock
+# assertion (tests r2: it could flake under load); a 60 s kill (exit 124) stands for "read whole".
+fx "$proj/sess7/subagents/agent-hugemeta.jsonl" "$w3r" 5
+touch -t 202601060000 "$proj/sess7/subagents/agent-hugemeta.jsonl"
+python3 -I -c 'import sys
+with open(sys.argv[1], "wb") as f: f.seek(64 << 30); f.write(b"}")' "$proj/sess7/subagents/agent-hugemeta.meta.json"
+(cd "$w3" && set +e && python3 -I -c '
+import subprocess, sys
+try: sys.exit(subprocess.run(sys.argv[1:], timeout=60).returncode)
+except subprocess.TimeoutExpired: sys.exit(124)
+' "$script" >"$tmp/cout" 2>"$tmp/cerr"; echo $? >"$tmp/rc")
+[[ "$(cat "$tmp/rc")" == 0 ]] && grep -q 'agent=c3lead' "$tmp/cout" &&
+  ok "C2 a 64 GiB sparse meta of another agent is not read whole; the lookup still works" || bad "C2 huge meta: rc $(cat "$tmp/rc") $(cat "$tmp/cout" "$tmp/cerr")"
+rm -f "$proj/sess7/subagents/agent-hugemeta.meta.json" "$proj/sess7/subagents/agent-hugemeta.jsonl"
+# reviewer-tests r2: the CLI's own meta cap is 16 MiB, not --recent's 64 KiB: a lead whose meta is
+# padded past 64 KiB is still the worktree's agent. (M5/09b r3, Codex r3 #4: for this case the
+# lead's first cwd is elsewhere, so only its padded meta's worktreePath can make it the agent.)
+mv "$c3l" "$tmp/c3l.keep"; fx "$c3l" "$tmp/elsewhere" 210000; touch -t 202601040000 "$c3l"
+perl -e 'printf "{\"agentType\":\"lead\",\"worktreePath\":\"%s\",\"pad\":\"%s\"}", $ARGV[0], "x" x 70000' "$w3r" >"${c3l%.jsonl}.meta.json"
+(cd "$w3" && set +e && "$script" >"$tmp/cout" 2>"$tmp/cerr"; echo $? >"$tmp/rc")
+[[ "$(cat "$tmp/rc")" == 0 ]] && grep -q 'agent=c3lead' "$tmp/cout" && ok "reviewer: a lead meta over 64 KiB still owns its worktree (CLI)" || bad "reviewer: padded lead meta: rc $(cat "$tmp/rc") $(cat "$tmp/cout" "$tmp/cerr")"
+mv "$tmp/c3l.keep" "$c3l"
+printf '{"agentType":"lead","worktreePath":"%s"}' "$w3r" >"${c3l%.jsonl}.meta.json"
+# reviewer-tests r2: a meta over 16 MiB makes its transcript no candidate, even when its first cwd
+# is this worktree and it is the newest.
+fx "$proj/sess8/subagents/agent-hugecwd.jsonl" "$w3r" 5
+python3 -I -c 'import sys
+with open(sys.argv[1], "wb") as f: f.seek(17 << 20); f.write(b"}")' "$proj/sess8/subagents/agent-hugecwd.meta.json"
+touch -t 202601060000 "$proj/sess8/subagents/agent-hugecwd.jsonl"
+(cd "$w3" && set +e && "$script" >"$tmp/cout" 2>"$tmp/cerr"; echo $? >"$tmp/rc")
+[[ "$(cat "$tmp/rc")" == 0 ]] && grep -q 'agent=c3lead' "$tmp/cout" && ok "reviewer: a meta over 16 MiB is no candidate, not an empty meta" || bad "reviewer: huge meta with cwd: rc $(cat "$tmp/rc") $(cat "$tmp/cout" "$tmp/cerr")"
+rm -rf "$proj/sess8"
+# reviewer-tests r1 m9: --recent's usage errors exit 64.
+for a in "x 20" "30 0" "30" ""; do
+  # shellcheck disable=SC2086 # split on purpose
+  (set +e; "$script" --recent $a >/dev/null 2>"$tmp/cerr"; echo $? >"$tmp/rc")
+  [[ "$(cat "$tmp/rc")" == 64 ]] && grep -q "usage: --recent" "$tmp/cerr" && ok "--recent '$a' is a usage error (64)" || bad "--recent '$a': rc $(cat "$tmp/rc")"
+done
 # A sibling worktree whose name extends this one's is not an enclosing worktree.
 w4="$tmp/wt/lead-y2"; mkdir -p "$w4"
 (cd "$w4" && set +e && "$script" >"$tmp/cout" 2>"$tmp/cerr"; echo $? >"$tmp/rc")

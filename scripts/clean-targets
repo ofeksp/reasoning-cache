@@ -28,7 +28,8 @@
 #     gone only once idle for N days;
 #   - the contents of the gate-pr target (~/.cache/reasoning-cache/gate-pr-target) when it is above
 #     --gate-pr-cap-gb (default 20); the next gate-pr run builds cold. Its lock file stays.
-# It then lists stale worktrees (merged, gone, or no commit and no build for N days) with their
+# It then lists stale worktrees (merged, finished as above whether or not a target/ is left, gone,
+# or no commit and no build for N days; each once, with the first of those reasons) with their
 # branch, last activity and uncommitted / unpushed state, for the owner to decide. It never
 # removes a worktree.
 #
@@ -625,6 +626,8 @@ for ((i = 1; i < ${#wt_path[@]}; i++)); do
   built="$( [[ -d "$w/target" && ! -L "$w/target" ]] && find "$w/target" -maxdepth 3 -print0 2>/dev/null |
     perl -0ne 'chomp; my @s = lstat; $m = $s[9] if @s && $s[9] > ($m // 0); END { print $m // 0 }' || echo 0)"
   if n="$(merged_pr "${wt_head[$i]}")"; then why="merged (PR #$n at its HEAD)"
+  # M5/09b B3: the rule that frees a target/ (whether freed now, earlier or never built).
+  elif finished "$i" "$w"; then why="finished (contained in origin/main)"
   elif [[ -n "$b" ]] && gone "$b"; then why="gone on origin"
   elif ((ct < now - days * 86400 && built < now - days * 86400)); then why="no commit and no build for $days days"
   fi

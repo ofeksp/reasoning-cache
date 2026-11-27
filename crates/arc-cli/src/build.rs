@@ -861,17 +861,20 @@ fn write_outcome(o: &BuildOutcome, out: &mut dyn Write) -> io::Result<()> {
         &o.functions,
         o.attempts,
         o.spent,
+        o.secret_tuples_dropped,
         out,
     )
 }
 
-/// The success lines (D53 f), every untrusted string escaped.
+/// The success lines (D53 f), every untrusted string escaped; a last line counts the Stage 2
+/// tuples dropped because they may hold a secret (D68 b), only when there were any.
 pub(crate) fn write_outcome_lines(
     store_dir: &Path,
     entry_keys: &[String],
     functions: &[String],
     attempts: u8,
     spent: MicroUsd,
+    dropped: usize,
     out: &mut dyn Write,
 ) -> io::Result<()> {
     writeln!(out, "cache built (paper §2.2.1)")?;
@@ -884,6 +887,12 @@ pub(crate) fn write_outcome_lines(
     }
     writeln!(out, "attempts: {attempts}")?;
     writeln!(out, "spent: {spent} (bundled prices)")?;
+    if dropped > 0 {
+        writeln!(
+            out,
+            "stage 2 tuples dropped (they may hold a secret): {dropped}"
+        )?;
+    }
     out.flush()
 }
 

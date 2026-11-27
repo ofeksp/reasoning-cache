@@ -2,6 +2,7 @@
 # gate-weight: 10
 # Tests for scripts/watch-leads against a fake gh (scripts/tests/stub-gh). Run: scripts/tests/watch-leads.test.sh
 set -euo pipefail
+. "$(dirname "$0")/../lib/env-reset.sh" && gate_env_reset || exit 1
 here="$(cd "$(dirname "$0")" && pwd)"
 script="$here/../watch-leads"
 bin="$(mktemp -d)"; export STUB_DIR XDG_CACHE_HOME; STUB_DIR="$(mktemp -d)"; XDG_CACHE_HOME="$(mktemp -d)"

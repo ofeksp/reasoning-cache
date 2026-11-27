@@ -220,22 +220,121 @@ strip "$t/split.out" >"$t/split.txt"
   bad "B6: split jobs (exit $rc)" "$MARKS/split" "$t/split.txt"
 [[ "$(grep -c "^start a.test.sh" "$MARKS/order")" == 1 ]] && ok "B6: the split test's cases do not replace the normal runs" ||
   bad "B6: a.test.sh normal run" "$MARKS/order"
+# M5/09b B1: a split test that also says `# gate-jobs: covers` replaces the normal run of each
+# test it lists a job for (that job runs it); a test it does not list still runs on its own.
+r="$(mkrepo covers)"
+rm -f "$MARKS/order" "$MARKS/split"
+fake "$r" a.test.sh 'exit 0'
+fake "$r" b.test.sh 'exit 0'
+fake "$r" outer.test.sh '
+if [[ "${1:-}" == --gate-jobs ]]; then
+  printf "%s\t--controls\n" "$0"
+  printf "%s\t--case\t%s\n" "$(dirname "$0")/a.test.sh" "$(dirname "$0")/a.test.sh"
+  exit 0
+fi
+echo "job $*" >>"$MARKS/split"' '# gate-jobs: split
+# gate-jobs: covers'
+commit "$r"
+gate "$r" "$t/covers.out" GATE_SCRIPT_JOBS=4
+[[ $rc == 0 ]] && grep -q "^job --case .*/a.test.sh$" "$MARKS/split" && ! grep -q "^start a.test.sh" "$MARKS/order" &&
+  [[ "$(grep -c "^start b.test.sh" "$MARKS/order")" == 1 ]] &&
+  ok "B1: a covering split test's case replaces the covered test's normal run; an unlisted test runs once on its own" ||
+  bad "B1: covers (exit $rc)" "$MARKS/order" "$MARKS/split" "$t/covers.out"
 # The real git-env-isolation in the pool: its control cases are caught, and a leaky test is too.
 r="$(mkrepo a14)"
 cp "$here/git-env-isolation.test.sh" "$r/scripts/tests/"
-printf '#!/usr/bin/env bash\nexit 0\n' >"$r/scripts/test-gate-linux"; chmod +x "$r/scripts/test-gate-linux"
-fake "$r" clean.test.sh 'exit 0'
+printf '#!/usr/bin/env bash\n. "$(dirname "$0")/lib/env-reset.sh" && gate_env_reset || exit 1\nexit 0\n' >"$r/scripts/test-gate-linux"
+chmod +x "$r/scripts/test-gate-linux"
+# The env reset first: git-env-isolation requires it of every case (M5/09b B1).
+reset_hdr='set -euo pipefail
+. "$(dirname "$0")/../lib/env-reset.sh" && gate_env_reset || exit 1'
+fake "$r" clean.test.sh 'exit 0' "$reset_hdr"
 commit "$r"
 gate "$r" "$t/a14.out" GATE_SCRIPT_JOBS=4
 [[ $rc == 0 ]] && grep -q "ok   control: leak-hook.test.sh is caught" "$r/target/gate-script-tests/"*controls*.out &&
   grep -q "ok   control: leak-worktree.test.sh is caught" "$r/target/gate-script-tests/"*controls*.out &&
   ok "A14: git-env-isolation's two control cases are caught when run through the pool" ||
   bad "A14: controls (exit $rc)" "$t/a14.out" "$r/target/gate-script-tests/"*controls*.out
-fake "$r" sneaky.test.sh '[[ -n "${GIT_DIR:-}" ]] && printf x >>"$GIT_DIR/config"; exit 0'
+# M5/09b B1: each script test runs once, inside its isolation case (under the hostile
+# environment), and that job's output holds the test's own output.
+[[ "$(grep -c "^start clean.test.sh" "$MARKS/order")" == 1 ]] &&
+  grep -q "^--- output of clean.test.sh (run with the hostile environment)" "$r/target/gate-script-tests/"*tests_clean.test.sh.out &&
+  grep -q "^ok   clean.test.sh passes" "$r/target/gate-script-tests/"*tests_clean.test.sh.out &&
+  ok "B1: a new script test runs once, in its isolation case under the hostile environment" ||
+  bad "B1: clean.test.sh runs $(grep -c "^start clean.test.sh" "$MARKS/order") times" "$MARKS/clean.test.sh.env" "$t/a14.out"
+fake "$r" noisy.test.sh 'echo "noisy-own-output"; echo "FAIL noisy-check"; exit 1' "$reset_hdr"
+commit "$r"
+gate "$r" "$t/a14n.out" GATE_SCRIPT_JOBS=4
+[[ $rc != 0 ]] && strip "$t/a14n.out" | grep -q "FAILED: .*git-env-isolation.test.sh --case .*noisy.test.sh" &&
+  grep -q "noisy-own-output" "$r/target/gate-script-tests/"*tests_noisy.test.sh.out &&
+  ok "B1: a failing test fails its isolation job, and the job's output holds the test's whole output" ||
+  bad "B1: noisy (exit $rc)" "$t/a14n.out" "$r/target/gate-script-tests/"*tests_noisy.test.sh.out
+rm "$r/scripts/tests/noisy.test.sh"; commit "$r"
+# Codex r1 (09b): a test that would pass only with the hostile GIT_DIR set cannot hide behind the
+# single hostile run: it does not reset first, so its case fails, naming why.
+fake "$r" needsgitdir.test.sh '[[ -n "${GIT_DIR:-}" ]]'
+commit "$r"
+gate "$r" "$t/a14g.out" GATE_SCRIPT_JOBS=4
+[[ $rc != 0 ]] && strip "$t/a14g.out" | grep -q "FAILED: .*git-env-isolation.test.sh --case .*needsgitdir.test.sh" &&
+  grep -q "needsgitdir.test.sh does not reset the environment first" "$r/target/gate-script-tests/"*tests_needsgitdir.test.sh.out &&
+  ok "B1: a test without the env reset first fails its isolation case, named (it could depend on the hostile variables)" ||
+  bad "B1: needsgitdir (exit $rc)" "$t/a14g.out" "$r/target/gate-script-tests/"*tests_needsgitdir.test.sh.out
+rm "$r/scripts/tests/needsgitdir.test.sh"; commit "$r"
+# reviewer-tests r1 M1: the reset must be the first command, not just present: a test that reads a
+# hostile variable before it would pass only under the hostile environment.
+fake "$r" latereset.test.sh 'exit 0' 'set -euo pipefail
+[[ "${GATE_MIN_FREE_GB:-}" == 99999 ]] || exit 1
+. "$(dirname "$0")/../lib/env-reset.sh" && gate_env_reset || exit 1'
+commit "$r"
+gate "$r" "$t/a14l.out" GATE_SCRIPT_JOBS=4
+[[ $rc != 0 ]] && grep -q "latereset.test.sh does not reset the environment first" "$r/target/gate-script-tests/"*tests_latereset.test.sh.out &&
+  ok "B1: a test that reads a hostile variable before its env reset fails its isolation case" ||
+  bad "B1: latereset (exit $rc)" "$t/a14l.out" "$r/target/gate-script-tests/"*tests_latereset.test.sh.out
+rm "$r/scripts/tests/latereset.test.sh"; commit "$r"
+# A fixture's own isolation case dir: where its stdout (the case's <name>.out) is.
+case_dir='o="$(readlink "/proc/$$/fd/1" 2>/dev/null || lsof -a -p $$ -d 1 -Fn 2>/dev/null | sed -n "s/^n//p")"; d="$(dirname "$o")"'
+# Codex 8 (r1): with the reset first, a write into the sentinel still fails, for that reason. The
+# test finds its own case's sentinel next to its output file.
+fake "$r" sneaky.test.sh "$case_dir"'
+printf x >>"$d/sentinel/.git/config"; exit 0' "$reset_hdr"
 commit "$r"
 gate "$r" "$t/a14b.out" GATE_SCRIPT_JOBS=4
 [[ $rc != 0 ]] && strip "$t/a14b.out" | grep -q "FAILED: .*git-env-isolation.test.sh --case .*sneaky.test.sh" &&
-  ok "A14: a test that writes through GIT_DIR fails its own A14 job, named" || bad "A14: sneaky (exit $rc)" "$t/a14b.out"
+  grep -q "sneaky.test.sh changed the sentinel repo" "$r/target/gate-script-tests/"*tests_sneaky.test.sh.out &&
+  ok "A14: a test that writes into the sentinel repo fails its own A14 job, named, for that reason" ||
+  bad "A14: sneaky (exit $rc)" "$t/a14b.out" "$r/target/gate-script-tests/"*tests_sneaky.test.sh.out
+rm "$r/scripts/tests/sneaky.test.sh"; commit "$r"
+# R1 / Codex 1 (r1): the isolation case is the test's only run, so it runs the file by its path: a
+# passing test committed without its execute bit fails the gate, as its documented command would.
+fake "$r" noexec.test.sh 'exit 0' "$reset_hdr"
+chmod 644 "$r/scripts/tests/noexec.test.sh"; commit "$r"
+gate "$r" "$t/a14x.out" GATE_SCRIPT_JOBS=4
+[[ $rc != 0 ]] && strip "$t/a14x.out" | grep -q "FAILED: .*git-env-isolation.test.sh --case .*noexec.test.sh" &&
+  grep -q "cannot run .*noexec.test.sh" "$r/target/gate-script-tests/"*tests_noexec.test.sh.out &&
+  ok "B1: a test without its execute bit fails its isolation case (run by path)" ||
+  bad "B1: noexec (exit $rc)" "$t/a14x.out" "$r/target/gate-script-tests/"*tests_noexec.test.sh.out
+rm "$r/scripts/tests/noexec.test.sh"; commit "$r"
+# Codex 2 (r1): a child left by a covered test is judged at the test's own exit, not after the
+# case's post-test snapshot: a git wrapper makes that snapshot wait 2 s, past the child's 1 s.
+mkdir -p "$t/slowgit"
+cat >"$t/slowgit/git" <<EOF
+#!/bin/sh
+# git -C <case dir>/sentinel ...: the first call after the test made its marker waits 2 s.
+if [ "\$1" = -C ] && [ -e "\${2%/sentinel}/lingers.done" ]; then rm -f "\${2%/sentinel}/lingers.done"; : >"\$MARKS/slowsnap"; sleep 2; fi
+exec "$(command -v git)" "\$@"
+EOF
+chmod +x "$t/slowgit/git"
+fake "$r" lingers.test.sh "$case_dir"'
+(exec sleep 1) >/dev/null 2>&1 </dev/null &
+: >"$d/lingers.done"; exit 0' "$reset_hdr"
+commit "$r"
+gate "$r" "$t/a14s.out" GATE_SCRIPT_JOBS=4 PATH="$t/slowgit:$PATH"
+[[ $rc != 0 ]] && strip "$t/a14s.out" | grep -q "FAILED: .*git-env-isolation.test.sh --case .*lingers.test.sh" &&
+  grep -q "left processes behind" "$r/target/gate-script-tests/"*tests_lingers.test.sh.out &&
+  [[ -e "$MARKS/slowsnap" ]] &&
+  ok "B7: a covered test's one-second child fails its case even when the post-test snapshot is slow" ||
+  bad "B7: lingers (exit $rc; snapshot delayed: $([[ -e "$MARKS/slowsnap" ]] && echo yes || echo no))" "$t/a14s.out" "$r/target/gate-script-tests/"*tests_lingers.test.sh.out
+rm "$r/scripts/tests/lingers.test.sh"; commit "$r"
 
 # --- B7: a test that leaves a process behind fails, naming it; nothing of it is left ------------
 r="$(mkrepo leak)"
@@ -270,6 +369,32 @@ rc=$?; set -e
 sleep 0.2
 [[ $rc != 0 ]] && grep -q "cannot read the process table" "$t/badps.out" && ! running "$(cat "$MARKS/badps-child.pid")" &&
   ok "B7: when ps fails, the test fails and its group is stopped anyway" || bad "B7: failing ps (exit $rc)" "$t/badps.out"
+# M5/09b r3 (Codex r2 #3): a TERM that reaches run-in-group after its child is in its own group
+# but before the handlers are installed still stops that group. A copy with a barrier right after
+# the parent's setpgid holds the supervisor in that window while the TERM arrives.
+barrier='{ my $m; open($m, ">", "$ENV{MARKS}/rig.barrier") and close $m; my $i = 0; sleep 0.05 while !-e "$ENV{MARKS}/rig.release" && $i++ < 200; }'
+if awk -v b="$barrier" '{ print } $0 == "setpgid($pid, $pid);" { print b; n++ } END { exit n != 1 }' "$here/../lib/run-in-group" >"$t/rig-barrier"; then
+  rm -f "$MARKS/rig.barrier" "$MARKS/rig.release" "$MARKS/rig-child.pid"
+  perl "$t/rig-barrier" 0 1 bash -c 'echo $$ >"$MARKS/rig-child.tmp" && mv "$MARKS/rig-child.tmp" "$MARKS/rig-child.pid" && exec sleep 30' >"$t/rig.out" 2>&1 &
+  rig=$!; pids+=("$rig")
+  rigchild=""
+  if waitfile "$MARKS/rig.barrier" && waitfile "$MARKS/rig-child.pid"; then rigchild="$(cat "$MARKS/rig-child.pid")"; fi
+  # Only a positive pid goes to the cleanup's kill -9 (0 would signal this test's own group).
+  if [[ "$rigchild" =~ ^[1-9][0-9]*$ ]]; then
+    pids+=("$rigchild")
+    kill -TERM "$rig" || true; sleep 0.3; touch "$MARKS/rig.release"
+    set +e; wait "$rig"; rc=$?; set -e
+    sleep 0.2
+    [[ $rc == 143 ]] && ! running "$rigchild" && grep -q "got SIGTERM" "$t/rig.out" &&
+      ok "B7: a TERM between the child's setpgid and the handlers still stops the child's group" ||
+      bad "B7: early TERM (exit $rc, child $rigchild running: $(running "$rigchild" && echo yes || echo no))" "$t/rig.out"
+  else
+    touch "$MARKS/rig.release"
+    bad "B7: barrier copy never reached its window (child pid '$rigchild')" "$t/rig.out"
+  fi
+else
+  bad "B7: run-in-group has no single 'setpgid(\$pid, \$pid);' line for the barrier copy"
+fi
 
 # --- B6: the slot holder (an enclosing gate / gate-pr) dies mid-phase: no new script test ------
 r="$(mkrepo slotholder)"

@@ -3,27 +3,47 @@
 # (docs/ORCHESTRATION.md, Manager; the /manager skill runs it first). It only gathers facts and
 # changes nothing: manager leases, open PRs against the lead assignments recorded in
 # docs/handoffs/manager.md, proposals waiting for triage (docs/proposals/), the next free decision
-# number, gate slot holders, load and free disk.
+# number, live subagent context, gate slot holders, load and free disk.
 #
 # Usage: scripts/manager-status [--track <t>]
 #   --track <t>  the track whose lease this session should hold (default `main`)
+#   -h, --help   this text
 #
 # Lead assignments are the `<label>=pr:<n>[@<epoch>]` / `<label>=branch:<b>[@<epoch>]` tokens in
 # the "Active lead assignments" paragraph of docs/handoffs/manager.md (the arguments for
 # scripts/watch-leads). Lines marked `check:` need a look: an assignment whose PR is no longer
 # open, or an open PR no assignment covers.
 #
+# Subagents (M5/09b B5): one line per subagent transcript of this repository written in the last
+# MANAGER_STATUS_SUBAGENT_MIN minutes (default 30), newest first, at most
+# MANAGER_STATUS_SUBAGENT_MAX of them read (default 20; the rest are only counted): agent id,
+# type, current context and, when the whole transcript is within the read bound, its peak,
+# measured as scripts/context-budget measures them (its `--recent` mode). Bytes read per
+# transcript: its last 2 MiB (context-budget's hook-mode bound) plus the one byte before them;
+# for a transcript over 2 MiB whose meta names no worktree, also its first 256 KiB (to find its
+# first cwd); and its meta file, up to 64 KiB plus one byte (a larger one counts as absent). A meta worktree
+# or cwd over 4096 characters names no checkout and is not resolved. "This repository": the Claude
+# Code project dirs ${CLAUDE_CONFIG_DIR:-~/.claude}/projects/<path> for the path of each checkout
+# of it (`git worktree list`: the main checkout and every linked worktree; every non-alphanumeric
+# character of the path becomes `-`, as Claude Code names them), and the
+# <session>/subagents/agent-<id>.jsonl files in them whose metadata (meta worktree, else first
+# cwd) names one of those checkouts. Numbers and ids only, never transcript text; an unreadable,
+# malformed or too large transcript is skipped and never fails the command; "none" when there is
+# none or no such dir; a `check:` line when context-budget itself fails. A malformed MIN or MAX
+# falls back to its default.
+#
 # Exit codes: 0 printed (with or without `check:` lines); 1 gh could not list PRs; 64 usage.
 # Test knobs: MANAGER_STATUS_HANDOFF (handoff file), MANAGER_STATUS_PROPOSALS (proposals dir),
 # MANAGER_STATUS_NEXT_DECISION (command run instead of scripts/next-decision, which fetches and
-# calls gh).
+# calls gh), CLAUDE_CONFIG_DIR (where the projects dir is looked for).
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
-usage() { sed -n '7,8p' "$0" >&2; exit 64; }
+usage() { sed -n '8,10p' "$0" >&2; exit 64; }
 track=main
 while (($#)); do
   case "$1" in
+    -h | --help) sed -n '2,/^set -euo/{/^set -euo/d;s/^# \{0,1\}//;p;}' "$0"; exit 0 ;;
     --track) track="${2:-}"; shift 2 || usage ;;
     *) usage ;;
   esac
@@ -109,6 +129,32 @@ echo "-- decisions"
 nd="${MANAGER_STATUS_NEXT_DECISION:-$here/next-decision}"
 if out="$("$nd" 2>&1)"; then sed 's/^/   /' <<<"$out"
 else echo "check: next-decision failed: $(tail -n 1 <<<"$out")"; fi
+
+sub_min="${MANAGER_STATUS_SUBAGENT_MIN:-30}" sub_max="${MANAGER_STATUS_SUBAGENT_MAX:-20}"
+[[ "$sub_min" =~ ^[0-9]{1,5}$ ]] || sub_min=30
+[[ "$sub_max" =~ ^[0-9]{1,4}$ ]] && ((10#$sub_max >= 1)) || sub_max=20
+sub_min=$((10#$sub_min)) sub_max=$((10#$sub_max))
+echo "-- subagents (transcripts written in the last $sub_min min; at most $sub_max read, newest first)"
+checkouts=()
+# NUL-delimited, so a checkout path with a newline stays whole (Codex r1 #7).
+while IFS= read -r -d '' field; do
+  [[ "$field" == "worktree "?* ]] && checkouts+=("${field#worktree }")
+done < <(git -C "$root" worktree list --porcelain -z 2>/dev/null || true)
+sub_out="" any=""
+if ((${#checkouts[@]})); then
+  # A failure is said, never shown as "none" (reviewer-rust r1 m3). Its stderr is context-budget's
+  # own message or a Python error line, never transcript text (--recent prints none).
+  if ! sub_out="$("$here/context-budget" --recent "$sub_min" "$sub_max" "${checkouts[@]}" 2>&1)"; then
+    echo "check: context-budget --recent failed: $(tail -n 1 <<<"$sub_out")"; sub_out="" any=1
+  fi
+fi
+while IFS= read -r l; do
+  case "$l" in
+    agent=*) echo "   $l"; any=1 ;;
+    more=*) echo "   ${l#more=} more active transcript(s) not read (at most $sub_max)"; any=1 ;;
+  esac
+done <<<"$sub_out"
+[[ -n "$any" ]] || echo "   none"
 
 echo "-- gate slots"
 slots="$base/reasoning-cache/gate-slots"
