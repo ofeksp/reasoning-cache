@@ -320,6 +320,7 @@ gets close, lower the `cold-build` group to max 1 (`.config/nextest.toml`) befor
 - **Active lead assignments** for `scripts/watch-leads` (label=pr:<n>|branch:<b>@<start epoch>):
   add one line per lead when spawning it, remove it at merge. Keep them in this
   paragraph (no blank line before them): `scripts/manager-status` reads them from here.
+  m5-10=pr:235@1795764810
   m5-08g=pr:227@1795761399
 
 ## Owner's ideas
@@ -343,6 +344,7 @@ The queue of record is `docs/owner-questions.md` (Q1–Q3 open); this list is a 
 
 ## Decided by the user so far
 - **2026-11-26, showcase slice M5/10 after 08g:** the user wants a live-lite-style run where they see everything (generated code, every step, serves of reworded and new-number variants, the narration, a cache with several functions). Manager's plan (PLAN M5 row), user: "Yes, add it". The live build/record run needs the user's go with the exact figure.
+- **2026-11-27, showcase 10c (spec #235):** user approved the live-run cap: worst case **$12.00** (build `ARC_BUDGET_USD=8`, S solve $0.50, 7 serves × $0.50; `demo/showcase/caps.env`; expected ~$1.10); runs only after 10b1 and 10b2 merge, manager tells the user before starting. Q1 recording live serves: "Opt-in flag" (a new serve flag allows `ARC_RECORD` only for questions from committed demo files; normal live serves keep refusing, F2), after the manager explained why serves refuse to record. Q2 `--judge-committee 2` for the showcase build only and Q3 live S solve: "Keep both".
 - **2026-11-26, subagent context goal:** about 300k or below per subagent (proposal `2026-11-26-subagent-context-budget`, accepted as tooling/05, lead running). Interim rule sent to running leads: fresh implementer per fix round.
 - **2026-11-26, paid recording for calibration and `e2e_mvp`:** the user: "same as live-lite - this run is so cheap that i have no problem that you'll run it yourself whenever you want". The manager may run that slice's real T/S recording without asking (never a lead or subagent); the slice spec sets a hard per-run cap through the budget guard (manager's proposal: $1 per run), and the run is reported to the user afterwards. Covers only that recording, not `gate live` or other paid runs.
 - **2026-11-26, 08a in parallel:** the user agreed to a second lead for 08a (clap, `arc-cli`) alongside 08d–08f (`arc-serve`); the M5/08 lead skips 08a and pulls main before 08g.
