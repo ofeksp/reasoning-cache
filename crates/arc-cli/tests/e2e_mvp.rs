@@ -74,8 +74,16 @@ const PASS: [(&str, &[&str], Option<&str>, bool); 7] = [
 /// Most bytes read from one recorded or replayed file (spec C2b, Bounds).
 const READ_CAP: u64 = 1 << 20;
 
-/// Kills a showcase run that does not finish (it compiles the cache's guests on a debug `arc`).
+/// Stops a showcase run that does not finish (it compiles the cache's guests on a debug `arc`).
 const TIMEOUT: Duration = Duration::from_secs(600);
+
+/// Stops the `path_of` helper (`script_path_of`), which reads one stderr.
+const PATH_OF_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long a timed-out group has after SIGTERM before SIGKILL: `arc build` handles SIGTERM
+/// itself (D53) and can stop the guest Cargo it started in a process group of its own, which
+/// a SIGKILL of this group would leave running.
+const GRACE: Duration = Duration::from_secs(10);
 
 fn read(path: &Path) -> String {
     let mut bytes = Vec::new();
@@ -124,36 +132,58 @@ fn clean(program: &Path, home: &Path, tmp: &Path) -> Command {
         .env("XDG_DATA_HOME", home.join(".local/share"))
         .env("TMPDIR", tmp)
         .env("CARGO_HOME", real_var("CARGO_HOME", ".cargo"))
-        .env("RUSTUP_HOME", real_var("RUSTUP_HOME", ".rustup"))
-        .stdin(Stdio::null());
+        .env("RUSTUP_HOME", real_var("RUSTUP_HOME", ".rustup"));
     cmd
 }
 
-/// Runs `cmd` in a new process group of its own, so a time-out kills the script and the step it
-/// is running (only that group, which this test created).
-fn run(cmd: &mut Command) -> Output {
-    let child = cmd
+/// Runs `cmd` in a new process group of its own with `input` on its stdin (or none), so a
+/// time-out stops the script and the step it is running (only that group, which this test
+/// created): SIGTERM, then SIGKILL if the group is still there after [`GRACE`].
+fn run_with(cmd: &mut Command, input: Option<Vec<u8>>, timeout: Duration) -> Output {
+    use std::io::Write as _;
+    let mut child = cmd
         .process_group(0)
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
     let group = child.id();
+    let stdin = child.stdin.take();
     let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || tx.send(child.wait_with_output()));
-    if let Ok(output) = rx.recv_timeout(TIMEOUT) {
-        output.unwrap()
-    } else {
+    std::thread::spawn(move || {
+        if let (Some(mut pipe), Some(bytes)) = (stdin, input) {
+            // A child that exits early closes the pipe: its status tells why.
+            pipe.write_all(&bytes).ok();
+        }
+        tx.send(child.wait_with_output())
+    });
+    if let Ok(output) = rx.recv_timeout(timeout) {
+        return output.unwrap();
+    }
+    let signal = |name: &str| {
         Command::new("kill")
-            .arg("-KILL")
+            .arg(format!("-{name}"))
             .arg("--")
             .arg(format!("-{group}"))
             .status()
             .ok();
-        // Reap the script (its pipes close once the whole group is gone).
+    };
+    signal("TERM");
+    if rx.recv_timeout(GRACE).is_err() {
+        signal("KILL");
+        // Reap the child (its pipes close once the whole group is gone).
         rx.recv_timeout(Duration::from_secs(10)).ok();
-        panic!("the showcase did not finish within {TIMEOUT:?}");
     }
+    panic!("{cmd:?} did not finish within {timeout:?}");
+}
+
+fn run(cmd: &mut Command) -> Output {
+    run_with(cmd, None, TIMEOUT)
 }
 
 fn text(bytes: &[u8]) -> String {
@@ -205,36 +235,44 @@ fn decimal(value: &str) -> String {
     }
 }
 
+/// Whether `stderr` has the close line of the serve's own span (`… serve{…}: <target>: close
+/// time.busy=…`, not a child span's), as `e2e_serve_cli` matches it: the trace was on, so a
+/// missing `equivalence` close is evidence and not an empty stderr.
+fn serve_span_closed(stderr: &str) -> bool {
+    stderr.lines().any(|line| {
+        line.split_once(" serve{")
+            .and_then(|(_, rest)| rest.split_once("}: "))
+            .and_then(|(_, rest)| rest.split_once(": "))
+            .is_some_and(|(target, tail)| {
+                !target.is_empty()
+                    && !target.contains(char::is_whitespace)
+                    && tail.starts_with("close time.busy=")
+            })
+    })
+}
+
 /// The path `scripts/lib/showcase_report.py`'s own `path_of` reads from a `--trace info`
 /// stderr and an outcome (B3'): the script runs under `python3 -I -B` with the stderr on its
-/// stdin, so this test and the report's summary cannot drift apart.
+/// stdin, so this test and the report's summary cannot drift apart. It runs
+/// through [`run_with`], bounded by [`PATH_OF_TIMEOUT`].
 fn script_path_of(stderr: &str, outcome: &str) -> String {
-    use std::io::Write as _;
     let script = repo().join("scripts/lib/showcase_report.py");
     let program = "import importlib.util, sys\n\
         spec = importlib.util.spec_from_file_location('showcase_report', sys.argv[1])\n\
         mod = importlib.util.module_from_spec(spec)\n\
         spec.loader.exec_module(mod)\n\
         sys.stdout.write(mod.path_of(sys.stdin.read(), sys.argv[2]))\n";
-    let mut child = Command::new("python3")
-        .arg("-I")
-        .arg("-B")
-        .arg("-c")
-        .arg(program)
-        .arg(&script)
-        .arg(outcome)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(stderr.as_bytes())
-        .unwrap();
-    let out = child.wait_with_output().unwrap();
+    let out = run_with(
+        Command::new("python3")
+            .arg("-I")
+            .arg("-B")
+            .arg("-c")
+            .arg(program)
+            .arg(&script)
+            .arg(outcome),
+        Some(stderr.as_bytes().to_vec()),
+        PATH_OF_TIMEOUT,
+    );
     assert!(out.status.success(), "{}", text(&out.stderr));
     text(&out.stdout)
 }
@@ -315,7 +353,7 @@ fn recorded_showcase_replays_and_passes_the_mvp() {
         }
     }
 
-    // Each serve's first line and answer line equal the recording.
+    // Each serve's stdout equals the recording byte for byte.
     for (variant, ..) in PASS {
         let name = STEPS
             .iter()
@@ -325,18 +363,11 @@ fn recorded_showcase_replays_and_passes_the_mvp() {
             step(&run_dir, name, "stdout"),
             step(&recorded, name, "stdout"),
         );
-        assert_eq!(
-            now.lines().next(),
-            then.lines().next(),
-            "{name}: first line"
+        assert_eq!(now, then, "{name}: stdout");
+        assert!(
+            now.lines().any(|l| l.starts_with("answer ")),
+            "{name}: {now}"
         );
-        let answer_line = |s: &str| {
-            s.lines()
-                .find(|l| l.starts_with("answer "))
-                .map(str::to_owned)
-        };
-        assert_eq!(answer_line(&now), answer_line(&then), "{name}: answer line");
-        assert!(answer_line(&now).is_some(), "{name}: {now}");
     }
 
     // `arc calibrate` on the recorded vectors writes the committed calibration (the script's
@@ -383,7 +414,12 @@ fn recorded_showcase_replays_and_passes_the_mvp() {
         } else {
             "fallback"
         };
-        let path = script_path_of(&step(&run_dir, name, "stderr"), outcome);
+        let stderr = step(&run_dir, name, "stderr");
+        assert!(
+            serve_span_closed(&stderr),
+            "{name}: no closed serve span in its stderr:\n{stderr}"
+        );
+        let path = script_path_of(&stderr, outcome);
         let want = match (equivalence, outcome) {
             (true, _) => "equivalence",
             (false, "hit") => "fast",
@@ -403,4 +439,56 @@ fn decimals_compare_without_trailing_zeros() {
     assert_eq!(decimal("1."), "1.");
     assert_eq!(answer_of("outcome hit\nanswer x = 437.5\n"), "437.5");
     assert_eq!(answer_of("outcome fallback\nanswer 90 km/h\n"), "90 km/h");
+}
+
+#[test]
+fn serve_span_close_is_the_serve_span_itself() {
+    let close = "2026-11-27T00:00:00Z  INFO serve{id=3}: arc_serve::serve: close time.busy=1ms";
+    assert!(serve_span_closed(&format!("x\n{close}\ny\n")));
+    for not in [
+        "",
+        "2026-11-27T00:00:00Z  INFO serve{id=3}: arc_serve::serve: new",
+        "2026-11-27T00:00:00Z  INFO serve{id=3}:match: arc_serve::serve: close time.busy=1ms",
+        "2026-11-27T00:00:00Z  INFO observe{id=3}: arc_serve::serve: close time.busy=1ms",
+    ] {
+        assert!(!serve_span_closed(not), "{not}");
+    }
+}
+
+#[test]
+fn time_out_stops_the_group_and_the_helper_sees_stdin() {
+    let out = run_with(
+        Command::new("python3").args([
+            "-I",
+            "-c",
+            "import sys; sys.stdout.write(sys.stdin.read().upper())",
+        ]),
+        Some(b"abc".to_vec()),
+        PATH_OF_TIMEOUT,
+    );
+    assert!(out.status.success());
+    assert_eq!(text(&out.stdout), "ABC");
+    // A group that does not trap SIGTERM stops on it, well within the grace.
+    let started = std::time::Instant::now();
+    let stopped = std::panic::catch_unwind(|| {
+        run_with(
+            Command::new("sh").args(["-c", "sleep 30 & sleep 30; wait"]),
+            None,
+            Duration::from_millis(200),
+        )
+    });
+    assert!(stopped.is_err());
+    assert!(started.elapsed() < GRACE, "{:?}", started.elapsed());
+    // A group that ignores SIGTERM (inherited by its `sleep`) gets SIGKILL after the grace.
+    let started = std::time::Instant::now();
+    let stopped = std::panic::catch_unwind(|| {
+        run_with(
+            Command::new("sh").args(["-c", "trap '' TERM; sleep 60 & sleep 60; wait"]),
+            None,
+            Duration::from_millis(200),
+        )
+    });
+    assert!(stopped.is_err());
+    let took = started.elapsed();
+    assert!(took >= GRACE && took < GRACE * 3, "{took:?}");
 }

@@ -1,9 +1,10 @@
 //! The showcase's worst-case cost from its caps (M5/10 C3, D69 c): `demo/showcase/caps.env`,
 //! read with `scripts/showcase`'s key rule, priced against the code's own
 //! `PriceTable::max_cost` on the committed `config/prices.toml` and the default roles. Prints
-//! the C3 table and fails if a per-call maximum moves, a cap exceeds the code's own default
-//! (D43's `max_build_cost`, E6's per-serve cap, `arc solve`'s maximum), or the hard bound is
-//! not $12.00. Not an `e2e*` binary: it runs in every `gate test`, and nothing is sent.
+//! the C3 table and fails if a per-call maximum moves, a cap exceeds what the code enforces
+//! (D43's `max_build_cost`; `arc serve` and `arc solve` must accept the serve and solve caps),
+//! the hard bound is not $12.00 or the uncapped sum is not $715.06. Not an
+//! `e2e*` binary: it runs in every `gate test`, and nothing is sent.
 
 // A test binary: its helpers may unwrap and panic.
 #![allow(clippy::unwrap_used, clippy::panic, clippy::too_many_lines)]
@@ -31,12 +32,13 @@ const KEYS: [&str; 7] = [
     "SERVE_RECORD",
 ];
 
-/// `caps.env` by the script's rule: blank and `#` lines skipped, every other line
-/// `KEY=VALUE` with `KEY` in `[A-Z_]+` and `VALUE` in `[a-z0-9.]+`, known keys only with the
-/// values `read_caps` accepts for each, each once, all seven present. Never sourced.
+/// `caps.env` by the script's rule: lines split on `\n` alone (as `read -r` reads them, so a
+/// CR stays in its line), blank and `#` lines skipped, every other line `KEY=VALUE` with `KEY`
+/// in `[A-Z_]+` and `VALUE` in `[a-z0-9.]+`, known keys only with the values `read_caps`
+/// accepts for each, each once, all seven present. Never sourced.
 fn read_caps(text: &str) -> BTreeMap<String, String> {
     let mut caps = BTreeMap::new();
-    for line in text.lines() {
+    for line in text.split('\n') {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
@@ -77,7 +79,8 @@ fn read_caps(text: &str) -> BTreeMap<String, String> {
     caps
 }
 
-/// A dollar amount (`^[0-9]+(\.[0-9]{1,6})?$`, the script's rule) in micro-USD.
+/// A dollar amount (`^[0-9]+(\.[0-9]{1,6})?$`, the script's rule) in micro-USD; refused (a
+/// panic) when it does not fit a `u64`, never wrapped.
 fn dollars(text: &str) -> u64 {
     let (whole, frac) = text.split_once('.').unwrap_or((text, ""));
     assert!(
@@ -91,7 +94,12 @@ fn dollars(text: &str) -> u64 {
         "not a dollar amount: {text}"
     );
     let frac: u64 = format!("{frac:0<6}").parse().unwrap();
-    whole.parse::<u64>().unwrap() * 1_000_000 + frac
+    whole
+        .parse::<u64>()
+        .ok()
+        .and_then(|w| w.checked_mul(1_000_000))
+        .and_then(|w| w.checked_add(frac))
+        .unwrap_or_else(|| panic!("dollar amount out of range: {text}"))
 }
 
 fn usd(micro: u64) -> String {
@@ -134,24 +142,16 @@ fn formula(prompt: u64, max_tokens: u64, (prompt_rate, output_rate): (u64, u64))
 const OPUS: (u64, u64) = (80, 200);
 const HAIKU: (u64, u64) = (10, 25);
 
-/// The dollar amount right after `marker` in `arc <cmd> --help` (its first occurrence).
-fn help_amount(cmd: &str, marker: &str) -> u64 {
+/// The exit code of `arc <cmd> <flag> <value> --help`. `arc` checks every value before it
+/// answers help (a usage error wins over help: exit 2), so 0 means the parser accepts `value`
+/// for `flag` under the limit the code enforces, and nothing runs or is sent.
+fn accepts(cmd: &str, flag: &str, value: &str) -> i32 {
     let out = Command::new(env!("CARGO_BIN_EXE_arc"))
-        .args([cmd, "--help"])
-        .env_remove("ANTHROPIC_API_KEY")
+        .args([cmd, flag, value, "--help"])
+        .env_clear()
         .output()
         .unwrap();
-    assert!(out.status.success());
-    let help = String::from_utf8(out.stdout).unwrap();
-    let rest = help
-        .split_once(marker)
-        .unwrap_or_else(|| panic!("`arc {cmd} --help` has no {marker:?}: {help}"))
-        .1;
-    let amount: String = rest
-        .chars()
-        .take_while(|c| c.is_ascii_digit() || *c == '.')
-        .collect();
-    dollars(&amount)
+    out.status.code().unwrap()
 }
 
 #[test]
@@ -229,18 +229,27 @@ fn showcase_caps_bound_the_worst_case() {
         build <= max_build_cost,
         "BUILD_CAP_USD {build} > max_build_cost {max_build_cost}"
     );
-    let serve_default = help_amount("serve", "decimal number of dollars (default ");
-    assert!(
-        serve <= serve_default,
-        "SERVE_CAP_USD {serve} > E6's default {serve_default}"
+    // The serve and solve caps by the code's own limits: the parser accepts each cap as the
+    // showcase passes it (`--max-serve-cost`, `--max-cost`), and refuses a value one micro-USD
+    // over `arc solve`'s maximum, so the check reaches the limit rather than only the syntax.
+    assert_eq!(
+        accepts("serve", "--max-serve-cost", &caps["SERVE_CAP_USD"]),
+        0,
+        "arc serve refuses SERVE_CAP_USD {serve}"
     );
-    let solve_max = help_amount("solve", "(default and maximum ");
-    assert!(
-        solve <= solve_max,
-        "SOLVE_CAP_USD {solve} > arc solve's maximum {solve_max}"
+    assert_eq!(
+        accepts("solve", "--max-cost", &caps["SOLVE_CAP_USD"]),
+        0,
+        "arc solve refuses SOLVE_CAP_USD {solve} (over its maximum)"
     );
+    assert_eq!(accepts("solve", "--max-cost", "0.500001"), 2);
+    assert_eq!(accepts("serve", "--max-serve-cost", "200.000001"), 2);
 
-    let hard = solve + build + count * serve;
+    let hard = count
+        .checked_mul(serve)
+        .and_then(|s| s.checked_add(solve))
+        .and_then(|s| s.checked_add(build))
+        .expect("the hard bound overflows u64");
     println!(
         "hard bound: SOLVE_CAP_USD + BUILD_CAP_USD + SERVE_COUNT x SERVE_CAP_USD = {}",
         usd(hard)
@@ -267,6 +276,13 @@ fn showcase_caps_bound_the_worst_case() {
         uncapped > hard,
         "the call caps would bound the money: {uncapped}"
     );
+    // D69 (c) and the spec quote this sum as $715.06.
+    assert_eq!(
+        (uncapped + 5_000) / 10_000,
+        71_506,
+        "the uncapped sum is no longer $715.06: {}",
+        usd(uncapped)
+    );
 }
 
 #[test]
@@ -285,6 +301,10 @@ fn caps_rule_refuses_unknown_and_repeated_keys() {
         ok.replace("=0.5\nSOLVE", "=0.5000000\nSOLVE"),
         ok.replace("SOLVE_STEP=solve", "SOLVE_STEP=other"),
         ok.replace("SERVE_RECORD=fixtures", "SERVE_RECORD=on"),
+        // The script reads lines with `read -r`: a CR stays in the line and fails its regex.
+        ok.replace('\n', "\r\n"),
+        ok.replace("SERVE_COUNT=7\n", "SERVE_COUNT=7\r\n"),
+        ok.replace("\n\n", "\n\r\n"),
     ] {
         assert!(
             std::panic::catch_unwind(|| read_caps(&bad)).is_err(),
@@ -293,7 +313,19 @@ fn caps_rule_refuses_unknown_and_repeated_keys() {
     }
     assert_eq!(dollars("8"), 8_000_000);
     assert_eq!(dollars("0.5"), 500_000);
-    for bad in ["8.", ".5", "0.1234567", "1e3"] {
+    // A CR on a comment line is skipped, as the script skips it.
+    assert_eq!(read_caps(&ok.replace("# c\n", "# c\r\n")).len(), 7);
+    // u64::MAX micro-USD is about $18.4 trillion: larger amounts are refused, never wrapped.
+    assert_eq!(dollars("18446744073709.551615"), u64::MAX);
+    for bad in [
+        "8.",
+        ".5",
+        "0.1234567",
+        "1e3",
+        "18446744073709.551616",
+        "18446744073710",
+        "99999999999999999999",
+    ] {
         assert!(std::panic::catch_unwind(|| dollars(bad)).is_err(), "{bad}");
     }
 }
