@@ -1,52 +1,45 @@
-# Handoff: M5 / 12 seed sweep (2026-11-27, interim)
+# Handoff: M5 / 12 seed sweep (2026-11-27)
 
-Interim handoff: the lead reached the context warning after review round 1 and its fixes, and
-asks to be replaced. Spec `docs/slices/M5/12-seed-sweep.md`, PR #251, decision D71.
+**Done:** M5/12 seed sweep, PR #251 (merged with this handoff). Decisions: D71. 15 seeds in
+`demo/seeds/`, `scripts/showcase --demo-dir` with S's answer as the golden, `scripts/seed-sweep`
+(runner, `report`, `cost`). Worst case $9.00 per seed, **$135.00 for the 15**; expected about
+$3-7.
 
-**Peak context:** implementer r1 281k (seeds, summary), r1a 275k (showcase; handed off),
-r1b 265k (runner; resumed once after it ended its turn mid-mutant-run), r2 282k (round-1
-fixes); lead about 255k at hand-off.
+**Peak context:** implementer r1 281k, r1a 275k (handed off), r1b 265k, r2 282k, r3 284k;
+first lead about 255k (interim hand-off after round 1), replacement lead about 140k.
 
-## In flight
-- PR #251 head `4d5e934b3ba2a705920a9d45bec62ede0338e0ba`, marker `ready … r2`. Round 1
-  (tests, security, Codex) is done at `ae9825c`; triage comment
-  https://github.com/ofeksp/reasoning-cache/pull/251#issuecomment-7224438229 (rows 1-29); r2
-  fixed every `fix` row; its row-to-commit map is in the PR body notes.
-- **Next: review round 2** at `4d5e934` (money slice: the full round 2 of the types that ran,
-  i.e. reviewer-tests and reviewer-security, fresh agents since the round-1 ones are gone), plus
-  lead Codex `scripts/codex-review pr 251 --head 4d5e934… --since ae9825c… --comment`. r2
-  already ran Codex `--since` on `4d5e934`'s parent range (comment 7225131349): reuse it if
-  the head is unchanged, and triage its two rejected findings (M2, M6) with the rest.
-  Round-2 minors: one cleanup push the lead checks; then the handoff (this file, final form)
-  and the approval request.
-- **Open lead decision (row 7):** r2 stops the **whole sweep** when S's answer line is not
-  lossless (a backslash). The triage meant a stop of that seed before its build. Recommendation:
-  make it a seed result (`golden refused`, the sweep goes on; zero spend beyond S's solve), or
-  take Codex r2 M2 (recover the raw answer from the saved transcript). The committed seeds'
-  answers are plain decimals, so it does not affect them today.
-- Row 3 was done differently: spend is every ledger line whose run id starts with the sweep's
-  own prefix (the showcase appends a random tail, so ids are not listable). Reviewers should
-  check this in round 2.
+## Review
+- Round 1 at `ae9825c` (tests, security, Codex): triage comment 7224438229, fixed by r2.
+- Round 2 at `26b9f67` (tests, security, Codex `--since ae9825c`): triage comment 7226065705,
+  rows 1-8 fixed by r3 in `8f99e23` (snapshot checks with the sweep's admitted worst case,
+  `golden refused` seed result, signal after a child wait, absolute `HOME`, per-seed costs by
+  prefix, tests). Security confirmed the row-3 prefix accounting neither under-counts nor
+  matches other runs. Spec amended at `58c8dcb` (manager's row-7 decision; explicit `--replay`).
+- r3's pre-ready Codex (comment 7226823327) was triaged by the lead (comment on the PR): all
+  deferred or dismissed, see Next 2.
 
 ## Next
-1. After merge: the manager's live sweep (`scripts/seed-sweep --live --budget <remaining>
-   --out <dir>`), worst case $9.00 per seed, $135.00 for the 15 seeds; expected about $3-7.
-2. Follow-ups (After MVP, hardening freeze), from the triage: rows 10 (FIFO/oversized
-   `--check` input; partly fixed by Codex r2 M5), 25 (SIGKILL/SIGHUP orphans the showcase),
-   28 (URLs and bidi characters in summary.md). Also: `arc serve --record-fixtures` records
-   only `demo/showcase` variants (D69 b), so seed serves are not recorded (`SERVE_RECORD=off`,
-   B1g); widening it is a Rust change.
+1. The manager's live sweep (the approval request has the exact command).
+2. Follow-ups, After MVP (hardening freeze): round-1 rows 10 (FIFO/oversized `caps.env` or
+   `variants.tsv` under `--check`), 25 (SIGKILL/SIGHUP of the sweep orphans the showcase), 28
+   (URLs and bidi characters in summary.md); round-2 rows 10 (damaged `run_id_prefix` in a
+   record), 11 (grace-timing test), 12 (`RecursionError` on a deeply nested ledger line), 13
+   (key reaches `--check` and git helpers); r3 Codex B1 (a cap shift committed during the
+   showcase's start that keeps the admitted total: pass the seven admitted caps and compare
+   them before any paid step), M2 (a signal as a variant solve's wait returns drops that
+   solve's row from the per-variant breakdown), M3 (a snapshot refusal leaves `--out`), m5
+   (`HOME` unset with an absolute `XDG_STATE_HOME` is refused). Also: `arc serve
+   --record-fixtures` records only `demo/showcase` variants (D69 b), so seed serves are not
+   recorded (`SERVE_RECORD=off`, B1g); widening it is a Rust change.
 
 ## Gotchas
 - `python3 -I` puts no script dir on `sys.path`, and imports write `__pycache__` unless
-  bytecode is off. A `.pyc` was committed once (now gitignored and removed).
-- r1b ran `scripts/clean-targets` on the disk floor while slices ran (against the rules); later
-  briefs forbid it explicitly.
-- Implementers end their turn while their own background jobs run; brief them to wait in the
-  foreground.
+  bytecode is off (a `.pyc` was committed once; now gitignored).
+- Implementers end their turn while their own background jobs run; brief them to wait.
+- `scripts/ci-usage` did not finish within 170 s on 2026-11-27.
 
 ## Resume
 ```sh
-git fetch origin && git switch --detach origin/m5/12-seed-sweep
+git fetch origin && git switch --detach origin/main
 scripts/tests/seed-sweep.test.sh && scripts/tests/sweep-report.test.sh && scripts/tests/seeds.test.sh
 ```
