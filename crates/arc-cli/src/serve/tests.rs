@@ -641,6 +641,43 @@ fn serve_record_fixtures_refuses_other_questions_with_nothing_sent() {
         assert!(!args.store.exists());
         assert!(!f.path("keys").exists());
     }
+    // Before the calibration is read (Codex r2a 7): a missing one does not mask the rule.
+    std::fs::remove_file(f.calibration()).unwrap();
+    let mut args = f.args(false);
+    args.record_fixtures = true;
+    let e = serve_live_with(&f, &args, &vars).0.unwrap_err();
+    assert!(
+        e.message
+            .contains("--record-fixtures records only the committed showcase questions"),
+        "{}",
+        e.message
+    );
     let recorded: Vec<_> = std::fs::read_dir(f.path("fixtures")).unwrap().collect();
     assert!(recorded.is_empty(), "{recorded:?}");
+}
+
+/// M5/10b2 B7 (Codex r2a 5): `--record-fixtures` without `ARC_RECORD=1` would serve paid and
+/// record nothing, so it is refused (exit 1) before the store, the client or any other
+/// variable.
+#[test]
+fn serve_record_fixtures_needs_arc_record() {
+    let f = Fixture::new();
+    std::fs::write(f.path("question.txt"), demo::DEMO_QUESTIONS[0].1).unwrap();
+    let mut args = f.args(false);
+    args.record_fixtures = true;
+    for record in [None, Some("0"), Some("")] {
+        let mut vars = recording_vars(&f);
+        vars.retain(|(name, _)| *name != "ARC_RECORD");
+        vars.extend(record.map(|v| ("ARC_RECORD", v.to_owned())));
+        let (result, read) = serve_live_with(&f, &args, &vars);
+        let e = result.unwrap_err();
+        assert_eq!(e.code, 1, "{}", e.message);
+        assert!(
+            e.message.contains("--record-fixtures needs ARC_RECORD=1"),
+            "{}",
+            e.message
+        );
+        assert_eq!(read, ["ARC_RECORD"]);
+        assert!(!f.path("keys").exists());
+    }
 }

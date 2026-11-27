@@ -25,7 +25,7 @@ mod output;
 
 use std::io::{self, Write};
 use std::path::Path;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use arc_build::{BuilderConfig, CacheStore, StoreKey, display_safe};
 use arc_core::ContextConfig;
@@ -131,8 +131,9 @@ fn log_failure_line(e: &arc_serve::LogError) -> String {
 enum Ran {
     /// `open` refused.
     Refused(OpenError),
-    /// The serve ran (answered or not).
-    Served(Box<Serving>),
+    /// The serve ran (answered or not); with `--record-fixtures`, how ending the client's run
+    /// went (a fixture that could not be written fails the serve, B7).
+    Served(Box<Serving>, Result<(), String>),
 }
 
 /// [`run`] with its hooks injected, the answer written to `out`.
@@ -144,7 +145,8 @@ pub(crate) fn run_with(
 ) -> Result<(), RunError> {
     let inputs = read_inputs(args)?;
     if args.record_fixtures {
-        check_record_fixtures(&inputs.question)?;
+        check_recording_env(lookup)?;
+        note(RECORD_FIXTURES_WARNING);
     }
     check_store_path(&args.store)?;
     // G5: a proven overlap, a `..` or an unresolvable store refuses (no log record); a log
@@ -287,7 +289,7 @@ fn open_serve_print(
                     Err(_) => std::future::pending().await,
                 }
             };
-            let serve = open_and_serve(store, env, lookup, errors.question);
+            let serve = open_and_serve(store, env, lookup, errors.question, args.record_fixtures);
             until_stopped(Box::pin(serve), stop).await
         })
     });
@@ -310,17 +312,23 @@ fn open_serve_print(
                 e => errors.refuse(e.code(), Some(&key), message),
             })
         }
-        Ok(Ran::Served(serving)) => finish(*serving, out),
+        Ok(Ran::Served(serving, finished)) => {
+            finished.map_err(|e| format!("the answer is not printed: {e}"))?;
+            finish(*serving, out)
+        }
     }
 }
 
-/// Opens the session and serves the question once (E1, E2).
+/// Opens the session and serves the question once (E1, E2). With `record` (B7), the client's
+/// run is ended once the session is dropped, so a fixture that could not be written is an error.
 async fn open_and_serve(
     store: CacheStore,
     env: ServeEnv,
     lookup: &dyn Fn(&str) -> Option<String>,
     question: &str,
+    record: bool,
 ) -> Ran {
+    let client = record.then(|| Arc::clone(&env.client));
     let session = match ServeSession::open(store, env, |k: &str| lookup(k)).await {
         Ok(session) => session,
         Err(e) => return Ran::Refused(e),
@@ -331,7 +339,13 @@ async fn open_and_serve(
              cache's manifest declares (or the manifest declares none)",
         );
     }
-    Ran::Served(Box::new(session.serve(question).await))
+    let serving = session.serve(question).await;
+    drop(session);
+    let finished = match client {
+        Some(client) => crate::build::finish(client).await,
+        None => Ok(()),
+    };
+    Ran::Served(Box::new(serving), finished)
 }
 
 /// G2 and F4: the log's outcome on stderr (never the exit code's business), then the answer
@@ -356,19 +370,31 @@ fn finish(serving: Serving, out: &mut dyn Write) -> Result<(), RunError> {
 
 /// M5/10b2 B7 (D67 d E1's amendment): `--record-fixtures` records only a committed showcase
 /// question, byte for byte ([`demo::DEMO_QUESTIONS`], compiled in). Any other question is
-/// refused before anything else is read or sent, and never echoed; an accepted one gets the
-/// stderr warning, once.
-fn check_record_fixtures(question: &str) -> Result<(), RunError> {
-    if !demo::is_demo_question(question.as_bytes()) {
-        return Err(RunError::from(
-            "--record-fixtures records only the committed showcase questions \
-             (demo/showcase/variants/*.txt, built into arc), byte for byte; this question is \
-             not one of them; nothing was sent"
-                .to_owned(),
-        ));
+/// refused right after the question is read, before anything else is read or sent, and never
+/// echoed.
+fn check_record_fixtures(question: &str) -> Result<(), String> {
+    if demo::is_demo_question(question.as_bytes()) {
+        return Ok(());
     }
-    note(RECORD_FIXTURES_WARNING);
-    Ok(())
+    Err(
+        "--record-fixtures records only the committed showcase questions \
+         (demo/showcase/variants/*.txt, built into arc), byte for byte; this question is not \
+         one of them; nothing was sent"
+            .to_owned(),
+    )
+}
+
+/// B7: `--record-fixtures` is for recording, so it needs `ARC_RECORD=1` (Codex r2a 5: without
+/// it the serve would run paid and record nothing).
+fn check_recording_env(lookup: &dyn Fn(&str) -> Option<String>) -> Result<(), String> {
+    if lookup(arc_llm::client::RECORD_ENV)
+        .as_deref()
+        .map(str::trim)
+        == Some("1")
+    {
+        return Ok(());
+    }
+    Err("--record-fixtures needs ARC_RECORD=1 (and ARC_FIXTURES_DIR); nothing was sent".to_owned())
 }
 
 /// B7's stderr warning, printed once when `--record-fixtures` is accepted.
@@ -384,6 +410,9 @@ const RECORD_FIXTURES_WARNING: &str = "arc serve: warning: --record-fixtures: th
 fn read_inputs(args: &ServeArgs) -> Result<ServeInputs, String> {
     let question = read_bounded(&args.question, BuilderConfig::default().max_query_bytes)
         .map_err(|e| format!("--question {}: {e}", safe_path(&args.question)))?;
+    if args.record_fixtures {
+        check_record_fixtures(&question)?;
+    }
     let cap = arc_serve::MAX_CALIBRATION_BYTES;
     let calibration = match &args.replay {
         Some(_) => read_bounded_bytes(&args.calibration, cap),

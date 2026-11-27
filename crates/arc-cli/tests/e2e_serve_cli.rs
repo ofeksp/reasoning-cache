@@ -278,20 +278,32 @@ fn source_differs_note_only_when_the_manifest_does_not_declare_s() {
 /// G5 (F2): the record's raw part (here the question) is written only with
 /// `--log-raw-question`; without it the question's text is nowhere in the log.
 /// Whether an `equivalence` span closed in a `--trace info` stderr, matched as
-/// `scripts/lib/showcase_report.py`'s `path_of` matches it (M5/10b2 B3'): a close line
-/// (` close time.busy=`) whose text holds the span name `equivalence` after the start, a space
-/// or `:`, followed by `{` (its fields) or `:`.
+/// `scripts/lib/showcase_report.py`'s `path_of` matches it (M5/10b2 B3'): the closing span is
+/// `equivalence` (after the start, a space or `:`, with or without `{fields}`) right before
+/// `: <target>: close time.busy=`.
 fn equivalence_span_closed(stderr: &str) -> bool {
-    stderr
-        .lines()
-        .filter(|l| l.contains(" close time.busy="))
-        .any(|l| {
-            l.match_indices("equivalence").any(|(i, _)| {
-                let before = l[..i].chars().next_back();
-                let after = l[i + "equivalence".len()..].chars().next();
-                matches!(before, None | Some(' ' | '\t' | ':')) && matches!(after, Some('{' | ':'))
-            })
-        })
+    stderr.lines().any(|l| {
+        let Some((head, _)) = l.split_once(": close time.busy=") else {
+            return false;
+        };
+        let Some((path, target)) = head.rsplit_once(": ") else {
+            return false;
+        };
+        let target_ok = target.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            && target
+                .chars()
+                .all(|c| c.is_alphanumeric() || c == '_' || c == ':');
+        let Some(span) = path.rfind("equivalence") else {
+            return false;
+        };
+        let rest = &path[span + "equivalence".len()..];
+        let fields = rest
+            .strip_prefix('{')
+            .and_then(|r| r.strip_suffix('}'))
+            .is_some_and(|inner| !inner.contains(['{', '}']));
+        let before = path[..span].chars().next_back();
+        target_ok && matches!(before, None | Some(' ' | '\t' | ':')) && (rest.is_empty() || fields)
+    })
 }
 
 /// M5/10b2 B3': the token the showcase's path comparison reads, in a real

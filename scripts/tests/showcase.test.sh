@@ -278,6 +278,7 @@ printf '%s\n' "$fast_trace" \
   '2026-11-27T00:00:00.000003Z  INFO serve:equivalence{verdict=same}: arc_serve::flow: equivalence called' \
   '2026-11-27T00:00:00.000004Z  INFO serve{outcome=equivalence}: arc_serve::flow: close time.busy=1.00ms' \
   '2026-11-27T00:00:00.000005Z  INFO serve:no_equivalence{ms=1}: arc_serve::flow: close time.busy=1.00ms' \
+  'embedder: recorded vectors from /r/ equivalence{x}: close time.busy=/embeddings' \
   >"$t/ctl/serve-02.err"
 sc -- --replay "$t/fx" --out "$t/runs/rpath"
 check "B3' summary compares the path: fast, equivalence and - from stub traces" bash -c '
