@@ -548,9 +548,11 @@ handoff; D67 (e) is written by 08f1 and completed by 08f2.
   variant, and a fallback for an unrelated question and both near-miss kinds.
 - [ ] **G5** (from the 08f split) `arc build` and `arc serve` call 08f1's store-path function on
   the resolved store path after the inputs are read and before the embedder, the client or any
-  write (D53 d's order), after the serve log's directory exists (so the function compares the
-  real directory by identity, not only its missing name; 08f1 review, security m1: APFS folds
-  more than ASCII case), and refuse as a usage-level setup error (exit 1, nothing sent or
+  write (D53 d's order), and again once the serve log's directory exists, before the first
+  append (the second call compares the real directory by identity, not only its missing name;
+  08f1 review, security m1: APFS folds more than ASCII case; the first call, before anything is
+  created, keeps a store at the default log path from being created by the log itself, 08f1
+  fix-round Codex #6), and refuse as a usage-level setup error (exit 1, nothing sent or
   written, and no log record: the log destination is the refused store, so the refusal goes to
   stderr only; Codex spec review M1); `arc serve` prints a log failure on stderr, escaped, and keeps its exit code (F4); an
   error after the question was read but before or at `open` (a store key that cannot be read, a
