@@ -173,13 +173,47 @@ fn run_with(cmd: &mut Command, input: Option<Vec<u8>>, timeout: Duration) -> Out
             .status()
             .ok();
     };
+    // The group outlives the direct child when a step ignores SIGTERM with its streams
+    // redirected, so the grace runs on the group, not on the child's exit, and SIGKILL then
+    // goes to whatever members are left (none: ESRCH, ignored).
     signal("TERM");
-    if rx.recv_timeout(GRACE).is_err() {
-        signal("KILL");
-        // Reap the child (its pipes close once the whole group is gone).
-        rx.recv_timeout(Duration::from_secs(10)).ok();
+    let deadline = std::time::Instant::now() + GRACE;
+    while std::time::Instant::now() < deadline && group_alive(group) {
+        std::thread::sleep(Duration::from_millis(100));
     }
+    signal("KILL");
+    // Reap the child (its pipes close once the whole group is gone).
+    rx.recv_timeout(Duration::from_secs(10)).ok();
     panic!("{cmd:?} did not finish within {timeout:?}");
+}
+
+/// Whether process group `group` has a member (`kill -0 -- -<group>`).
+fn group_alive(group: u32) -> bool {
+    Command::new("kill")
+        .args(["-0", "--", &format!("-{group}")])
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Whether process `pid` has gone, waiting up to 5 s for it to go (a killed process may take
+/// a moment to be reaped by its new parent).
+fn pid_gone(pid: &str) -> bool {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let alive = Command::new("kill")
+            .args(["-0", pid])
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !alive {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 fn run(cmd: &mut Command) -> Output {
@@ -241,8 +275,9 @@ fn decimal(value: &str) -> String {
 fn serve_span_closed(stderr: &str) -> bool {
     stderr.lines().any(|line| {
         line.split_once(" serve{")
-            .and_then(|(_, rest)| rest.split_once("}: "))
-            .and_then(|(_, rest)| rest.split_once(": "))
+            .and_then(|(_, rest)| rest.split_once('}'))
+            .and_then(|(_, rest)| rest.strip_prefix(": "))
+            .and_then(|rest| rest.split_once(": "))
             .is_some_and(|(target, tail)| {
                 !target.is_empty()
                     && !target.contains(char::is_whitespace)
@@ -449,6 +484,7 @@ fn serve_span_close_is_the_serve_span_itself() {
         "",
         "2026-11-27T00:00:00Z  INFO serve{id=3}: arc_serve::serve: new",
         "2026-11-27T00:00:00Z  INFO serve{id=3}:match: arc_serve::serve: close time.busy=1ms",
+        "2026-11-27T00:00:00Z  INFO serve{id=3}:match{ms=1}: arc_serve::flow: close time.busy=1ms",
         "2026-11-27T00:00:00Z  INFO observe{id=3}: arc_serve::serve: close time.busy=1ms",
     ] {
         assert!(!serve_span_closed(not), "{not}");
@@ -479,16 +515,35 @@ fn time_out_stops_the_group_and_the_helper_sees_stdin() {
     });
     assert!(stopped.is_err());
     assert!(started.elapsed() < GRACE, "{:?}", started.elapsed());
-    // A group that ignores SIGTERM (inherited by its `sleep`) gets SIGKILL after the grace.
-    let started = std::time::Instant::now();
-    let stopped = std::panic::catch_unwind(|| {
-        run_with(
-            Command::new("sh").args(["-c", "trap '' TERM; sleep 60 & sleep 60; wait"]),
-            None,
-            Duration::from_millis(200),
-        )
-    });
-    assert!(stopped.is_err());
-    let took = started.elapsed();
-    assert!(took >= GRACE && took < GRACE * 3, "{took:?}");
+    // A group that ignores SIGTERM (inherited by its `sleep`s) gets SIGKILL after the grace;
+    // so does a TERM-ignoring step with its streams redirected (it holds no captured pipe)
+    // once its parent shell has exited on SIGTERM. Each leaves a PID that must be gone.
+    let dir = private_tempdir();
+    for (case, script) in [
+        (
+            "trapping group",
+            "trap '' TERM; sleep 60 & echo $! > \"$1\"; sleep 60; wait",
+        ),
+        (
+            "redirected step",
+            "(trap '' TERM; exec sleep 60) </dev/null >/dev/null 2>&1 & echo $! > \"$1\"; \
+             sleep 60",
+        ),
+    ] {
+        let pidfile = dir.path().join("pid");
+        let started = std::time::Instant::now();
+        let stopped = std::panic::catch_unwind(|| {
+            run_with(
+                Command::new("sh").args(["-c", script, "sh"]).arg(&pidfile),
+                None,
+                Duration::from_millis(500),
+            )
+        });
+        assert!(stopped.is_err(), "{case}");
+        let took = started.elapsed();
+        assert!(took >= GRACE && took < GRACE * 3, "{case}: {took:?}");
+        let pid = std::fs::read_to_string(&pidfile).unwrap();
+        assert!(pid_gone(pid.trim()), "{case}: pid {pid} survived");
+        std::fs::remove_file(&pidfile).unwrap();
+    }
 }

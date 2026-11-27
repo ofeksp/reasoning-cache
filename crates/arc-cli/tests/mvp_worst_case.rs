@@ -2,7 +2,8 @@
 //! read with `scripts/showcase`'s key rule, priced against the code's own
 //! `PriceTable::max_cost` on the committed `config/prices.toml` and the default roles. Prints
 //! the C3 table and fails if a per-call maximum moves, a cap exceeds what the code enforces
-//! (D43's `max_build_cost`; `arc serve` and `arc solve` must accept the serve and solve caps),
+//! (D43's `max_build_cost`; `arc serve` and `arc solve` must accept the serve and solve caps;
+//! the serve cap stays under E6's default per-serve cap),
 //! the hard bound is not $12.00 or the uncapped sum is not $715.06. Not an
 //! `e2e*` binary: it runs in every `gate test`, and nothing is sent.
 
@@ -142,6 +143,28 @@ fn formula(prompt: u64, max_tokens: u64, (prompt_rate, output_rate): (u64, u64))
 const OPUS: (u64, u64) = (80, 200);
 const HAIKU: (u64, u64) = (10, 25);
 
+/// The dollar amount right after `marker` in `arc <cmd> --help` (its first occurrence): the
+/// only place `arc serve`'s default per-serve cap (E6) shows, since an explicit
+/// `--max-serve-cost` may go up to $200.
+fn help_amount(cmd: &str, marker: &str) -> u64 {
+    let out = Command::new(env!("CARGO_BIN_EXE_arc"))
+        .args([cmd, "--help"])
+        .env_clear()
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let help = String::from_utf8(out.stdout).unwrap();
+    let rest = help
+        .split_once(marker)
+        .unwrap_or_else(|| panic!("`arc {cmd} --help` has no {marker:?}: {help}"))
+        .1;
+    let amount: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    dollars(&amount)
+}
+
 /// The exit code of `arc <cmd> <flag> <value> --help`. `arc` checks every value before it
 /// answers help (a usage error wins over help: exit 2), so 0 means the parser accepts `value`
 /// for `flag` under the limit the code enforces, and nothing runs or is sent.
@@ -244,6 +267,13 @@ fn showcase_caps_bound_the_worst_case() {
     );
     assert_eq!(accepts("solve", "--max-cost", "0.500001"), 2);
     assert_eq!(accepts("serve", "--max-serve-cost", "200.000001"), 2);
+    // C3 also keeps SERVE_CAP_USD at or under E6's default, which the parser does not enforce
+    // on an explicit value: read from `arc serve --help` (Codex r2 1).
+    let serve_default = help_amount("serve", "decimal number of dollars (default ");
+    assert!(
+        serve <= serve_default,
+        "SERVE_CAP_USD {serve} > E6's default {serve_default}"
+    );
 
     let hard = count
         .checked_mul(serve)
