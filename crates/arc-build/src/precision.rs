@@ -746,9 +746,10 @@ fn sign(expr: &Expr) -> Option<Ordering> {
 }
 
 /// Whether cast `c` keeps its operand's sign (Codex r2 M5: `255_u8 as i8` is negative): a cast
-/// to a float, or to a signed integer of a float literal (saturating) or of an integer literal
-/// that fits every signed type (at most 127), through parentheses, groups and negation. Any
-/// other cast makes the exponent unknown, so it counts on either side.
+/// to a float; to a signed integer of a float literal (saturating) or of an integer literal
+/// that fits every signed type (at most 127); or to an unsigned integer of a non-negative
+/// literal (an integer at most 255), through parentheses, groups and negation. Any other cast
+/// makes the exponent unknown, so it counts on either side.
 fn keeps_sign(c: &syn::ExprCast) -> bool {
     let target = match &*c.ty {
         syn::Type::Path(p) if p.qself.is_none() => p.path.get_ident().map(Ident::to_string),
@@ -760,22 +761,32 @@ fn keeps_sign(c: &syn::ExprCast) -> bool {
     if matches!(target.as_str(), "f32" | "f64") {
         return true;
     }
-    if !matches!(
+    let signed = matches!(
         target.as_str(),
         "i8" | "i16" | "i32" | "i64" | "i128" | "isize"
-    ) {
-        return false;
-    }
-    let mut operand = &*c.expr;
+    );
+    let unsigned = matches!(
+        target.as_str(),
+        "u8" | "u16" | "u32" | "u64" | "u128" | "usize"
+    );
+    let (mut operand, mut negated) = (&*c.expr, false);
     loop {
         operand = match operand {
             Expr::Paren(p) => &p.expr,
             Expr::Group(g) => &g.expr,
-            Expr::Unary(u) if matches!(u.op, UnOp::Neg(_)) => &u.expr,
+            Expr::Unary(u) if matches!(u.op, UnOp::Neg(_)) => {
+                negated = !negated;
+                &u.expr
+            }
+            // A literal that fits every type of its kind keeps its sign: any float to a signed
+            // integer (saturating), an integer up to 127 to a signed one, and a non-negative
+            // literal up to 255 to an unsigned one (Codex r3: `2_u8 as u32` is 2).
             Expr::Lit(l) => {
                 return match &l.lit {
-                    Lit::Float(_) => true,
-                    Lit::Int(i) => i.base10_parse::<u8>().is_ok_and(|v| v <= 127),
+                    Lit::Float(_) => signed || (unsigned && !negated),
+                    Lit::Int(i) => i
+                        .base10_parse::<u8>()
+                        .is_ok_and(|v| (signed && v <= 127) || (unsigned && !negated)),
                     _ => false,
                 };
             }

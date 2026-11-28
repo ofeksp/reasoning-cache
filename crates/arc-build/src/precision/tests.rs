@@ -177,6 +177,10 @@ fn b_a_scaled_cut_is_flagged() {
         "(x / 10_f64.powi(255_u8 as i8 as i32)).floor()",
         "(x / 10_f64.powi(-2_i32 as u8 as i32)).floor()",
         "(x / 10_f64.powi(200 as i8 as i32)).floor()",
+        // Codex r3 m3: the outer float cast reaches the narrowing one.
+        "(x / 10_f64.powf(255_u8 as i8 as f64)).floor()",
+        "(x * 10_f64.powf(-2 as u8 as f64)).floor()",
+        "(x * 10_f64.powf(-2.0 as u32 as f64)).floor()",
     ] {
         flagged(body, Rule::ScaledCut);
     }
@@ -206,6 +210,9 @@ fn b_a_scale_down_is_not_flagged() {
         // r3 mutants: a parenthesized operand and a float literal cast to an integer keep the sign.
         "(x * 10f64.powi((-2) as i32)).floor()",
         "(x * 10f64.powi(-2.0 as i32)).floor()",
+        // Codex r3 M2: a lossless unsigned cast keeps a positive exponent.
+        "(n / (10_u32.pow(2_u8 as u32) as f64)).ceil()",
+        "(n / 10f64.powf(2.0 as u32 as f64)).ceil()",
     ] {
         clean(body);
     }
@@ -576,6 +583,9 @@ fn precision_phrases() {
         "a dp of 3",
         "she spent ten cents to the store",
         "a tenth of the cake",
+        // Codex r3 m5: each word alone.
+        "express the result in thousandths",
+        "give the result to the closest metre",
     ] {
         assert!(states_precision(yes), "{yes}");
     }
@@ -803,6 +813,22 @@ fn the_worst_shapes_spend_the_budget() {
     let chains = in_helper(&chain.repeat((cap - 200) / chain.len()));
     assert!(chains.len() <= cap);
     assert_eq!(unchecked(&chains, &c), Some(Unchecked::OverBudget));
+}
+
+/// Codex r3 m4: one walk of a small operand spends exactly one unit per expression, item,
+/// statement, type and pattern node (each charge counted).
+#[test]
+fn the_operand_walk_charges_each_node_kind() {
+    let spent = |src: &str| {
+        let e: Expr = syn::parse_str(src).unwrap();
+        let mut work = Work::new(1000);
+        assert!(!scaled(&e, &mut work), "{src}");
+        1000 - work.left
+    };
+    // Block expr, item stmt, item, tail stmt, path expr.
+    assert_eq!(spent("{ fn g() {} x }"), 5);
+    // Block expr, local stmt, typed pattern, its inner pattern, type, init expr.
+    assert_eq!(spent("{ let y: f64 = x; }"), 6);
 }
 
 /// Codex r2 M2 (triage row 3): the walks of a cut's operand spend a unit for every node they
