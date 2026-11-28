@@ -61,8 +61,8 @@ the causes the data shows, without any change that can create a wrong hit.
   lake-cycle 4-5, test-average 1) and 3 hits reclassified from `unparsed` to `correct`.
 - **13b, prompt changes:** cause 3 (cause 5's soup-lentils part, B3, dropped in review), plus the up-front statements matching
   13a's checks (so B passes them at the first try; until 13b, a root that formats its answer
-  costs one failing try). Expected: about 9 more (7 names/pronouns, 2 soup-lentils). Cause 4 stays
-  (B2 below: the manager kept today's rule, 2026-11-28). It changes B's Phase 3-5 requests and T's equivalence
+  costs one failing try). Expected: about 7 more (names/pronouns; B3's 2 soup-lentils dropped). Cause 4 stays
+  (B2 below: the manager kept today's rule, 2026-11-28). It changes B's Phase 4-5 requests and T's equivalence
   request, so the real recordings `crates/arc-cli/tests/fixtures/mvp/` (the showcase run that
   `e2e_mvp` replays) and `crates/arc-build/tests/fixtures/q6_spike/` go stale: 13b needs the
   manager's paid re-record before merge (13b Fixtures).
@@ -118,7 +118,8 @@ leaves the root's output form, the answer check and T's prompt unspecified; the 
   difference, provided every quantity and action still belongs to the same person or role and
   the name itself does not enter the computation (its length or spelling; Codex r1 B2); that a
   change in who does what (quantities or actions moved between people) is a difference; and that
-  when the question's unknown is a person or a name, any change of a name is a difference
+  when the question's unknown is a person or a name, or the answer must state a name (as a
+  value, a key or a label; Codex r2, implementer), any change of a name is a difference
   (Codex pre-ready r1; review r1 spec m1/m2, rust m1). Nothing else in the prompt's two checks
   changes. The prompt's doc comment names all three rules.
   The sweep's seed set gains at least one near-miss variant that differs from its seed only by
