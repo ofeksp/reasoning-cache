@@ -2107,6 +2107,23 @@ async fn reuse_rejected_then_written() {
     assert_eq!(o.library.len(), 2);
 }
 
+/// D73 (M5/14 P3/P4, Codex r1a 8): a library entry that rounds (an exempt root of another
+/// build, say) reused as a helper is held to the precision check: `precision` feedback, not
+/// run nor judged, then a written source is accepted.
+#[tokio::test]
+async fn reused_rounding_entry_is_checked_as_helper() {
+    let rounding = format!("{ADD_RS}\nfn unreached(x: f64) -> f64 {{ x.round() }}\n");
+    let env = env_lib(&[(ADD_AGAIN, &rounding, &[FIRST, SECOND], &["the sum"])]);
+    let reuse = reuse_reply(ADD_AGAIN, &json!(3), &json!(4));
+    let o = run("add", &[&reuse, &add_reply()], &[PASS], cfg(5, 0), &env).await;
+    let c = o.result.unwrap();
+    assert_eq!((c.iterations, c.reused.as_deref()), (2, None));
+    assert_eq!(o.j.len(), 1, "the refused reuse is not judged");
+    let fb = feedback_of(&o.b[1]);
+    assert_eq!(fb.len(), 1, "{fb:?}");
+    assert_eq!(fb[0].0, "precision", "{fb:?}");
+}
+
 #[tokio::test]
 async fn already_registered_description_fails_before_b() {
     let host = HostConfig::default();

@@ -168,10 +168,10 @@ if [[ "$(python3 -I -B -c 'import sys; sys.path.insert(0, sys.argv[1]); import s
 p7="$(python3 -I -B -c '
 import sys; sys.path.insert(0, sys.argv[1]); import sweep_report as r
 cases = [("6.1425", "$6.14"), ("6.104", "6.10"), ("565.04", "565"), ("565.04", "565.0"), ("6.14", "6.1425"),
-         ("6.15", "$6.14"), ("6.1449", "6.14"), ("6.145", "6.15"), ("565.5", "566"), ("6.1400", "6.1"), ("6.2", "6.14")]
+         ("6.15", "$6.14"), ("6.1449", "6.14"), ("6.145", "6.15"), ("565.5", "566"), ("6.1400", "6.1"), ("6.2", "6.14"), ("6.14", "$6.10"), ("6.1049", "6.10")]
 print(" ".join(r.verdict(a, b) for a, b in cases))
 ' "$root/scripts/lib")"
-want="rounding rounding wrong wrong wrong wrong rounding rounding wrong rounding wrong"
+want="rounding rounding wrong wrong wrong wrong rounding rounding wrong rounding wrong wrong rounding"
 if [[ "$p7" == "$want" ]]; then ok "P7 rounding only toward a precision S shows, from a more precise cache answer"
 else fail "P7 verdicts: got '$p7', want '$want'"; fi
 # M5/13 A5: one trailing % and one leading currency symbol (also after a leading -) are removed

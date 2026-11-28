@@ -583,9 +583,10 @@ def finite(text):
 def verdict(answer, s_answer):
     """B5c on a hit: correct, rounding, wrong, unparsed or unknown (S's answer missing). A numeric
     mismatch is `rounding` only in one direction (D73, M5/14 P7): S's answer, trailing zeros after
-    the decimal point removed, still has at least one decimal place, the cache's answer (trailing
-    zeros removed too) has more decimal places than that, and the cache's answer rounded
-    ROUND_HALF_UP to S's places equals S's numerically (`6.1425` against `$6.14`). Every other
+    the decimal point removed, still has at least one decimal place (a nonzero decimal digit), the
+    cache's answer (trailing zeros removed) has more decimal places than S's answer as written,
+    and the cache's answer rounded ROUND_HALF_UP to S's written places equals S's numerically
+    (`6.1425` against `$6.14`; `6.14` against `$6.10` is `wrong`). Every other
     numeric mismatch is `wrong`: an S integer never absorbs a more precise cache answer (`565.04`
     against `565` or `565.0`), and a less precise cache answer is never `rounding` (`6.14` against
     `6.1425`). Each side is stripped by `bare` on its own
@@ -607,9 +608,12 @@ def verdict(answer, s_answer):
         with localcontext() as ctx:
             ctx.prec = 2 * (len(answer) + len(s_answer)) + 10
             places = lambda d: max(0, -d.normalize().as_tuple().exponent)
-            s_places, places_here = places(Decimal(s_answer)), places(Decimal(answer))
-            if s_places >= 1 and places_here > s_places and Decimal(answer).quantize(
-                    Decimal(1).scaleb(-s_places), rounding=ROUND_HALF_UP) == Decimal(s_answer):
+            # S must show a nonzero decimal digit (normalized); the rounding is to the places
+            # S displayed, so `6.14` against `$6.10` stays `wrong`.
+            shown = max(0, -Decimal(s_answer).as_tuple().exponent)
+            nonzero, places_here = places(Decimal(s_answer)), places(Decimal(answer))
+            if nonzero >= 1 and places_here > shown and Decimal(answer).quantize(
+                    Decimal(1).scaleb(-shown), rounding=ROUND_HALF_UP) == Decimal(s_answer):
                 return "rounding"
     except InvalidOperation:
         return "unparsed"

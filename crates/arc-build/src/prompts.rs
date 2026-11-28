@@ -267,7 +267,9 @@ output agrees with a value S wrote when S's value has a nonzero digit after the 
 shows a precision, like $6.14; not 565 or 565.0), the output has more decimal places than S's \
 value, and rounding the output to S's decimal places (half up or half to even) gives S's value \
 numerically (6.1425 agrees with $6.14). Any other difference is a disagreement; an output with \
-fewer decimal places than S's value never agrees by this rule.
+fewer decimal places than S's value never agrees by this rule. The exception never applies to a \
+final answer that the problem asks for at a precision (decimal places, nearest unit): that answer \
+must already be rounded as asked.
 3. Is the narration faithful to the computation: does it describe the steps the function \
 actually took, with the values it actually used and produced?
 Pass only if all hold.

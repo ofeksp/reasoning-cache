@@ -488,6 +488,8 @@ fn p5_judge_states_the_precision_agreement_rule() {
          numerically",
         "Any other difference is a disagreement",
         "fewer decimal places than S's value never agrees by this rule",
+        "The exception never applies to a final answer that the problem asks for at a precision \
+         (decimal places, nearest unit): that answer must already be rounded as asked.",
     ] {
         assert!(text.contains(needle), "{needle:?} not in: {text}");
     }

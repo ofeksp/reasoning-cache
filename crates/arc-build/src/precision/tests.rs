@@ -102,6 +102,8 @@ fn a_every_form_of_round_is_flagged() {
         "round(x)",
         "[x].iter().copied().map(f64::round).sum()",
         "{ let f = f64::round; f(x) }",
+        "x.r#round()",
+        "[x].iter().copied().map(f64::r#round_ties_even).sum()",
     ] {
         flagged(body, Rule::Round);
     }
@@ -113,6 +115,9 @@ fn b_a_scaled_cut_is_flagged() {
         "(x * 100.0).floor() / 100.0",
         "(x * 100.0 + 0.5).floor() / 100.0",
         "(x / 0.01).trunc()",
+        "(x / 100.0).floor()",
+        "vec![x * 100.0][0].floor()",
+        "(x * 100.0).r#floor()",
         "(1000 as f64 * x).ceil()",
         "(x * 1e2).floor()",
         "(x * 10f64.powi(2)).floor()",
@@ -133,6 +138,9 @@ fn c_rounding_through_text_is_flagged() {
         "format!(\"{x:.3}\").trim().parse().unwrap_or(0.0)",
         "format!(\"{:.*}\", 2, x).parse().unwrap_or(0.0)",
         "(format!(\"v={{}} {:>8.2}\", x)).parse().unwrap_or(0.0)",
+        "format!(\"{x:.>1.2}\").parse().unwrap_or(0.0)",
+        "format!(\"{x:0^8.2}\").parse().unwrap_or(0.0)",
+        "format!(\"{:<.2}\", x).parse().unwrap_or(0.0)",
     ] {
         flagged(body, Rule::TextRound);
     }
@@ -198,7 +206,22 @@ fn macro_tokens_that_do_not_parse_are_scanned() {
         "{src}"
     );
     // Raw tokens: a variable named `round`, or a cut of an unscaled value, is not flagged.
+    // A cut by path, and a `/=` scale, in raw tokens.
+    for (src, rule) in [
+        (
+            "fn m(x: f64) { vec![@ f64::floor(x * 100.0) =>]; }",
+            Rule::ScaledCut,
+        ),
+        (
+            "fn m(mut y: f64) { vec![@ { y /= 100.0; y }.floor() =>]; }",
+            Rule::ScaledCut,
+        ),
+    ] {
+        let rules: Vec<Rule> = found(src).into_iter().map(|(_, r)| r).collect();
+        assert_eq!(rules, [rule], "{src}");
+    }
     for clean in [
+        "fn m(x: f64) { vec![@ (100.0 / x).floor() =>]; }",
         "fn m(round: f64) { vec![@ round + 1.0 =>]; }",
         "fn m(x: f64) { vec![@ (x * 2.0).floor() =>]; }",
         "fn m(x: f64) { vec![@ (x * 1.0).floor() =>]; }",
@@ -218,6 +241,10 @@ fn meaningful_cuts_casts_and_displayed_precision_pass() {
         "(x * 1.0).floor()",
         "(x * 7.0 / 365.0).floor()",
         "(x * 1010.0).floor()",
+        "(100.0 / x).floor()",
+        "(1000.0 / size).ceil()",
+        "vec![x * 2.0][0].floor()",
+        "{ let mut y = 100.0; y /= x; y }.floor()",
         "(x + 100.0).floor()",
         "x * 100.0",
         "(x as i64) as f64",
@@ -334,6 +361,25 @@ fn site_text_is_cut_and_quoted() {
     assert!(!p[0].contains(&"z".repeat(100)), "{p:?}");
 }
 
+/// Two sites late on one long line: each entry quotes its own site.
+#[test]
+fn a_long_line_quotes_each_site() {
+    let line = format!(
+        "    let y = x /* {} */ + x.round() + n.round();
+    y",
+        "z".repeat(120)
+    );
+    let p = check(&in_helper(&line), &BuilderConfig::default()).unwrap();
+    assert_eq!(p.len(), 2, "{p:?}");
+    assert!(p[0].contains("+ x.round() + n.round();"), "{p:?}");
+    assert!(p[1].contains("+ n.round();"), "{p:?}");
+    assert_ne!(p[0], p[1]);
+    assert!(
+        !p[1].contains(&"z".repeat(10)),
+        "starts nearer its own site: {p:?}"
+    );
+}
+
 /// Bounds: a source at the size cap is checked without fault; one byte over (or too deep, or
 /// unparsable) has no precision problems: the narration check reports it.
 #[test]
@@ -346,6 +392,7 @@ fn limits_are_the_narration_checks() {
     assert_eq!(sites(&padded, &c).unwrap().len(), 1);
     let over = format!("{padded}/");
     assert_eq!(sites(&over, &c).unwrap(), []);
+    assert_eq!(check(&over, &c).unwrap(), Vec::<String>::new());
     c.max_narration_source_depth = 2;
     assert_eq!(sites(&in_helper("((x)).round()"), &c).unwrap(), []);
     assert_eq!(found("fn f( { x.round() }"), []);

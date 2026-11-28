@@ -37,6 +37,7 @@ use arc_host::parse_limits::{
     MAX_RUN_CEILING, ParseThread, ParseThreadError, check_nesting, on_parse_thread,
 };
 use proc_macro2::{Delimiter, Spacing, TokenStream, TokenTree};
+use syn::ext::IdentExt as _;
 use syn::parse::Parser as _;
 use syn::punctuated::Punctuated;
 use syn::visit::{self, Visit};
@@ -125,13 +126,16 @@ pub fn sites(source: &str, config: &BuilderConfig) -> Result<Vec<Site>, Precisio
 /// [`PrecisionError`] when the check could not run.
 pub fn check(source: &str, config: &BuilderConfig) -> Result<Vec<String>, PrecisionError> {
     let found = sites(source, config)?;
+    if found.is_empty() {
+        return Ok(Vec::new());
+    }
     let lines: Vec<&str> = source.split('\n').collect();
     let mut problems: Vec<String> = found
         .iter()
         .take(MAX_LISTED_SITES)
         .map(|s| {
-            let text = lines.get(s.line.saturating_sub(1)).map_or("", |l| l.trim());
-            let text = crate::validate::quote(text);
+            let line = lines.get(s.line.saturating_sub(1)).copied().unwrap_or("");
+            let text = crate::validate::quote(&excerpt(line, s.column));
             let rule = s.rule.describe();
             format!(
                 "line {}: {rule}: {text}; keep full precision (only the root may round its final \
@@ -145,6 +149,24 @@ pub fn check(source: &str, config: &BuilderConfig) -> Result<Vec<String>, Precis
     }
     Ok(problems)
 }
+
+/// The part of `line` that shows the site at character `column`: the trimmed line when it fits
+/// the quote's cut, else from up to [`EXCERPT_LEAD`] characters before the site.
+fn excerpt(line: &str, column: usize) -> String {
+    let leading = line.chars().take_while(|c| c.is_whitespace()).count();
+    let trimmed = line.trim();
+    if trimmed.chars().count() <= QUOTE_CUT {
+        return trimmed.to_owned();
+    }
+    let start = column.saturating_sub(leading).saturating_sub(EXCERPT_LEAD);
+    trimmed.chars().skip(start).collect()
+}
+
+/// The cut `validate::quote` applies, in characters.
+const QUOTE_CUT: usize = 80;
+
+/// Characters kept before a site when its line is too long to quote whole.
+const EXCERPT_LEAD: usize = 24;
 
 /// Whether the problem template states a precision (P4 i, D73): case-insensitive, on words of
 /// letters: `round`, `rounded` or `rounding` not followed by the word `trip` (`round trip`,
@@ -191,11 +213,18 @@ fn find(source: &str, depth: usize) -> BTreeSet<Site> {
     finder.sites
 }
 
+/// `name` without a raw prefix (`r#round` is `round`).
+fn plain(name: &Ident) -> Ident {
+    name.unraw()
+}
+
 fn is_round(name: &Ident) -> bool {
+    let name = plain(name);
     name == "round" || name == "round_ties_even"
 }
 
 fn is_cut(name: &Ident) -> bool {
+    let name = plain(name);
     name == "floor" || name == "ceil" || name == "trunc"
 }
 
@@ -232,7 +261,9 @@ impl Finder {
     }
 
     /// Tokens that parse as nothing: (a) a `round` name after `.` or `::` or before `(..)`,
-    /// (b) a `floor`/`ceil`/`trunc` after `.` in a piece that scales by a power of ten; groups
+    /// (b) a `floor`/`ceil`/`trunc` after `.` or `::` in a piece that scales by a power of ten
+    /// anywhere (coarser than the parsed form: it may refuse an unscaled cut beside a scale,
+    /// never the other way); groups
     /// are macro tokens again.
     fn scan_raw(&mut self, piece: &[TokenTree]) {
         let scaled = raw_scaled(piece);
@@ -248,7 +279,7 @@ impl Finder {
                 {
                     self.push(id, Rule::Round);
                 }
-                TokenTree::Ident(id) if is_cut(id) && after_dot && scaled => {
+                TokenTree::Ident(id) if is_cut(id) && (after_dot || after_path) && scaled => {
                     self.push(id, Rule::ScaledCut);
                 }
                 TokenTree::Group(g) => self.scan(g.stream()),
@@ -264,7 +295,7 @@ impl<'ast> Visit<'ast> for Finder {
             self.push(&m.method, Rule::Round);
         } else if is_cut(&m.method) && (scaled(&m.receiver) || m.args.iter().any(scaled)) {
             self.push(&m.method, Rule::ScaledCut);
-        } else if m.method == "parse" && formats_with_precision(&m.receiver) {
+        } else if plain(&m.method) == "parse" && formats_with_precision(&m.receiver) {
             self.push(&m.method, Rule::TextRound);
         }
         visit::visit_expr_method_call(self, m);
@@ -330,12 +361,21 @@ fn scaled(expr: &Expr) -> bool {
     struct Scale(bool);
     impl<'ast> Visit<'ast> for Scale {
         fn visit_expr_binary(&mut self, b: &'ast syn::ExprBinary) {
-            let by = matches!(
-                b.op,
-                BinOp::Mul(_) | BinOp::Div(_) | BinOp::MulAssign(_) | BinOp::DivAssign(_)
-            );
-            self.0 |= by && (power_of_ten(&b.left) || power_of_ten(&b.right));
+            // A product scales by either factor; a quotient only by its divisor (`100.0 / price`
+            // is a count, not a scale).
+            self.0 |= match b.op {
+                BinOp::Mul(_) | BinOp::MulAssign(_) => {
+                    power_of_ten(&b.left) || power_of_ten(&b.right)
+                }
+                BinOp::Div(_) | BinOp::DivAssign(_) => power_of_ten(&b.right),
+                _ => false,
+            };
             visit::visit_expr_binary(self, b);
+        }
+
+        /// A macro inside the cut's operand (`vec![x * 100.0][0].floor()`): its raw tokens.
+        fn visit_macro(&mut self, m: &'ast syn::Macro) {
+            self.0 |= raw_scaled(&m.tokens.clone().into_iter().collect::<Vec<_>>());
         }
     }
     let mut s = Scale(false);
@@ -360,10 +400,13 @@ fn power_of_ten(expr: &Expr) -> bool {
     let ten = |e: &Expr| matches!(bare(e), Expr::Lit(l) if literal_power(&l.lit) == Some(1));
     match bare(expr) {
         Expr::Lit(l) => literal_power(&l.lit).is_some_and(|p| p != 0),
-        Expr::MethodCall(m) => (m.method == "powi" || m.method == "powf") && ten(&m.receiver),
+        Expr::MethodCall(m) => {
+            let name = plain(&m.method);
+            (name == "powi" || name == "powf") && ten(&m.receiver)
+        }
         Expr::Call(c) => {
             matches!(&*c.func, Expr::Path(p) if p.path.segments.last()
-                .is_some_and(|s| s.ident == "powi" || s.ident == "powf"))
+                .is_some_and(|s| { let n = plain(&s.ident); n == "powi" || n == "powf" }))
                 && c.args.first().is_some_and(ten)
         }
         _ => false,
@@ -403,7 +446,8 @@ fn formats_with_precision(mut expr: &Expr) -> bool {
             Expr::Reference(r) => &r.expr,
             Expr::Macro(m) => {
                 let named = m.mac.path.segments.last().is_some_and(|s| {
-                    s.ident == "format" || s.ident == "write" || s.ident == "writeln"
+                    let n = plain(&s.ident);
+                    n == "format" || n == "write" || n == "writeln"
                 });
                 return named && first_string(&m.mac.tokens).is_some_and(|f| has_precision(&f));
             }
@@ -439,7 +483,7 @@ fn has_precision(format: &str) -> bool {
         let spec = &rest[..close];
         rest = &rest[close + 1..];
         if let Some((_, options)) = spec.split_once(':')
-            && let Some((_, precision)) = options.split_once('.')
+            && let Some((_, precision)) = without_fill_align(options).split_once('.')
             && precision
                 .chars()
                 .next()
@@ -451,14 +495,29 @@ fn has_precision(format: &str) -> bool {
     false
 }
 
+/// A format spec without its optional `[[fill]align]` prefix, so a `.` fill (`{x:.>8.2}`) is
+/// not read as the precision's dot.
+fn without_fill_align(options: &str) -> &str {
+    let align = |c: char| matches!(c, '<' | '^' | '>');
+    let mut chars = options.char_indices();
+    match (chars.next(), chars.next()) {
+        (Some(_), Some((i, c))) if align(c) => &options[i + c.len_utf8()..],
+        (Some((_, c)), _) if align(c) => &options[c.len_utf8()..],
+        _ => options,
+    }
+}
+
 /// Whether `piece` (raw tokens, groups included) scales by a literal power of ten: such a
-/// literal next to a `*` or `/`.
+/// literal after a `*`, `/`, `*=` or `/=`, or before a `*` (a dividend is not a scale).
 fn raw_scaled(piece: &[TokenTree]) -> bool {
-    let op = |t: Option<&TokenTree>| matches!(t, Some(TokenTree::Punct(p)) if p.as_char() == '*' || p.as_char() == '/');
+    let punct = |t: Option<&TokenTree>, c: &[char]| matches!(t, Some(TokenTree::Punct(p)) if c.contains(&p.as_char()));
+    let at = |i: usize, back: usize| i.checked_sub(back).and_then(|j| piece.get(j));
     piece.iter().enumerate().any(|(i, token)| match token {
         TokenTree::Literal(l) => {
             let power = literal_power(&Lit::new(l.clone())).is_some_and(|p| p != 0);
-            power && (op(i.checked_sub(1).and_then(|j| piece.get(j))) || op(piece.get(i + 1)))
+            let after_op = punct(at(i, 1), &['*', '/'])
+                || (punct(at(i, 1), &['=']) && punct(at(i, 2), &['*', '/']));
+            power && (after_op || punct(piece.get(i + 1), &['*']))
         }
         TokenTree::Group(g) => raw_scaled(&g.stream().into_iter().collect::<Vec<_>>()),
         _ => false,
