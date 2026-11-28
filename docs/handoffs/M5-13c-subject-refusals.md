@@ -6,13 +6,15 @@ belongs in the D-number, review details in the PR comments: don't repeat them he
 **Done:** 13c (spec `docs/slices/M5/13c-subject-refusals.md`, criteria C1-C5), PR #262 (merged
 with this handoff). Decisions: D72 (c), amending D67 f's "differences never printed" for stdout.
 
-**Peak context:** implementer r1 274k, r2 184k, r3 150k; lead about 230k.
+**Peak context:** implementer r1 274k, r2 184k, r3 150k, r4 105k (stopped: stale binary), r4a 112k; lead about 240k.
 
 ## Next
-1. **Before merge (manager):** re-record the showcase on the PR head (cap $12; stale: e2e_mvp
-   serves 03, 04, 06, the three that call T's equivalence); a fix-round implementer copies the
-   recording into `crates/arc-cli/tests/fixtures/mvp/` and updates `e2e_mvp`'s outcome table and
-   expected stdout (fallbacks now carry `difference` lines). No Q6 re-record: no B request changed.
+1. **Done before merge:** the manager re-recorded the showcase at 14360a7 with a fresh release
+   build (`/private/tmp/claude-501/showcase-13c-r2`, about $0.32); r4a copied it into
+   `crates/arc-cli/tests/fixtures/mvp/` (03 reworded now hits; 06 prints T's differences). The
+   first re-record (`showcase-13c-stalebin`) ran a binary built before 13c and was discarded.
+   Codex r4a #2 (the recorded root's `1e9` rounding loses exact totals near 1e9 dollars) goes to
+   M5/14's precision work: fixing it means changing `arc-build` or hand-editing B's output.
 2. **Live sweep 3** (after 13c and M5/14 merge; 17 seeds now): any hit on a near miss
    (book-payment 06, lunch-payment 06) or a wrong hit reopens 13c. Read the report's new T column
    for every remaining refusal: the 4 sweep-1 rewording refusals, soup-lentils 03 and showcase 03
@@ -41,6 +43,9 @@ with this handoff). Decisions: D72 (c), amending D67 f's "differences never prin
 - A seed must not state the giver's own money: "both amounts fit the giver's balance" is a
   three-quantity condition, so Phase 3 may set `other_conditions` and the subject variant falls
   back `unchecked-condition` before T (Codex r2).
+- **Rebuild before every live run.** `scripts/showcase --live` records the head of the source
+  tree in `run.json`, not the binary's: a stale `target/release/arc` records the old prompts.
+  Check a fresh recording's T system prompt for the slice's new text before copying it in.
 - `gate test` refuses below 30 GB free; an implementer that hits it waits (the manager freed
   space once during r3).
 - Worktree-isolated leads: run each git command on its own (chains with `;`/`&&` are refused).
