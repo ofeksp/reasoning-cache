@@ -189,12 +189,13 @@ make_run(d, "theta", "replay", "Lee has 2 cats and 3 dogs. How many pets?", [
 sweep_json(d, "replay", [("theta", "done", None)], budget=None)
 
 e = os.path.join(OUT, "e")  # M5/13c C2: T's differences on equivalence fallbacks
-EIGHT = "".join(f"difference d{i} " + "w" * 100 + "\n" for i in range(8)) + "differences omitted 3\n"
+NINE = "".join(f"difference d{i}\n" for i in range(9)) + "differences omitted 3\n"  # 9: over arc's 8
 make_run(e, "iota", "replay", "Ivy has 6 cups and 2 jugs. How many?", [
     (hit("8", "1", "$0.000500"), 0, None, None),
     (fallback("equivalence-uncertain", "0.9", "8", "$0.000500",
-              f"difference uses `x` | y\ndifference see {HOME}/notes \x1b[2J*bold*\n"), 0, "v02", None),
-    (fallback("not-equivalent", "0.9", "9", "$0.000500", EIGHT), 0, "v03", None),
+              f"difference uses `x` | y &#x202E;\ndifference see {HOME}/notes \x1b[2J*bold*\n"
+              f"difference {'q' * 600}\n"), 0, "v02", None),
+    (fallback("not-equivalent", "0.9", "9", "$0.000500", NINE), 0, "v03", None),
     (fallback("not-equivalent", "0.9", "10", "$0.000500"), 0, "v04", None),  # none printed (or pre-13c)
     (fallback("below-threshold", "0.2", "11", "$0.000500", "difference not shown\n"), 0, "v05", None),
     (fallback("unexplained-number", "0.9", "12", "$0.000500", "difference not shown either\n"), 0, "v06", None),

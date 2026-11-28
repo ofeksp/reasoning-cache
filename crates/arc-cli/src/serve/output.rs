@@ -30,6 +30,11 @@ pub(crate) const MAX_LINES: usize = 64;
 /// Most `difference` lines (M5/13c C1; T may list at most 8, E4); a line then counts the rest.
 pub(crate) const MAX_DIFFERENCES: usize = 8;
 
+/// Most escaped bytes of one `difference` line (M5/13c C1, Codex r1 M2): T's 256-raw-byte cap
+/// (E4) times the longest escape per raw byte (a C0 control or DEL, one byte, escapes to the
+/// six bytes `\u{1b}`), so a difference within the host's cap is never cut.
+pub(crate) const MAX_DIFFERENCE_LINE_BYTES: usize = 256 * 6;
+
 /// Most escaped bytes of the narration lines together, and of S's `text` lines together.
 pub(crate) const MAX_BLOCK_BYTES: usize = 16 * 1024;
 
@@ -255,15 +260,15 @@ pub(crate) fn write_report(report: &Report<'_>, out: &mut dyn Write) -> io::Resu
 }
 
 /// T's `difference <text>` lines (M5/13c C1, D72 c), in T's order: at most
-/// [`MAX_DIFFERENCES`], each escaped and cut at [`MAX_LINE_BYTES`] (so a difference within the
-/// host's 256-raw-byte cap is never cut), then `differences omitted <n>`. Stdout only: the
+/// [`MAX_DIFFERENCES`], each escaped and cut at [`MAX_DIFFERENCE_LINE_BYTES`] (so a difference
+/// within the host's 256-raw-byte cap is never cut), then `differences omitted <n>`. Stdout only: the
 /// trace and the serve record are unchanged (A16).
 fn write_differences(differences: &[String], out: &mut dyn Write) -> io::Result<()> {
     for difference in differences.iter().take(MAX_DIFFERENCES) {
         writeln!(
             out,
             "difference {}",
-            escaped_cut(difference, MAX_LINE_BYTES)
+            escaped_cut(difference, MAX_DIFFERENCE_LINE_BYTES)
         )?;
     }
     let rest = differences.len().saturating_sub(MAX_DIFFERENCES);

@@ -57,7 +57,7 @@ final answer alone.";
 ///   may contain a name (in a sentence, a value, a key or a label), any change of a name is a
 ///   difference (a cached root may return the seed's literal name); M5/13c C3: in those cases,
 ///   and whenever the answer may be a sentence or text that names or refers to a person, any
-///   change of a pronoun or gendered word is a difference too.
+///   change of a name, a pronoun or a gendered word is a difference too (Codex r1 M1).
 pub(crate) const EQUIVALENCE_SYSTEM: &str = "You check whether a cached solution applies to a question. \
 The data section holds the user's question, a template with numbered slots, the values \
 extracted from the question for each slot with the slot's description, and the template \
@@ -87,8 +87,8 @@ question refers to a different person than the corresponding word in the renderi
 refer to more than one person, that is a difference. When the question's unknown is a person \
 or a name, or the answer may contain a name (in a sentence, a value, a key or a label), any \
 change of a name is a difference; in those cases, and whenever the answer may be a sentence \
-or text that names or refers to a person, any change of a pronoun or gendered word is a \
-difference too. Reply with {\"same_question\": true, \"differences\": []} only when both \
+or text that names or refers to a person, any change of a name, a pronoun or a gendered word \
+is a difference too. Reply with {\"same_question\": true, \"differences\": []} only when both \
 hold; otherwise set same_question to false and list each difference briefly (at most 8, one \
 short sentence each).";
 

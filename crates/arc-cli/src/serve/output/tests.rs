@@ -310,8 +310,9 @@ fn equivalence_fallbacks_print_t_differences_in_order_escaped() {
     }
 }
 
-/// C1's caps: a difference within the host's 256-raw-byte cap is never cut; a longer escaped
-/// one is cut at `MAX_LINE_BYTES` escaped bytes with the cut marker (never inside an escape); 9
+/// C1's caps: a difference within the host's 256-raw-byte cap is never cut, even when every
+/// byte escapes to six (Codex r1 M2); a longer one is cut at `MAX_DIFFERENCE_LINE_BYTES` escaped
+/// bytes with the cut marker (never inside an escape); 9
 /// differences print 8 lines and `differences omitted 1`.
 #[test]
 fn printed_differences_are_capped() {
@@ -319,36 +320,47 @@ fn printed_differences_are_capped() {
     let within = "é".repeat(128);
     // 255 raw bytes of a 3-byte bidi mark, each escaped to `\u{202e}` (8 bytes): 680 bytes.
     let within_escaped = "\u{202e}".repeat(85);
-    let over = "z".repeat(MAX_LINE_BYTES + 1);
-    // 300 control bytes escape to 300 x 5 = 1500 bytes (a reply over the raw cap is
-    // `equivalence-uncertain` and still printed): cut between escapes.
-    let all_escaped = "\u{1}".repeat(300);
-    let differences = vec![within.clone(), within_escaped, over, all_escaped];
+    // 256 raw bytes, each an escape (`\u{1b}`, 6 bytes): 1536 escaped bytes, not cut.
+    let worst = "\u{1b}".repeat(256);
+    let over = "z".repeat(MAX_DIFFERENCE_LINE_BYTES + 1);
+    // 300 such bytes (a reply over the raw cap is `equivalence-uncertain` and still printed):
+    // cut between escapes.
+    let all_escaped = "\u{1b}".repeat(300);
+    let differences = vec![within.clone(), within_escaped, worst, over, all_escaped];
     let text = printed(&with_differences(
         Reason::EquivalenceUncertain,
         &differences,
     ));
     let shown = lines_with(&text, "difference");
-    assert_eq!(shown.len(), 4, "{text}");
+    assert_eq!(shown.len(), 5, "{text}");
     assert_eq!(shown[0], format!("difference {within}"));
     assert_eq!(
         shown[1],
         format!("difference {}", "\\u{202e}".repeat(85)),
         "within the raw cap: not cut"
     );
-    for long in &shown[2..] {
+    assert_eq!(
+        shown[2],
+        format!("difference {}", "\\u{1b}".repeat(256)),
+        "256 raw bytes that all escape: not cut"
+    );
+    for long in &shown[3..] {
         let body = long
             .strip_prefix("difference ")
             .unwrap()
             .strip_suffix(CUT_MARKER)
             .unwrap_or_else(|| panic!("not cut: {long}"));
-        assert!(body.len() <= MAX_LINE_BYTES, "{}", body.len());
-        assert!(body.len() > MAX_LINE_BYTES - 10, "{}", body.len());
+        assert!(body.len() <= MAX_DIFFERENCE_LINE_BYTES, "{}", body.len());
+        assert!(
+            body.len() > MAX_DIFFERENCE_LINE_BYTES - 10,
+            "{}",
+            body.len()
+        );
     }
     assert!(
-        shown[3].ends_with(&format!("\\u{{1}}{CUT_MARKER}")),
+        shown[4].ends_with(&format!("\\u{{1b}}{CUT_MARKER}")),
         "cut between escapes: {}",
-        shown[3]
+        shown[4]
     );
     // 9 differences: the first 8, then the count.
     let nine: Vec<String> = (0..9).map(|i| format!("d{i}")).collect();

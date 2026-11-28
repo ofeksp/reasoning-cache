@@ -44,7 +44,9 @@ SWEEP_JSON_CAP = 256 << 10
 STREAM = 1 << 20
 LEDGER_CAP = 64 << 20
 CUT = 120
-DIFFERENCES_CUT = 512  # M5/13c C2: the differences cell, and each listed difference
+DIFFERENCES_CUT = 512  # M5/13c C2: the differences cell
+DIFFERENCE_ITEM_CUT = 1600  # one listed difference: above arc's 1536-byte line, so not cut in practice
+MAX_DIFFERENCES = 8  # arc prints at most 8 `difference` lines (C1)
 EQUIVALENCE_REASONS = ("not-equivalent", "equivalence-uncertain")
 MICRO = Decimal("0.000001")
 SCORE_RE = re.compile(r"-?[0-9]+(\.[0-9]+)?")
@@ -63,7 +65,7 @@ def clean(text, subs=(), cut=CUT):
     return text if len(text) <= cut else text[:cut] + " [cut]"
 
 
-MD_ACTIVE = re.compile(r"([\\`|<>\[\]*_])")
+MD_ACTIVE = re.compile(r"([\\`|<>\[\]*_&])")  # `&`: no character reference (Codex 13c r1 B2)
 
 
 def md(value, cut=CUT):
@@ -506,16 +508,21 @@ class Seed:
 
     def differences(self, out):
         """M5/13c C2: T's `difference <text>` lines right after the outcome line of an equivalence
-        fallback's stdout (C1), each cleaned and cut at DIFFERENCES_CUT, and the count of a
-        `differences omitted <n>` line (0 without one). A stdout from before 13c has none: []."""
+        fallback's stdout (C1), at most MAX_DIFFERENCES, each cleaned and cut at
+        DIFFERENCE_ITEM_CUT, and the omitted count: a `differences omitted <n>` line's n plus any
+        lines past MAX_DIFFERENCES (an untrusted stdout, Codex r1 M3). A stdout from before 13c
+        has none: []."""
         found, omitted = [], 0
         for line in out.split("\n")[1:]:
             if line.startswith("difference "):
-                found.append(clean(line[len("difference "):], self.subs, DIFFERENCES_CUT))
+                if len(found) < MAX_DIFFERENCES:
+                    found.append(clean(line[len("difference "):], self.subs, DIFFERENCE_ITEM_CUT))
+                else:
+                    omitted += 1
                 continue
             m = re.fullmatch(r"differences omitted ([0-9]{1,6})", line)
             if m:
-                omitted = int(m.group(1))
+                omitted += int(m.group(1))
             break
         return found, omitted
 

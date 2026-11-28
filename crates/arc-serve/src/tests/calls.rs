@@ -534,8 +534,8 @@ async fn the_equivalence_request_carries_the_pronoun_rules() {
          more than one person, that is a difference.",
         // C3 point 4: the person-answer rule widened to pronouns (the 13b needle precedes it).
         "any change of a name is a difference; in those cases, and whenever the answer may be \
-         a sentence or text that names or refers to a person, any change of a pronoun or \
-         gendered word is a difference too.",
+         a sentence or text that names or refers to a person, any change of a name, a \
+         pronoun or a gendered word is a difference too.",
     ] {
         assert!(system.contains(needle), "{needle} not in: {system}");
     }
