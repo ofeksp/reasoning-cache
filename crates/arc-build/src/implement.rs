@@ -61,7 +61,7 @@ use arc_host::{
     BuiltComponent, CacheModule, ComponentDigest, ExecError, Executor, FunctionBuildConfig,
     FunctionRegistry, HostError, SourceGate, build_component,
 };
-use arc_llm::Role;
+use arc_llm::{LlmClient, Role};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tracing::Instrument as _;
@@ -83,6 +83,30 @@ pub(crate) type BuildFn =
     fn(&str, &SourceGate, &Path, &FunctionBuildConfig) -> Result<BuiltComponent, HostError>;
 /// Runs the static narration check (`narration::check`'s shape).
 pub(crate) type NarrationFn = fn(&str, &BuilderConfig) -> Result<Vec<String>, NarrationError>;
+
+/// Why B on `client` may not have its candidates built with `build` (D74 a, D60): the source
+/// is B's, and a paid B's source compiles only in a checked container build
+/// ([`FunctionBuildConfig::container`] set; `for_container` alone is not one). Free clients
+/// (replay, fake) keep host compiles: their responses are repository inputs reviewed like code.
+/// `test_seam` is a test's own build function (`#[cfg(test)]` state only; `false` otherwise).
+/// `None`: allowed.
+pub(crate) fn host_compile_refusal(
+    client: &LlmClient,
+    build: &FunctionBuildConfig,
+    test_seam: bool,
+) -> Option<String> {
+    let refused = client.is_paid() && build.container().is_none() && !test_seam;
+    refused.then(|| {
+        format!(
+            "a live build (B's client is paid) must build its candidates in the container (D60), \
+             but the function-build config has no checked container build: make the config with \
+             `FunctionBuildConfig::for_container`, check it with `ContainerBuild::check` (which \
+             reads that config), then attach the result with `with_container` (the image is \
+             built by `{}`)",
+            arc_host::container::SETUP_COMMAND
+        )
+    })
+}
 
 /// What the candidate loop builds and runs with, supplied by the caller (D39): the executor
 /// (with its `Primitives`), the embedder and config for the fresh `Context` of each dispatch,
@@ -109,6 +133,10 @@ pub struct HostEnv {
     /// Tests only: where a publication waits (M5/02b B1).
     #[cfg(test)]
     pub(crate) hooks: PublishHooks,
+    /// Tests only (D74 a, A4): set where a test injects its own build function, so a paid fake
+    /// B may still build candidates on the host ([`host_compile_refusal`]).
+    #[cfg(test)]
+    pub(crate) paid_host_compile: bool,
 }
 
 /// Tests only: barriers a publication waits on. `before` twice before it takes its ticket (a
@@ -146,7 +174,18 @@ impl HostEnv {
             published: Arc::default(),
             #[cfg(test)]
             hooks: PublishHooks::default(),
+            #[cfg(test)]
+            paid_host_compile: false,
         }
+    }
+
+    /// [`host_compile_refusal`] for B on `client` with this environment's build config (D74 a).
+    fn refuses_host_compile(&self, client: &LlmClient) -> Option<String> {
+        #[cfg(test)]
+        let seam = self.paid_host_compile;
+        #[cfg(not(test))]
+        let seam = false;
+        host_compile_refusal(client, &self.build, seam)
     }
 
     /// Records `source`'s component as published by this environment and registered (A3).
@@ -553,7 +592,9 @@ impl Builder {
     /// its one planned output, and that answer must pass serve's answer rule against Phase 3's
     /// answer contract, before J sees it ([`root_run_feedback`]; M5/13 A6, A1, D72 a).
     /// `transcript` is S's visible solution (D20).
-    /// Before any B call: `analysis` must pass the parameter, plan and contracts checks
+    /// Before any B call: a paid B needs `env`'s build config to build in a checked container
+    /// (D74 a, D60; [`ImplementError::InvalidInput`] otherwise), `analysis` must pass the
+    /// parameter, plan and contracts checks
     /// ([`validate::contracts`], so the answer contract is one a candidate can fit; D72 a),
     /// `judge` must share this builder's budget, the planned description
     /// must not be registered yet, every planned callee must resolve exactly, the registry's
@@ -572,11 +613,15 @@ impl Builder {
         judge: &Judge,
         library: &mut FunctionLibrary,
     ) -> Result<Candidate, ImplementError> {
-        let target = self.target(analysis, transcript, function_id)?;
         let invalid = |problem: String| ImplementError::InvalidInput {
             function: function_id.to_owned(),
             problems: vec![problem],
         };
+        // D74 a: a paid B's source never compiles on the host (D60), refused before anything.
+        if let Some(problem) = env.refuses_host_compile(self.client()) {
+            return Err(invalid(problem));
+        }
+        let target = self.target(analysis, transcript, function_id)?;
         if !Arc::ptr_eq(self.budget(), judge.budget()) {
             let problem = "the judge must share the builder's build budget".to_owned();
             return Err(invalid(problem));

@@ -63,7 +63,7 @@ use crate::cost::{
 };
 use crate::display::display_safe;
 use crate::error::{Phase, PhaseError};
-use crate::implement::{BuildFn, HostEnv, ImplementError};
+use crate::implement::{BuildFn, HostEnv, ImplementError, host_compile_refusal};
 use crate::judge::Judge;
 use crate::library::FunctionLibrary;
 use crate::phases::Builder;
@@ -92,7 +92,9 @@ pub struct BuildEnv {
     pub host: HostConfig,
     /// Every candidate source is checked with it (D30).
     pub gate: SourceGate,
-    /// How candidates are built (D35, D40); components land in the store directory.
+    /// How candidates are built (D35, D40); components land in the store directory. With a
+    /// paid [`Self::models`] it must carry a checked container build
+    /// (`FunctionBuildConfig::with_container`, D60, D74 a), or the build is refused.
     pub function_build: FunctionBuildConfig,
     /// Each dispatch's fresh `Context`.
     pub context: ContextConfig,
@@ -133,6 +135,11 @@ pub struct BuildEnv {
     /// still refuses a manifest that holds a secret.
     #[cfg(test)]
     skip_secret_scan: bool,
+    /// Tests only (D74 a, A4): set where a test injects its own build function
+    /// ([`Self::with_build_fn`]), so a paid fake B may still build candidates on the host.
+    /// Nothing outside `#[cfg(test)]` sets or reads it.
+    #[cfg(test)]
+    pub(crate) paid_host_compile: bool,
 }
 
 impl BuildEnv {
@@ -169,13 +176,17 @@ impl BuildEnv {
             host_out: None,
             #[cfg(test)]
             skip_secret_scan: false,
+            #[cfg(test)]
+            paid_host_compile: false,
         }
     }
 
-    /// The same, building candidates with `build_fn` (tests).
+    /// The same, building candidates with `build_fn` (tests); a paid B may then build on the
+    /// host ([`Self::paid_host_compile`]).
     #[cfg(test)]
     pub(crate) fn with_build_fn(mut self, build_fn: BuildFn) -> Self {
         self.build_fn = build_fn;
+        self.paid_host_compile = true;
         self
     }
 }
@@ -300,8 +311,8 @@ pub enum BuildError {
     /// The builder config is invalid; nothing was sent.
     #[error("build: {0}")]
     Config(#[source] ConfigError),
-    /// A text, the host config, the IS1 threshold or the primitives settings are invalid;
-    /// nothing was sent.
+    /// A text, the host config, the IS1 threshold or the primitives settings are invalid, or a
+    /// paid B has no checked container build (D74 a); nothing was sent.
     #[error("build: invalid input: {}", safe_list(problems))]
     InvalidInput {
         /// What is wrong.
@@ -534,7 +545,10 @@ fn components(dir: &File) -> std::io::Result<BTreeSet<String>> {
 
 /// §2.2.1 end to end for `(query, transcript, golden)` (D46): builds the cache and saves it,
 /// signed with `key`, in `store_dir`. Caller errors, an unsafe store directory, a held lock or
-/// an existing manifest are refused before any model call. A failed root validation or an
+/// an existing manifest are refused before any model call, and so is a paid B
+/// ([`BuildEnv::models`]) whose [`BuildEnv::function_build`] has no checked container build:
+/// a live build compiles B's source only in the container (D74 a, D60). A failed root
+/// validation or an
 /// [`ImplementError::Exhausted`] function starts the next attempt while attempts remain
 /// (`build_attempts`, D52 h), from Phase 1 with a fresh library (blind: B is not shown the
 /// failure); every other error ends the build. Every B, J, T and primitive call is metered
@@ -737,6 +751,13 @@ fn check_inputs(texts: RootTexts<'_>, env: &BuildEnv) -> Result<(), BuildError> 
             problems.push(format!("the {what} may hold a secret (an API key)"));
         }
     }
+    // D74 a: B's source (B's client only, not J's or the primitives') compiles on the host
+    // only for a free client; a paid B needs a checked container build (D60).
+    #[cfg(test)]
+    let seam = env.paid_host_compile;
+    #[cfg(not(test))]
+    let seam = false;
+    problems.extend(host_compile_refusal(&env.models, &env.function_build, seam));
     if let Err(e) = env.host.validate() {
         problems.push(e.to_string());
     }
@@ -861,6 +882,7 @@ fn prepare(env: &BuildEnv, recorder: Arc<Recorder>) -> Result<Prepared, BuildErr
     let host = {
         let mut host = host;
         host.hooks = env.hooks.clone();
+        host.paid_host_compile = env.paid_host_compile;
         host
     };
     let (builder, judge) = (

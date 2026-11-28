@@ -113,9 +113,15 @@ pub fn check(contracts: &Contracts, values: &[&Value]) -> Vec<Violation> {
             continue;
         }
         let (a, b) = (condition.first - 1, condition.second - 1);
-        let passed = |at: usize| ok[at].then(|| operand(&contracts.parameters[at], values[at]));
-        if let (Some(Some(x)), Some(Some(y))) = (passed(a), passed(b))
-            && !holds(condition.relation, x, y)
+        // A condition on a value that failed its slot is not evaluated (that value's own
+        // violation is reported); one on two passed values is decided.
+        if ok[a]
+            && ok[b]
+            && !decide(
+                condition.relation,
+                operand(&contracts.parameters[a], values[a]),
+                operand(&contracts.parameters[b], values[b]),
+            )
         {
             let m = format!("the values break {name}");
             out.push(Violation::new(ViolationKind::Condition, m));
@@ -315,29 +321,6 @@ fn num(n: &Number) -> Num {
     int.map_or_else(|| Num::Float(n.as_f64().unwrap_or(f64::NAN)), Num::Int)
 }
 
-impl Num {
-    #[allow(
-        clippy::cast_precision_loss,
-        reason = "only the float path of a condition, which allows rounding error"
-    )]
-    fn to_f64(self) -> f64 {
-        match self {
-            Num::Int(i) => i as f64,
-            Num::Float(x) => x,
-        }
-    }
-
-    /// `self × k`, exact for an integer that does not overflow.
-    fn times(self, k: u8) -> Num {
-        match self {
-            Num::Int(i) => i
-                .checked_mul(i128::from(k))
-                .map_or_else(|| Num::Float(self.to_f64() * f64::from(k)), Num::Int),
-            Num::Float(x) => Num::Float(x * f64::from(k)),
-        }
-    }
-}
-
 /// Whether `a` and `b` are the same value: numbers compared exactly by value (`2` is `2.0`,
 /// D67 b), arrays and objects element by element, everything else as written.
 #[must_use]
@@ -386,59 +369,167 @@ fn int_vs_float(i: i128, x: f64) -> Option<Ordering> {
     Some(i.cmp(&w).then_with(|| 0.0_f64.total_cmp(&(x - whole))))
 }
 
-/// A numeric scalar slot's value in a condition: the number and its divisor (100 for a
-/// `percent`, whose 33 is 0.33 in a product or a comparison).
-#[derive(Debug, Clone, Copy)]
+/// A numeric scalar slot's value in a condition, a `percent` read as value / 100 (its 33 is
+/// 0.33 in a product or a comparison).
+#[derive(Debug, Clone)]
 struct Operand {
-    num: Num,
-    per: u8,
-    /// The value as `mantissa × 10^exponent` (percent included), `None` beyond
-    /// [`MAX_DIGITS`] significant digits.
+    /// The value exactly, at any number of digits (`at_most`, D74 c).
+    exact: Decimal,
+    /// The value as `mantissa × 10^exponent`, `None` beyond [`MAX_DIGITS`] significant digits
+    /// (`integral_product`, `integral_quotient`).
     decimal: Option<(i128, i32)>,
 }
 
-fn operand(contract: &Contract, value: &Value) -> Option<Operand> {
-    let percent = contract.kind == Kind::Percent;
-    let n = value.as_number()?;
-    let decimal =
-        decimal(n).and_then(|(m, e)| Some((m, e.checked_sub(if percent { 2 } else { 0 })?)));
-    let per = if percent { 100 } else { 1 };
-    Some(Operand {
-        num: num(n),
-        per,
-        decimal,
-    })
+/// `relation` on two passed values' operands. An operand that cannot be read exactly
+/// (`None`: a JSON text [`Decimal::parse`] refuses, reachable only with `serde_json`'s
+/// `arbitrary_precision`) breaks the condition: fail closed, never skipped.
+fn decide(relation: Relation, a: Option<Operand>, b: Option<Operand>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => holds(relation, &a, &b),
+        _ => false,
+    }
 }
 
-/// `n` as `mantissa × 10^exponent`, read exactly from the shortest decimal JSON writes for it
-/// (`0.33` is 33 × 10^-2, never the binary `f64` behind it), trailing zeros folded into the
-/// exponent; `None` beyond [`MAX_DIGITS`] significant digits.
-fn decimal(n: &Number) -> Option<(i128, i32)> {
-    let text = n.to_string();
-    let (negative, text) = match text.strip_prefix('-') {
-        Some(rest) => (true, rest),
-        None => (false, text.as_str()),
-    };
-    let (mantissa, exponent) = match text.split_once(['e', 'E']) {
-        Some((m, e)) => (m, e.parse::<i32>().ok()?),
-        None => (text, 0),
-    };
-    let (int, frac) = mantissa.split_once('.').unwrap_or((mantissa, ""));
-    let digits = format!("{int}{frac}");
-    let kept = digits.trim_end_matches('0');
-    let shift = i32::try_from(digits.len() - kept.len()).ok()?;
-    let exponent = exponent
-        .checked_sub(i32::try_from(frac.len()).ok()?)?
-        .checked_add(shift)?;
-    let significant = kept.trim_start_matches('0');
-    if significant.is_empty() {
-        return Some((0, 0));
+/// `value` as an operand of `contract`'s slot; `None` when it is not a number or cannot be
+/// read exactly ([`Decimal::parse`]).
+fn operand(contract: &Contract, value: &Value) -> Option<Operand> {
+    let percent = contract.kind == Kind::Percent;
+    let exact = Decimal::parse(value.as_number()?)?.over_100(percent);
+    Some(Operand::new(exact))
+}
+
+impl Operand {
+    fn new(exact: Decimal) -> Self {
+        let decimal = exact.bounded();
+        Self { exact, decimal }
     }
-    if significant.len() > MAX_DIGITS {
-        return None;
+}
+
+/// A number exactly as JSON writes it (the shortest decimal for a float, so `0.33` is
+/// 33 × 10^-2, never the binary `f64` behind it): its sign and `digits × 10^exponent`, the
+/// significant digits with no leading or trailing zero (empty for zero, which has no sign).
+/// The exponent is held in `i128` so a percent's shift ([`Decimal::over_100`]) never
+/// overflows; [`Decimal::from_text`] still reads only a final exponent within `i64`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Decimal {
+    negative: bool,
+    digits: String,
+    exponent: i128,
+}
+
+impl Decimal {
+    /// `n` from its JSON text ([`Decimal::from_text`]).
+    fn parse(n: &Number) -> Option<Self> {
+        Self::from_text(&n.to_string())
     }
-    let m: i128 = significant.parse().ok()?;
-    Some((if negative { -m } else { m }, exponent))
+
+    /// A JSON number's text, read exactly. `None` when the text is not a plain JSON number
+    /// (a mantissa other than JSON's `int[.frac]`: digits, no leading zero but a lone `0`,
+    /// and at least one digit after a `.`), when its exponent does not fit an `i64`, or when
+    /// the final exponent (after moving the point past the fraction and dropping the
+    /// trailing zeros) of a non-zero value does not fit an `i64`. `serde_json`'s default
+    /// `Number` text (an `i64`, a `u64`, or a float's shortest round trip, exponent within
+    /// ±324) always parses; the failures are reachable only with `arbitrary_precision`, and
+    /// the caller then breaks the condition ([`decide`]).
+    fn from_text(text: &str) -> Option<Self> {
+        let (negative, text) = match text.strip_prefix('-') {
+            Some(rest) => (true, rest),
+            None => (false, text),
+        };
+        let (mantissa, exponent) = match text.split_once(['e', 'E']) {
+            Some((m, e)) => (m, e.parse::<i64>().ok()?),
+            None => (text, 0),
+        };
+        let (int, frac) = match mantissa.split_once('.') {
+            Some((_, "")) => return None,
+            Some(parts) => parts,
+            None => (mantissa, ""),
+        };
+        let leading_zero = int.len() > 1 && int.starts_with('0');
+        if int.is_empty()
+            || leading_zero
+            || !(int.bytes().chain(frac.bytes())).all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        let digits = format!("{int}{frac}");
+        let kept = digits.trim_end_matches('0');
+        let significant = kept.trim_start_matches('0');
+        if significant.is_empty() {
+            return Some(Self::zero());
+        }
+        // In `i128` (lengths are far below 2^64), checked once: only the final exponent must
+        // fit an `i64`, not a step (`1.0e-9223372036854775808` is `1e-9223372036854775808`).
+        let shift = i128::try_from(digits.len() - kept.len()).ok()?;
+        let frac_len = i128::try_from(frac.len()).ok()?;
+        let exponent = i128::from(exponent) - frac_len + shift;
+        if i64::try_from(exponent).is_err() {
+            return None;
+        }
+        Some(Self {
+            negative,
+            digits: significant.to_owned(),
+            exponent,
+        })
+    }
+
+    fn zero() -> Self {
+        Self {
+            negative: false,
+            digits: String::new(),
+            exponent: 0,
+        }
+    }
+
+    /// The same divided by 100 when `percent` (a zero too: its exponent is then -2, which the
+    /// integral relations' powers of ten see, as before D74; the order ignores it). In the
+    /// `i128` exponent, so a percent at `i64::MIN` still reads (Codex r2 B1).
+    fn over_100(mut self, percent: bool) -> Self {
+        if percent {
+            self.exponent -= 2;
+        }
+        self
+    }
+
+    /// As `mantissa × 10^exponent` in `i128` and `i32`; `None` beyond [`MAX_DIGITS`]
+    /// significant digits or an `i32` exponent.
+    fn bounded(&self) -> Option<(i128, i32)> {
+        if self.digits.is_empty() {
+            return Some((0, i32::try_from(self.exponent).ok()?));
+        }
+        if self.digits.len() > MAX_DIGITS {
+            return None;
+        }
+        let m: i128 = self.digits.parse().ok()?;
+        let e = i32::try_from(self.exponent).ok()?;
+        Some((if self.negative { -m } else { m }, e))
+    }
+
+    /// The exact order of the two values, at any number of digits and any exponent gap.
+    fn order(&self, other: &Self) -> Ordering {
+        let sign = |d: &Self| match (d.digits.is_empty(), d.negative) {
+            (true, _) => 0_i8,
+            (false, true) => -1,
+            (false, false) => 1,
+        };
+        let (sa, sb) = (sign(self), sign(other));
+        if sa != sb || sa == 0 {
+            return sa.cmp(&sb);
+        }
+        // Same sign, both non-zero: the place of the leading digit, then the digits from it
+        // (no trailing zeros, so a longer run that starts with the shorter one is larger).
+        // The exponent is within `i64` (less 2) and `len` at most a JSON number's length, so
+        // `i128` holds the sum.
+        let lead = |d: &Self| d.exponent + d.digits.len() as i128;
+        let magnitude = lead(self)
+            .cmp(&lead(other))
+            .then_with(|| self.digits.cmp(&other.digits));
+        if sa < 0 {
+            magnitude.reverse()
+        } else {
+            magnitude
+        }
+    }
 }
 
 /// 10^k as an `i128`, if it fits.
@@ -446,14 +537,14 @@ fn pow10(k: i32) -> Option<i128> {
     10_i128.checked_pow(u32::try_from(k).ok()?)
 }
 
-/// Whether `relation(a, b)` holds, decided exactly. `at_most` compares the numbers (a percent
-/// as value / 100). A product or quotient is whole when its decimal fraction divides out
-/// ([`decimal`]); more than [`MAX_DIGITS`] significant digits in an operand, or an overflow,
-/// breaks the condition, as does a zero divisor.
-fn holds(relation: Relation, a: Operand, b: Operand) -> bool {
+/// Whether `relation(a, b)` holds, decided exactly. `at_most` compares the decimals JSON
+/// writes (a percent as value / 100) at any number of digits (D74 c, amending D67 a's
+/// `f64` products). A product or quotient is whole when its decimal fraction divides out
+/// ([`Decimal::bounded`]); more than [`MAX_DIGITS`] significant digits in an operand, or an
+/// overflow, breaks the condition, as does a zero divisor.
+fn holds(relation: Relation, a: &Operand, b: &Operand) -> bool {
     if relation == Relation::AtMost {
-        let order = cmp(a.num.times(b.per), b.num.times(a.per));
-        return matches!(order, Some(Ordering::Less | Ordering::Equal));
+        return a.exact.order(&b.exact) != Ordering::Greater;
     }
     let (Some((ma, ea)), Some((mb, eb))) = (a.decimal, b.decimal) else {
         return false;

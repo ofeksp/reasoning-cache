@@ -477,3 +477,28 @@ fn real_engine_the_sweep_removes_a_killed_arcs_stopped_container() {
         runtime(build, &["rm", "--force", &name(what)]);
     }
 }
+
+/// D74 b (M5/15a B2): a candidate built in the container traps on an integer overflow and
+/// returns a small product. Needs the image rebuilt from this tree (its inputs label hashes the
+/// template, whose release profile now sets `overflow-checks`): run after the image rebuild.
+#[test]
+#[ignore = "container: needs docker or podman and the image from scripts/container-image"]
+fn real_engine_a_candidates_integer_overflow_traps() {
+    use crate::tests::overflow::{OVERFLOW_RS, assert_traps, run_op};
+    let (_dir, path) = private_dir();
+    let cfg = real_build(config(&path.join("cache")));
+    let built = build_component(
+        OVERFLOW_RS,
+        &SourceGate::default(),
+        &path.join("cache"),
+        &cfg,
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    let exec = Executor::new(&HostConfig::default()).unwrap();
+    let module = CacheModule::compile(exec.engine(), &built.bytes).unwrap();
+    assert_eq!(run_op(&exec, &module, "mul", 6, 7).unwrap(), json!(42));
+    let r = run_op(&exec, &module, "mul", 4_294_967_296, 2_147_483_648);
+    assert_traps(r, "2^32 * 2^31");
+    assert_traps(run_op(&exec, &module, "sum", i64::MAX, 1), "sum");
+    assert_traps(run_op(&exec, &module, "pow", 2, 63), "2.pow(63)");
+}

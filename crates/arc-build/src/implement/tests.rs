@@ -87,9 +87,12 @@ fn env() -> Env {
     env_with(&HostConfig::default(), &HostConfig::default(), &[])
 }
 
+/// An environment whose build function panics; a test's own build function, so a paid fake B
+/// may use it (the D74 a test seam).
 fn env_no_build() -> Env {
     let mut env = env();
     env.build_fn = no_build;
+    env.paid_host_compile = true;
     env
 }
 
@@ -2924,6 +2927,7 @@ fn other_outputs_feedback_lists_exactly_four_without_a_count() {
     assert!(!five.contains("extra 4"), "{five}");
 }
 
+mod live_b;
 mod prompt_cache;
 mod pure_tests;
 mod staging;
