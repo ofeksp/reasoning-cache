@@ -34,6 +34,7 @@ fn fallback<'a>(answer: Option<&'a str>, text: &'a str) -> Report<'a> {
             reason: Reason::BelowThreshold,
             answer,
             text,
+            differences: &[],
         },
         matching: Some(Matching {
             best: Some(arc_serve::Score {
@@ -251,6 +252,172 @@ fn fallback_preserves_correction_after_answer_line() {
             "text Correction: she gave 6 away, so 30."
         ]
     );
+}
+
+/// A fallback for `reason` with T's `differences` (and S's short answer).
+fn with_differences(reason: Reason, differences: &[String]) -> Report<'_> {
+    let (cost, role_cost) = cost();
+    Report {
+        outcome: Shown::Fallback {
+            reason,
+            answer: Some("12"),
+            text: "The answer is 12.",
+            differences,
+        },
+        matching: Some(Matching {
+            best: Some(arc_serve::Score {
+                entry: 0,
+                score: 0.9,
+            }),
+            runner_up: None,
+            margin: None,
+        }),
+        cost,
+        role_cost,
+    }
+}
+
+/// M5/13c C1: on `not-equivalent` and `equivalence-uncertain` T's differences are printed one
+/// per line in T's order, right after the `outcome` line and before the answer lines, each
+/// escaped with arc-llm's character rule (a control character, a bidi mark, a newline).
+#[test]
+fn equivalence_fallbacks_print_t_differences_in_order_escaped() {
+    let differences = vec![
+        "asks for the afternoon amount, not the total".to_owned(),
+        "colour\u{1b}[31m red\u{202e}rtl\nnext line".to_owned(),
+        "third".to_owned(),
+    ];
+    for reason in [Reason::NotEquivalent, Reason::EquivalenceUncertain] {
+        let text = printed(&with_differences(reason, &differences));
+        assert_clean(&text);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], format!("outcome fallback reason={reason}"));
+        assert_eq!(
+            &lines[1..4],
+            [
+                "difference asks for the afternoon amount, not the total",
+                "difference colour\\u{1b}[31m red\\u{202e}rtl\\u{a}next line",
+                "difference third",
+            ],
+            "{text}"
+        );
+        assert_eq!(
+            lines[4],
+            "scores best=0.9 (entry 0) runner-up=none margin=n/a"
+        );
+        assert_eq!(lines[5], "answer 12");
+        assert!(!text.contains("differences omitted"), "{text}");
+    }
+}
+
+/// C1's caps: a difference within the host's 256-raw-byte cap is never cut; a longer escaped
+/// one is cut at `MAX_LINE_BYTES` escaped bytes with the cut marker (never inside an escape); 9
+/// differences print 8 lines and `differences omitted 1`.
+#[test]
+fn printed_differences_are_capped() {
+    // 256 raw bytes of a two-byte character: 256 escaped bytes, never cut.
+    let within = "é".repeat(128);
+    // 255 raw bytes of a 3-byte bidi mark, each escaped to `\u{202e}` (8 bytes): 680 bytes.
+    let within_escaped = "\u{202e}".repeat(85);
+    let over = "z".repeat(MAX_LINE_BYTES + 1);
+    // 300 control bytes escape to 300 x 5 = 1500 bytes (a reply over the raw cap is
+    // `equivalence-uncertain` and still printed): cut between escapes.
+    let all_escaped = "\u{1}".repeat(300);
+    let differences = vec![within.clone(), within_escaped, over, all_escaped];
+    let text = printed(&with_differences(
+        Reason::EquivalenceUncertain,
+        &differences,
+    ));
+    let shown = lines_with(&text, "difference");
+    assert_eq!(shown.len(), 4, "{text}");
+    assert_eq!(shown[0], format!("difference {within}"));
+    assert_eq!(
+        shown[1],
+        format!("difference {}", "\\u{202e}".repeat(85)),
+        "within the raw cap: not cut"
+    );
+    for long in &shown[2..] {
+        let body = long
+            .strip_prefix("difference ")
+            .unwrap()
+            .strip_suffix(CUT_MARKER)
+            .unwrap_or_else(|| panic!("not cut: {long}"));
+        assert!(body.len() <= MAX_LINE_BYTES, "{}", body.len());
+        assert!(body.len() > MAX_LINE_BYTES - 10, "{}", body.len());
+    }
+    assert!(
+        shown[3].ends_with(&format!("\\u{{1}}{CUT_MARKER}")),
+        "cut between escapes: {}",
+        shown[3]
+    );
+    // 9 differences: the first 8, then the count.
+    let nine: Vec<String> = (0..9).map(|i| format!("d{i}")).collect();
+    let text = printed(&with_differences(Reason::EquivalenceUncertain, &nine));
+    let lines: Vec<&str> = text.lines().collect();
+    let expected: Vec<String> = (0..8).map(|i| format!("difference d{i}")).collect();
+    assert_eq!(&lines[1..9], expected.as_slice(), "{text}");
+    assert_eq!(lines[9], "differences omitted 1", "{text}");
+    assert!(lines[10].starts_with("scores "), "{text}");
+    // Exactly 8: no count line.
+    let text = printed(&with_differences(Reason::NotEquivalent, &nine[..8]));
+    assert_eq!(lines_with(&text, "difference").len(), MAX_DIFFERENCES);
+    assert!(!text.contains("differences omitted"), "{text}");
+    // Many short differences (a 4 KiB reply holds a few hundred): the count names the rest.
+    let many: Vec<String> = (0..300).map(|i| format!("{i}")).collect();
+    let text = printed(&with_differences(Reason::EquivalenceUncertain, &many));
+    assert_eq!(lines_with(&text, "difference").len(), MAX_DIFFERENCES);
+    assert!(text.contains("\ndifferences omitted 292\n"), "{text}");
+}
+
+/// C1's reason filter: no `difference` line on any reason but the two equivalence ones (even
+/// when the fallback carries differences), or when T listed none.
+#[test]
+fn differences_only_on_equivalence_fallbacks() {
+    let differences = vec!["asks for more".to_owned()];
+    for reason in [
+        Reason::BelowThreshold,
+        Reason::UnexplainedNumber,
+        Reason::CacheFault,
+        Reason::CacheCap,
+        Reason::ExtractionInvalid,
+        Reason::AnswerKind,
+    ] {
+        let text = printed(&with_differences(reason, &differences));
+        assert!(!text.contains("difference"), "{reason}: {text}");
+    }
+    for reason in [Reason::NotEquivalent, Reason::EquivalenceUncertain] {
+        let text = printed(&with_differences(reason, &[]));
+        assert!(!text.contains("difference"), "{reason}: {text}");
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(lines[1].starts_with("scores "), "{text}");
+    }
+}
+
+/// `Report::from`'s fallback part borrows T's differences from the served fallback.
+#[test]
+fn a_fallback_report_borrows_t_differences() {
+    let fallback = Fallback {
+        reason: Reason::NotEquivalent,
+        accounting: None,
+        values: Vec::new(),
+        detail: Some("raw detail".to_owned()),
+        fault: None,
+        differences: vec!["asks for the afternoon amount".to_owned()],
+        coverage: None,
+    };
+    let shown = Shown::fallback(&fallback, Some("12"), "The answer is 12.");
+    let Shown::Fallback {
+        reason,
+        answer,
+        text,
+        differences,
+    } = shown
+    else {
+        panic!("a fallback");
+    };
+    assert_eq!(reason, Reason::NotEquivalent);
+    assert_eq!((answer, text), (Some("12"), "The answer is 12."));
+    assert_eq!(differences, ["asks for the afternoon amount".to_owned()]);
 }
 
 /// A source line longer than 1 KiB escaped is split into chunks of at most 1 KiB, each cut

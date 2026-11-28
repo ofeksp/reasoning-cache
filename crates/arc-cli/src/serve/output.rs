@@ -1,8 +1,10 @@
 //! `arc serve`'s stdout (M5/08g G2, D67 f): one labelled line per item, every model, guest,
 //! cache and path string escaped with arc-llm's character rule (the one `display_safe` uses),
 //! never `Debug`. A [`Report`] is the printable view of an [`arc_serve::Served`]: it borrows
-//! only what G2 prints, so [`arc_serve::Serving::trace`] and a fallback's raw `detail` and
-//! `differences` (A16, 08f2 security i1) never reach it.
+//! only what G2 prints, so [`arc_serve::Serving::trace`] and a fallback's raw `detail` (A16,
+//! 08f2 security i1) never reach it. T's equivalence differences do (M5/13c C1, D72 c): model
+//! text about the user's own question, like S's reply, printed on stdout only, escaped and
+//! capped; the trace (stderr) and the serve record are unchanged.
 //!
 //! The paper (§2.2.2 IS4) returns the root's named results and narration; how they are shown,
 //! and the caps, are this project's (G2).
@@ -13,7 +15,7 @@ use std::io::{self, Write};
 use arc_build::CUT_MARKER;
 use arc_llm::MicroUsd;
 use arc_llm::escape::push_escaped;
-use arc_serve::{Coverage, Matching, Outcome, Reason, RoleCost, ServeError, Served};
+use arc_serve::{Coverage, Fallback, Matching, Outcome, Reason, RoleCost, ServeError, Served};
 use serde_json::Value;
 
 /// Most `result` lines (G2); a line then counts the rest.
@@ -24,6 +26,9 @@ pub(crate) const MAX_LINE_BYTES: usize = 1024;
 
 /// Most `narration` lines, and most `text` lines of S's reply (G2).
 pub(crate) const MAX_LINES: usize = 64;
+
+/// Most `difference` lines (M5/13c C1; T may list at most 8, E4); a line then counts the rest.
+pub(crate) const MAX_DIFFERENCES: usize = 8;
 
 /// Most escaped bytes of the narration lines together, and of S's `text` lines together.
 pub(crate) const MAX_BLOCK_BYTES: usize = 16 * 1024;
@@ -71,7 +76,24 @@ pub(crate) enum Shown<'a> {
         answer: Option<&'a str>,
         /// S's visible text.
         text: &'a str,
+        /// T's differences (M5/13c C1): printed only for `not-equivalent` and
+        /// `equivalence-uncertain`.
+        differences: &'a [String],
     },
+}
+
+impl<'a> Shown<'a> {
+    /// The printable part of a fallback: its reason and T's differences, beside S's answer
+    /// line's `X` and S's visible text. Nothing else of `fallback` (its raw `detail`, the value
+    /// checks) is borrowed.
+    pub(crate) fn fallback(fallback: &'a Fallback, answer: Option<&'a str>, text: &'a str) -> Self {
+        Self::Fallback {
+            reason: fallback.reason,
+            answer,
+            text,
+            differences: &fallback.differences,
+        }
+    }
 }
 
 impl<'a> From<&'a Served> for Report<'a> {
@@ -87,11 +109,9 @@ impl<'a> From<&'a Served> for Report<'a> {
                 narration: &hit.narration,
                 coverage: hit.coverage,
             },
-            Outcome::Source(s) => Shown::Fallback {
-                reason: s.fallback.reason,
-                answer: s.source.answer.as_deref(),
-                text: &s.source.text,
-            },
+            Outcome::Source(s) => {
+                Shown::fallback(&s.fallback, s.source.answer.as_deref(), &s.source.text)
+            }
         };
         Self {
             outcome,
@@ -165,14 +185,24 @@ fn scores_line(m: &Matching) -> String {
 }
 
 /// Writes `report` (G2): `outcome hit` or `outcome fallback reason=<code>` first, then the
-/// labelled lines; on a fallback S's `answer` and `text` lines (Codex M8, spec B3).
+/// labelled lines; on a fallback T's `difference` lines (only for `not-equivalent` and
+/// `equivalence-uncertain`, M5/13c C1) and S's `answer` and `text` lines (Codex M8, spec B3).
 ///
 /// # Errors
 /// A write error of `out`.
 pub(crate) fn write_report(report: &Report<'_>, out: &mut dyn Write) -> io::Result<()> {
     match &report.outcome {
         Shown::Hit { .. } => writeln!(out, "outcome hit")?,
-        Shown::Fallback { reason, .. } => writeln!(out, "outcome fallback reason={reason}")?,
+        Shown::Fallback {
+            reason,
+            differences,
+            ..
+        } => {
+            writeln!(out, "outcome fallback reason={reason}")?;
+            if matches!(reason, Reason::NotEquivalent | Reason::EquivalenceUncertain) {
+                write_differences(differences, out)?;
+            }
+        }
     }
     match &report.outcome {
         Shown::Hit {
@@ -222,6 +252,25 @@ pub(crate) fn write_report(report: &Report<'_>, out: &mut dyn Write) -> io::Resu
     }
     writeln!(out, "{cost}")?;
     out.flush()
+}
+
+/// T's `difference <text>` lines (M5/13c C1, D72 c), in T's order: at most
+/// [`MAX_DIFFERENCES`], each escaped and cut at [`MAX_LINE_BYTES`] (so a difference within the
+/// host's 256-raw-byte cap is never cut), then `differences omitted <n>`. Stdout only: the
+/// trace and the serve record are unchanged (A16).
+fn write_differences(differences: &[String], out: &mut dyn Write) -> io::Result<()> {
+    for difference in differences.iter().take(MAX_DIFFERENCES) {
+        writeln!(
+            out,
+            "difference {}",
+            escaped_cut(difference, MAX_LINE_BYTES)
+        )?;
+    }
+    let rest = differences.len().saturating_sub(MAX_DIFFERENCES);
+    if rest > 0 {
+        writeln!(out, "differences omitted {rest}")?;
+    }
+    Ok(())
 }
 
 /// The `result <name> = <value>` lines: at most [`MAX_RESULTS`], each cut at

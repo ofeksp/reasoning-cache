@@ -248,7 +248,8 @@ async fn an_error_is_the_serve_spans_outcome() {
 }
 
 /// B1: a not-equivalent and an uncertain verdict each name their verdict
-/// on the equivalence span (different, uncertain), with the reason as its outcome.
+/// on the equivalence span (different, uncertain), with the reason as its outcome; T's
+/// differences are kept on the fallback and are nowhere in the trace (M5/13c C1).
 #[tokio::test(flavor = "multi_thread")]
 async fn equivalence_span_names_different_and_uncertain() {
     let q = "Tom has 7 apples and buys 4 more. How many apples did he buy?";
@@ -274,6 +275,14 @@ async fn equivalence_span_names_different_and_uncertain() {
         assert!(served.is_ok(), "{text}");
         step(&text, "equivalence", &[want, outcome]);
         step(&text, "serve", &["outcome=fallback"]);
+        // M5/13c C1: the differences reach `Fallback::differences` (stdout prints them), never
+        // the trace.
+        let fallback = match served.unwrap().outcome {
+            Outcome::Source(s) => s.fallback,
+            Outcome::Hit(_) => panic!("a fallback"),
+        };
+        assert_eq!(fallback.differences, ["asks for the apples bought"]);
+        assert!(!text.contains("apples bought"), "{text}");
     }
 }
 
