@@ -1,9 +1,14 @@
 """The showcase's run record and report page (M5/10b1 B3r, B4, B4r, B4i). Standard library only,
 run as `python3 -I`; no network. Commands (all called by scripts/showcase):
 
-  record RUN_DIR MODE HEAD DIRTY REPLAY DEMO_DIR GOLDEN_REFUSED STEP...
+  record RUN_DIR MODE HEAD DIRTY REPLAY DEMO_DIR GOLDEN_REFUSED ARC STEP...
                                                  write RUN_DIR/run.json (REPLAY "-" is null;
-                                                 GOLDEN_REFUSED "-" or a GOLDEN_REFUSED key)
+                                                 GOLDEN_REFUSED "-" or a GOLDEN_REFUSED key; ARC
+                                                 "-" (no field) or REVISION:SHA256, the field
+                                                 `arc` {revision, sha256}, D75 b)
+  sha256 FILE                                    print FILE's SHA-256 (hex; one read of the file)
+  identity RUN_DIR                               print "revision sha256" of run.json's `arc`; exit
+                                                 1 if it has none (a run recorded before D75 b)
   steps RUN_DIR                                  print the listed steps, one per line
   owned RUN_DIR                                  exit 0 if RUN_DIR (not a symlink) is the user's
                                                  and not group or world writable; reads nothing in it
@@ -30,6 +35,7 @@ invalid byte becomes U+FFFD), local paths are replaced (<run>, <repo>, ~), then 
 html.escape(quote=True), and only ever placed in element text, never in an attribute.
 """
 
+import hashlib
 import html
 import json
 import os
@@ -54,6 +60,9 @@ MAX_STEPS = 16
 # M5/12 B2d: run.json's demo_dir, relative to the repository (or absolute, replay only)
 DEMO_DIR_RE = re.compile(r"[A-Za-z0-9._/-]{1,4096}\Z")
 STEP_FILES = ("argv", "stdout", "stderr", "status", "ms")
+# D75 b: run.json's optional `arc` identity (the git revision the binary was built from, its SHA-256)
+REVISION_RE = re.compile(r"[0-9a-f]{40}\Z")
+SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
 # M5/12 B3a (fix r3, row 2): an S answer line that is not S's bytes is never the golden. `arc
 # solve` prints `answer {escaped_cut(answer, 1024)}` (crates/arc-cli/src/solve.rs): escape.rs
 # doubles `\` and writes control characters as `\u{..}`, and a cut answer ends with CUT_MARKER
@@ -565,14 +574,27 @@ def write_new(path, data):
 
 def main(argv):
     if len(argv) < 2:
-        print("usage: showcase_report.py record|owned|steps|meta|unlisted|golden|s-golden|s-golden-check|summary|report RUN_DIR ...", file=sys.stderr)
+        print("usage: showcase_report.py record|sha256|identity|owned|steps|meta|unlisted|golden|s-golden|s-golden-check|summary|report RUN_DIR ...", file=sys.stderr)
         return 2
     cmd, run_dir, rest = argv[0], argv[1], argv[2:]
+    if cmd == "sha256":  # D75 b: the binary's identity; bounded by the file's size, no network
+        h = hashlib.sha256()
+        with open(run_dir, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+        print(h.hexdigest())
+        return 0
     if cmd == "record":
-        mode, head, dirty, replay, demo_dir, refused, steps = rest[0], rest[1], rest[2], rest[3], rest[4], rest[5], rest[6:]
+        mode, head, dirty, replay, demo_dir, refused, arc, steps = (rest[0], rest[1], rest[2], rest[3], rest[4],
+                                                                    rest[5], rest[6], rest[7:])
         doc = {"format": "arc-showcase-run", "version": 1, "mode": mode, "head": head,
                "dirty": dirty == "true", "replay": None if replay == "-" else replay, "demo_dir": demo_dir,
                "steps": steps}
+        if arc != "-":
+            revision, _, sha = arc.partition(":")
+            if not (REVISION_RE.match(revision) and SHA256_RE.match(sha)):
+                raise Refused("record: the arc identity is not REVISION:SHA256")
+            doc["arc"] = {"revision": revision, "sha256": sha}
         if refused != "-":
             if refused not in GOLDEN_REFUSED:
                 raise Refused("record: unknown golden_refused key")
@@ -582,7 +604,7 @@ def main(argv):
     if cmd == "owned":  # before RUN_DIR/lock is taken: nothing in the directory is read
         os.close(open_owned(os.path.abspath(run_dir)))
         return 0
-    rec = Record(run_dir, strict=cmd not in ("steps", "meta", "unlisted", "s-golden-check"))  # the resume readers
+    rec = Record(run_dir, strict=cmd not in ("steps", "meta", "unlisted", "s-golden-check", "identity"))  # the resume readers
     if cmd == "steps":
         print("\n".join(rec.steps))
     elif cmd == "unlisted":
@@ -596,6 +618,12 @@ def main(argv):
         if not isinstance(demo_dir, str) or not DEMO_DIR_RE.match(demo_dir) or ".." in demo_dir.split("/"):
             raise Refused("run.json has no valid demo_dir")
         print(mode, head, "true" if run.get("dirty") is True else "false", demo_dir)
+    elif cmd == "identity":  # D75 b: a live resume needs the identity its run recorded
+        arc = rec.run.get("arc")
+        if not (isinstance(arc, dict) and isinstance(arc.get("revision"), str) and isinstance(arc.get("sha256"), str)
+                and REVISION_RE.match(arc["revision"]) and SHA256_RE.match(arc["sha256"])):
+            raise Refused("run.json records no arc identity (a run recorded before D75 b)")
+        print(arc["revision"], arc["sha256"])
     elif cmd == "golden":
         _, answer = answer_of(rec.text(f"steps/{rest[0]}/stdout", 1 << 20))
         if isinstance(answer, Unread):  # C2

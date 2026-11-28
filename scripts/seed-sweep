@@ -14,7 +14,10 @@
 #                 --replay) and its variant solves from DIR/<name>/solve-<id>. DIR is required:
 #                 no recorded seed-sweep fixtures are committed yet. Reads no ledger: spend is 0
 #   --live        paid; needs --budget (above 0, at most 200), ARC_SHOWCASE_LIVE=1, ARC_LIVE=1,
-#                 ANTHROPIC_API_KEY and none of the showcase's refused variables
+#                 ANTHROPIC_API_KEY, none of the showcase's refused variables, a clean tree (`git
+#                 status --porcelain --untracked-files=all` empty) and an --out outside the repository
+#                 or at a path git ignores (runs/ is); else exit 2 before --out is created (D75 b)
+#   --arc PATH    replay only (default target/release/arc); live refuses it: the sweep builds its own
 #   --out DIR     a new directory: DIR/sweep.json (rewritten after every seed and variant solve),
 #                 DIR/<name>/run (the showcase run, its output in DIR/<name>/showcase.log),
 #                 DIR/<name>/solve-<id> (S's answer to a hit), DIR/summary.md and
@@ -23,6 +26,15 @@
 #                 sweep has spent (the budget guard's ledger, every run id with the sweep's prefix;
 #                 if the ledger cannot be read, every seed started so far at the worst case
 #                 admitted for it at the pre-check)
+#   live binary   (D75 b) once, before the first seed: `cargo build --release --locked -p arc-cli
+#                 --target-dir <repo>/target` without the key (output in DIR/build.log), refused if HEAD
+#                 moved or the tree changed meanwhile; the binary is copied to DIR/arc (0700) and
+#                 sweep.json records `arc: {"revision", "sha256"}` (head = that revision, dirty false).
+#                 Each seed's showcase gets --arc DIR/arc with ARC_SHOWCASE_ARC_REVISION and
+#                 ARC_SHOWCASE_ARC_SHA256 (it checks the hash, HEAD and the tree, builds nothing and
+#                 records the same identity); every variant solve runs DIR/arc. A failed build, or HEAD
+#                 or the copy's hash changed before a seed or a variant solve, stops the sweep before that
+#                 step (exit 1, the failed-step stop)
 #   report        the summary over one or more sweeps (scripts/lib/sweep_report.py)
 #   cost          each seed's worst case and the total, free, no key needed
 #

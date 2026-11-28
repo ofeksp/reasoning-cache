@@ -26,6 +26,7 @@ mkdir -p "$repo/scripts/lib" "$repo/demo/seeds" "$t/home" "$t/tmp" "$t/bin" "$t/
 cp "$root/scripts/showcase" "$root/scripts/seed-sweep" "$repo/scripts/"
 cp "$root/scripts/lib/showcase_report.py" "$root/scripts/lib/sweep_report.py" "$root/scripts/lib/seed_sweep.py" "$repo/scripts/lib/"
 cp -R "$root/demo/seeds/$A" "$root/demo/seeds/$B" "$repo/demo/seeds/"
+printf '/target/\n/runs/\n' >"$repo/.gitignore" # D75 b: the live build's output and run dirs are ignored
 commit() { git -C "$repo" add -A && git -C "$repo" -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false commit -qm "$1"; }
 git -C "$repo" init -q
 commit init
@@ -43,8 +44,9 @@ else ledger="$t/home/.local/state/reasoning-cache/ledger.jsonl"; fi
 # held.pid and held.pgid, then wait for ctl/release, at most 30 s), <key>.badid (a build spoils its
 # saved run id), <key>.noid (a build removes it), <key>.sigparent (SIGINT to the caller, then the
 # step ends: a variant solve's caller is the sweep), help.hook (a one-shot script run on the first
-# `--help` call: the showcase's live refusals, before its snapshot). <key>.err replaces the default
-# stderr. Each call: log/NNN/{argv,env}.
+# `--help` call: the showcase's live refusals, before its snapshot), <key>.hook (a one-shot script
+# run before the step's output: D75 b's binary swap or commit). <key>.err replaces the default
+# stderr. Each call: log/NNN/{argv,env,self} (self: the path the stub ran as).
 cat >"$t/bin/arc" <<EOF
 #!/bin/bash
 T="$t" LEDGER="$ledger"
@@ -54,6 +56,7 @@ mkdir -p "$T/log"
 n=$(( $(cat "$T/log/n" 2>/dev/null || echo 0) + 1 )); echo "$n" >"$T/log/n"
 d="$T/log/$(printf %03d "$n")"; mkdir "$d"
 printf '%s\n' "$@" >"$d/argv"
+echo "$0" >"$d/self"
 for v in ARC_BUDGET_USD ARC_RECORD ARC_FIXTURES_DIR HOME ARC_RUN_ID; do
   if [ -n "${!v+x}" ]; then echo "$v=${!v}"; else echo "$v unset"; fi
 done >"$d/env"
@@ -72,6 +75,7 @@ case "$sub" in
      [ "$sub" = serve ] && step="serve-$(basename "$(arg --question "$@")" | cut -c1-2)" ;;
 esac
 key="$seed.$step"; echo "$key" >"$d/key"
+if mv "$T/ctl/$key.hook" "$T/ctl/$key.hook.ran" 2>/dev/null; then bash "$T/ctl/$key.hook.ran"; fi
 if [ -e "$T/ctl/$key.badid" ]; then # spoil this build step's saved run id
   for f in "$(dirname "$(arg --store "$@")")"/steps/*-build/run_id; do echo 'bad id!' >"$f"; done
 fi
@@ -109,24 +113,44 @@ cat >"$t/bin/runtime" <<'EOF'
 echo sha256:00
 EOF
 chmod +x "$t/bin/arc" "$t/bin/runtime"
+# The stub cargo (D75 b: a live sweep builds its own arc): appends its argv and whether it saw the
+# key to $t/cargo.log, copies the stub arc to <--target-dir>/release/arc; ctl/cargo-fail fails it,
+# ctl/cargo.hook is a one-shot script run after the copy (a commit during the build).
+mkdir -p "$t/cbin"
+cat >"$t/cbin/cargo" <<EOF
+#!/bin/bash
+T="$t"
+EOF
+cat >>"$t/cbin/cargo" <<'EOF'
+{ echo "$*"; if [ -n "${ANTHROPIC_API_KEY+x}" ]; then echo "key set"; else echo "key unset"; fi; } >>"$T/cargo.log"
+[ -e "$T/ctl/cargo-fail" ] && { echo "error: could not compile" >&2; exit 101; }
+td=""; while [ $# -gt 0 ]; do [ "$1" = --target-dir ] && td="$2"; shift; done
+mkdir -p "$td/release" && cp "$T/bin/arc" "$td/release/arc" || exit 1
+if mv "$T/ctl/cargo.hook" "$T/ctl/cargo.hook.ran" 2>/dev/null; then bash "$T/ctl/cargo.hook.ran"; fi
+exit 0
+EOF
+chmod +x "$t/cbin/cargo"
 
 live_env=(ARC_SHOWCASE_LIVE=1 ARC_LIVE=1 "ANTHROPIC_API_KEY=$keysent" "ARC_GEMMA_DIR=$t/gemma"
   "ARC_CONTAINER_RUNTIME=$t/bin/runtime")
-reset() { rm -rf "$t/log" "$t/ctl" "$t/held.pid" "$t/held.pgid" "$(dirname "$ledger")"; mkdir -p "$t/ctl"; }
+reset() { rm -rf "$t/log" "$t/ctl" "$t/held.pid" "$t/held.pgid" "$t/cargo.log" "$(dirname "$ledger")"; mkdir -p "$t/ctl"; }
 n=0
 # sweep [VAR=VALUE...] -- ARGS...: the sweep under env -i in $sw (a new --out); output $t/out, status $rc.
+# The stub cargo is first on PATH; --arc is the stub arc unless ARGS hold --live (D75 b: a live
+# sweep builds its own) or their own --arc.
 sweep() {
-  local envs=()
+  local envs=() arcs=(--arc "$t/bin/arc") a
   while [[ "$1" != -- ]]; do envs+=("$1"); shift; done
   shift
+  for a in "$@"; do [[ "$a" == --live || "$a" == --arc ]] && arcs=(); done
   n=$((n + 1)) sw="$t/sw/$n" rc=0
-  env -i PATH="$PATH" HOME="$t/home" TMPDIR="$t/tmp" ${envs[@]+"${envs[@]}"} \
-    "$repo/scripts/seed-sweep" --arc "$t/bin/arc" "$@" >"$t/out" 2>&1 || rc=$?
+  env -i PATH="$t/cbin:$PATH" HOME="$t/home" TMPDIR="$t/tmp" ${envs[@]+"${envs[@]}"} \
+    "$repo/scripts/seed-sweep" ${arcs[@]+"${arcs[@]}"} "$@" >"$t/out" 2>&1 || rc=$?
 }
 live() { sweep "${live_env[@]}" -- --live --out "$t/sw/$((n + 1))" "$@"; }
 bg_live() { # a live sweep in the background; $pid is the sweep itself (env and the wrapper exec)
-  env -i PATH="$PATH" HOME="$t/home" TMPDIR="$t/tmp" "${live_env[@]}" \
-    "$repo/scripts/seed-sweep" --arc "$t/bin/arc" --live --out "$t/sw/$((n + 1))" "$@" >"$t/out" 2>&1 &
+  env -i PATH="$t/cbin:$PATH" HOME="$t/home" TMPDIR="$t/tmp" "${live_env[@]}" \
+    "$repo/scripts/seed-sweep" --live --out "$t/sw/$((n + 1))" "$@" >"$t/out" 2>&1 &
   pid=$!
 }
 seeds=("$repo/demo/seeds/$A" "$repo/demo/seeds/$B")
@@ -419,22 +443,22 @@ check "B4c an uncommitted caps raise inside the showcase's window reaches no pai
   test "$rc" = 1 -a -z "$(keys | grep "^$A\.")" -a "$(st $A | cut -d'|' -f1)" = stopped -a "$(st $B)" = "not run|"
 git -C "$repo" checkout -q -- "demo/seeds/$A"
 # the budget rule uses the worst case admitted at the pre-check, not the source read again later
-reset; big settled; printf '%s\n' "perl -pi -e 's/^BUILD_CAP_USD=.*/BUILD_CAP_USD=0.1/' '$repo/demo/seeds/$B/caps.env'" >"$t/ctl/help.hook"
+reset; big settled; printf '%s\n' "perl -pi -e 's/^BUILD_CAP_USD=.*/BUILD_CAP_USD=0.1/' '$repo/demo/seeds/$B/caps.env'" >"$t/ctl/$A.serve-07.hook" # after A's first paid step (D75 b checks the tree there)
 live --budget 18.5 "${seeds[@]}"
 budget_stop "$B's source caps lowered after the pre-check: its admitted \$9.00 is the figure"
 git -C "$repo" checkout -q -- "demo/seeds/$B"
 
 # Codex r2 B1: a seed whose committed caps change while an earlier seed runs does not start
-reset; printf '%s\n' "perl -pi -e 's/^BUILD_CAP_USD=.*/BUILD_CAP_USD=10/' '$repo/demo/seeds/$B/caps.env' && git -C '$repo' -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false commit -qam raise" >"$t/ctl/help.hook"
+reset; printf '%s\n' "perl -pi -e 's/^BUILD_CAP_USD=.*/BUILD_CAP_USD=10/' '$repo/demo/seeds/$B/caps.env' && git -C '$repo' -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false commit -qam raise" >"$t/ctl/$A.vsolve-05.hook" # A's last paid step
 live --budget 50 "${seeds[@]}"
 check "B4d 1 a seed whose caps were raised and committed after the pre-check does not start (exit 1)" \
   test "$rc" = 1 -a "$(st $B)" = "not run|" -a -z "$(keys | grep "^$B\.")" -a -n "$(grep -F 'changed since the pre-check' "$sw/sweep.json")"
 git -C "$repo" reset -q --hard HEAD~1
 # reviewer-tests m1: the same re-read compares the worst case too (E 1 -> 0, caps unchanged)
-reset; printf '%s\n' "printf ' ' >>'$repo/demo/seeds/$B/variants/01-same.txt' && git -C '$repo' -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false commit -qam vary" >"$t/ctl/help.hook"
+reset; printf '%s\n' "printf ' ' >>'$repo/demo/seeds/$B/variants/01-same.txt' && git -C '$repo' -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false commit -qam vary" >"$t/ctl/$A.vsolve-05.hook"
 live --budget 50 "${seeds[@]}"
 check "B4d 1 a seed whose same variant changed after the pre-check (worst case + SOLVE cap, caps unchanged) does not start (exit 1)" \
-  test "$rc" = 1 -a "$(st $B)" = "not run|" -a -z "$(keys | grep "^$B\.")"
+  test "$rc" = 1 -a "$(st $B)" = "not run|" -a -z "$(keys | grep "^$B\.")" -a -n "$(grep -F 'changed since the pre-check' "$sw/sweep.json")"
 git -C "$repo" reset -q --hard HEAD~1
 
 # --- fix r3 row 1: committed changes inside the showcase's own window (after its checks of DIR,
@@ -458,8 +482,11 @@ window "a committed caps raise in the window, the build set to end 'build failed
 # within the admitted worst case but other caps: a result is not accepted from caps never admitted
 reset; commit_hook 's/^SOLVE_CAP_USD=.*/SOLVE_CAP_USD=0.25/' caps.env; echo 1 >"$t/ctl/$A.build.rc"; echo "$runcap" >"$t/ctl/$A.build.err"
 live --budget 50 "${seeds[@]}"
-check "B4d a build failed under caps other than the admitted ones (lowered in the window) is a stop, not a result (exit 1)" \
-  test "$rc" = 1 -a "$(st $A | cut -d'|' -f1)" = stopped -a "$(st $B)" = "not run|" -a -n "$(grep -F 'differs from the one the budget rule admitted' "$sw/sweep.json")"
+# D75 b: a commit inside the window now moves HEAD from the handed binary's revision, so the showcase
+# stops before A's first paid step (before, A's build ran and admitted_caps refused its result)
+check "B4d caps lowered and committed in the window: no paid step of $A, a stop (exit 1; HEAD moved, D75 b)" \
+  test "$rc" = 1 -a "$(st $A | cut -d'|' -f1)" = stopped -a "$(st $B)" = "not run|" -a -z "$(keys | grep "^$A\.")" \
+  -a -n "$(grep -F 'HEAD moved' "$sw/$A/showcase.log")"
 git -C "$repo" reset -q --hard HEAD~1
 
 # --- fix r2 row 21: a signal between seeds or after the last one --------------------------------
@@ -562,6 +589,85 @@ i=0; while [[ ! -s "$t/held.pid" ]] && ((i < 200)); do sleep 0.1; i=$((i + 1)); 
 sw="$t/sw/$((n + 1))"
 check "K10 B4f sweep.json after variant solve 02, while 03 runs, records it" test "$(st $A)" = "stopped|in progress (variant solves done: 02)"
 touch "$t/ctl/release"; wait "$pid" || true; n=$((n + 1))
+
+# --- D75 b: the sweep builds, verifies and hands one binary (M5/15b B5, B6) --------------------
+sha_of() { python3 -I -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$1"; }
+headrev() { git -C "$repo" rev-parse HEAD; }
+clean() { [[ -z "$(git -C "$repo" status --porcelain --untracked-files=all)" ]]; }
+stub_sha="$(sha_of "$t/bin/arc")"
+selfof() { local d; d="$(logdir "$1")" && [[ -n "$d" ]] && cat "$d/self"; } # the path the call with key $1 ran as
+check "D75 b the test repository is clean before the identity tests" clean
+reset; live --budget 50 "${seeds[@]}"
+check "B5 a live sweep: exit 0, both seeds done, one cargo build (release, locked, arc-cli, no key)" bash -c \
+  '[[ $1 == 0 && $2 == "done|" && $3 == "done|" ]] &&
+   [[ "$(cat "$4")" == "build --release --locked -p arc-cli --target-dir $5/target"$'"'"'\n'"'"'"key unset" ]]' \
+  _ "$rc" "$(st $A)" "$(st $B)" "$t/cargo.log" "$repo"
+check "B5 sweep.json records the identity (HEAD, the copy's SHA-256), head = that revision, dirty false" \
+  test "$(js 'doc["arc"]["revision"] + " " + doc["arc"]["sha256"] + " " + doc["head"] + " " + str(doc["dirty"])')" = \
+  "$(headrev) $stub_sha $(headrev) False"
+check "B5 the sweep's private copy is a regular owner-only file" bash -c '
+  [[ -f "$1/arc" && ! -L "$1/arc" ]] && cmp -s "$1/arc" "$2" &&
+  python3 -I -c "import os, stat, sys; sys.exit(stat.S_IMODE(os.lstat(sys.argv[1]).st_mode) != 0o700)" "$1/arc"' _ "$sw" "$t/bin/arc"
+check "B5 every seed's run.json records the same identity" bash -c '
+  for s in "$2" "$3"; do
+    [[ "$(python3 -I -c "import json, sys; a = json.load(open(sys.argv[1]))[\"arc\"]; print(a[\"revision\"], a[\"sha256\"])" "$1/$s/run/run.json")" == "$4 $5" ]] || exit 1
+  done' _ "$sw" "$A" "$B" "$(headrev)" "$stub_sha"
+check "B5 each seed's showcase ran its run's copy of the handed binary (no second build)" bash -c \
+  '[[ $1 == "$3/$4/run/arc" && $2 == "$3/$5/run/arc" ]]' _ "$(selfof "$A.build")" "$(selfof "$B.serve-03")" "$sw" "$A" "$B"
+check "B5 every variant solve ran the sweep's copy" bash -c \
+  '[[ $1 == "$3/arc" && $2 == "$3/arc" ]]' _ "$(selfof "$A.vsolve-02")" "$(selfof "$B.vsolve-05")" "$sw"
+check "B5 a live sweep leaves the tree clean" clean
+last_a="$(solves "$A" | awk '{ print $NF }')" # solve-05: the last variant solve of seed A
+
+# a binary change or a moved HEAD before a paid step stops the sweep (exit 1) before that step
+reset; printf '%s\n' "printf '\\n# swapped\\n' >>'$t/sw/$((n + 1))/arc'" >"$t/ctl/$A.serve-07.hook"
+live --budget 50 "${seeds[@]}"
+check "B5 a swapped sweep copy stops the sweep before the next variant solve (exit 1, SHA-256 named, $B not run)" bash -c \
+  '[[ $1 == 1 && $3 == "not run|" ]] && [[ -z "$(grep "vsolve" <<<"$2")" ]] && grep -qF "SHA-256" "$4"' \
+  _ "$rc" "$(keys)" "$(st $B)" "$t/out"
+reset; printf '%s\n' "printf '\\n# swapped\\n' >>'$t/sw/$((n + 1))/arc'" >"$t/ctl/$A.v$last_a.hook"
+live --budget 50 "${seeds[@]}"
+check "B5 a binary change between seeds stops the sweep before the next seed (exit 1, no call of $B)" bash -c \
+  '[[ $1 == 1 && $3 == "not run|" ]] && [[ -z "$(grep "^$5\\." <<<"$2")" ]] && grep -qF "SHA-256" "$4"' \
+  _ "$rc" "$(keys)" "$(st $B)" "$t/out" "$B"
+reset; printf '%s\n' "git -C '$repo' -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false commit -q --allow-empty -m moved" >"$t/ctl/$A.v$last_a.hook"
+live --budget 50 "${seeds[@]}"
+check "B5 HEAD moved between seeds stops the sweep before the next seed (exit 1, no call of $B)" bash -c \
+  '[[ $1 == 1 && $3 == "not run|" ]] && [[ -z "$(grep "^$5\\." <<<"$2")" ]] && grep -qF "HEAD moved" "$4"' \
+  _ "$rc" "$(keys)" "$(st $B)" "$t/out" "$B"
+
+# refusals: exit 2 before the sweep directory, no build, no arc call
+sweep_refused() { # WHAT MESSAGE -- sweep ARGS (after the live environment)
+  local what="$1" msg="$2"; shift 3
+  reset; sweep "${live_env[@]}" -- "$@"
+  check "B5 live sweep refused: $what (exit 2, nothing created, no build, no arc call)" bash -c \
+    '[[ $1 == 2 && ! -e "$2" && ! -e "$3/log" && ! -e "$3/cargo.log" ]] && grep -qF -- "$4" "$5"' _ "$rc" "$sw" "$t" "$msg" "$t/out"
+}
+sweep_refused "an explicit --arc" "--arc is replay-only" -- --live --budget 50 --arc "$t/bin/arc" --out "$t/sw/$((n + 1))" "${seeds[@]}"
+echo x >"$repo/notes.txt"
+sweep_refused "an untracked file" "modified, staged or untracked" -- --live --budget 50 --out "$t/sw/$((n + 1))" "${seeds[@]}"
+rm "$repo/notes.txt"
+sweep_refused "a sweep directory inside the tracked tree" "inside the tracked tree" -- --live --budget 50 --out "$repo/demo/sw-x" "${seeds[@]}"
+reset; touch "$t/ctl/cargo-fail"; live --budget 50 "${seeds[@]}"
+check "B5 a failed build stops the sweep (exit 1, named, no arc call)" bash -c \
+  '[[ $1 == 1 && ! -e "$2/log" ]] && grep -qF "release build" "$3"' _ "$rc" "$t" "$t/out"
+reset; printf '%s\n' "git -C '$repo' -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false commit -q --allow-empty -m during-build" >"$t/ctl/cargo.hook"
+live --budget 50 "${seeds[@]}"
+check "B5 a commit during the build stops the sweep (exit 1, binary of unknown revision, no arc call, no identity)" bash -c \
+  '[[ $1 == 1 && ! -e "$2/log" && $4 == False ]] && grep -qF "binary of unknown revision" "$3"' _ "$rc" "$t" "$t/out" "$(js '"arc" in doc')"
+reset; sweep "${live_env[@]}" -- --live --budget 50 --out "$repo/runs/sw-in" "${seeds[@]}"
+check "B5 a sweep directory under an ignored path (runs/) is allowed and leaves the tree clean" bash -c \
+  '[[ $1 == 0 ]] && [[ -z "$(git -C "$2" status --porcelain --untracked-files=all)" ]]' _ "$rc" "$repo"
+
+# B6: a replay sweep is unchanged: any --arc, no build, a dirty tree allowed, no identity
+reset; echo x >"$repo/notes.txt"
+sweep -- --replay "$t/rp" --out "$t/sw/b6" "${seeds[@]}"
+sw="$t/sw/b6"
+check "B6 replay sweep runs --arc on a dirty tree: no build, no copy, no identity" bash -c \
+  '[[ $1 == 0 && $2 == "$4/bin/arc" && $3 == "$4/bin/arc" ]] && [[ ! -e "$4/cargo.log" && ! -e "$5/arc" && ! -e "$5/$6/run/arc" ]]' \
+  _ "$rc" "$(selfof "$A.build")" "$(selfof "$A.vsolve-02")" "$t" "$sw" "$A"
+check "B6 replay sweep.json has no arc field" test "$(js '"arc" in doc')" = False
+rm "$repo/notes.txt"
 
 # fix r3 row 8 (reviewer-tests m3, Codex r2 m8): a sweep lock that cannot be removed is a non-zero exit
 reset; printf '%s\n' "mkdir -p '$t/sw/$((n + 1))/lock/stray'" >"$t/ctl/help.hook"
