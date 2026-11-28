@@ -51,9 +51,11 @@ publish = false
 # outside this workspace.
 arc-guest = { path = "arc-guest" }
 
+# Overflow checks as in `template/Cargo.toml` (D74 b), so the fixtures trap like candidates.
 [profile.release]
 opt-level = "s"
 panic = "abort"
 lto = true
 strip = true
 codegen-units = 1
+overflow-checks = true
