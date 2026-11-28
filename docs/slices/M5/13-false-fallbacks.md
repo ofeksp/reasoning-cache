@@ -118,8 +118,8 @@ leaves the root's output form, the answer check and T's prompt unspecified; the 
   difference, provided every quantity and action still belongs to the same person or role and
   the name itself does not enter the computation (its length or spelling; Codex r1 B2); that a
   change in who does what (quantities or actions moved between people) is a difference; and that
-  when the question's unknown is a person or a name, or the answer must state a name (as a
-  value, a key or a label; Codex r2, implementer), any change of a name is a difference
+  when the question's unknown is a person or a name, or the answer may contain a name (in a
+  sentence, a value, a key or a label; Codex r2, implementer and lead), any change of a name is a difference
   (Codex pre-ready r1; review r1 spec m1/m2, rust m1). Nothing else in the prompt's two checks
   changes. The prompt's doc comment names all three rules.
   The sweep's seed set gains at least one near-miss variant that differs from its seed only by
