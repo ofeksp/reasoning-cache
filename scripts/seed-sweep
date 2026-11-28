@@ -15,7 +15,9 @@
 #                 no recorded seed-sweep fixtures are committed yet. Reads no ledger: spend is 0
 #   --live        paid; needs --budget (above 0, at most 200), ARC_SHOWCASE_LIVE=1, ARC_LIVE=1,
 #                 ANTHROPIC_API_KEY, none of the showcase's refused variables, a clean tree (`git
-#                 status --porcelain --untracked-files=all` empty) and an --out outside the repository
+#                 status --porcelain --untracked-files=all` empty, no file marked assume-unchanged or
+#                 skip-worktree) and an --out outside the repository (compared by file identity, so a
+#                 path typed in another case counts as inside)
 #                 or at a path git ignores (runs/ is); else exit 2 before --out is created (D75 b)
 #   --arc PATH    replay only (default target/release/arc); live refuses it: the sweep builds its own
 #   --out DIR     a new directory: DIR/sweep.json (rewritten after every seed and variant solve),
@@ -27,8 +29,10 @@
 #                 if the ledger cannot be read, every seed started so far at the worst case
 #                 admitted for it at the pre-check)
 #   live binary   (D75 b) once, before the first seed: `cargo build --release --locked -p arc-cli
-#                 --target-dir <repo>/target` without the key (output in DIR/build.log), refused if HEAD
-#                 moved or the tree changed meanwhile; the binary is copied to DIR/arc.bin (0700) and
+#                 --target-dir <repo>/target --message-format=json-render-diagnostics` with only PATH,
+#                 HOME, RUSTUP_HOME, CARGO_HOME and TMPDIR in its environment (messages in DIR/cargo.json,
+#                 diagnostics in DIR/build.log), refused if HEAD moved or the tree changed meanwhile or
+#                 no single arc executable was reported; that executable is copied to DIR/arc.bin (0700) and
 #                 sweep.json records `arc: {"revision", "sha256"}` (head = that revision, dirty false).
 #                 Each seed's showcase gets --arc DIR/arc.bin with ARC_SHOWCASE_ARC_REVISION and
 #                 ARC_SHOWCASE_ARC_SHA256 (it checks the hash, HEAD and the tree, builds nothing and

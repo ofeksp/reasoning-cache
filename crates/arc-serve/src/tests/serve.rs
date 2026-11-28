@@ -1028,6 +1028,22 @@ async fn live_session_refuses_recording_and_a_run_cap_below_the_serve_cap() {
     assert_eq!(fake.calls(), 0);
 }
 
+/// M5/15b A4 (fix r2, reviewer-tests m5): the refusal order is unchanged: a client that both
+/// records and is capped below the serve cap is refused for recording first.
+#[tokio::test]
+async fn recording_is_refused_before_the_run_cap() {
+    let fake = Arc::new(FakeTransport::new());
+    let dir = crate::tests::private_tempdir();
+    let fixtures = crate::tests::private_tempdir();
+    let cap = MaxServeCost::from_usd(0.5).unwrap();
+    let both = recording_client(&fake, &dir, &fixtures, 10_000);
+    assert!(matches!(
+        open_missing(env(&both, cap)).await,
+        Err(OpenError::Recording)
+    ));
+    assert_eq!(fake.calls(), 0);
+}
+
 #[test]
 fn open_without_tokio_returns_runtime_error() {
     let fake = Arc::new(FakeTransport::new());

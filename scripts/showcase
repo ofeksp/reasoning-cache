@@ -55,11 +55,15 @@
 #                     caps and variants are the recorded --demo-dir's, and DIR/inputs must match
 #
 # Live binary (D75 b). The tree must be clean (`git status --porcelain --untracked-files=all`
-# empty; ignored files do not count), checked before the binary is chosen and again right before
-# the first live step. A fresh live run builds arc itself (`cargo build --release --locked -p
-# arc-cli --target-dir <repo>/target`, without the key) and refuses if HEAD moved or the tree
-# changed during the build. The verified binary is copied to RUN_DIR/arc (0700); every arc command
-# of the run uses that copy, and before every live step HEAD must still be its revision and the
+# empty, ignored files not counting, and no tracked file marked assume-unchanged or skip-worktree),
+# checked before the binary is chosen and again right before the first paid step. A fresh live run
+# builds arc itself (`cargo build --release --locked -p arc-cli --target-dir <repo>/target
+# --message-format=json-render-diagnostics` with only PATH, HOME, RUSTUP_HOME, CARGO_HOME and TMPDIR
+# in its environment), copies the arc executable cargo reports, and refuses if HEAD moved or the tree
+# changed during the build or no single arc executable was reported. RUN_DIR's parent must be the
+# user's and not group or world writable before any arc of the run runs. The verified binary is
+# copied to RUN_DIR/arc (0700); every arc command of the run (the calibrate --help check included)
+# uses that copy, and before every live step HEAD must still be its revision and the
 # copy's SHA-256 the recorded one (else exit 2 before the step). run.json records the identity as
 # `arc: {"revision": <40 hex>, "sha256": <64 hex>}` with `head` that revision and `dirty` false
 # (replay records none; readers accept a run.json without it). A live --serves-only builds nothing:
@@ -261,8 +265,16 @@ trap 'exit 130' INT # run after the running step ends; the EXIT trap then releas
 trap 'exit 143' TERM
 tree_clean() { # nothing modified, staged or untracked (ignored files do not count) anywhere in the repository
   local s
-  s="$(git -C "$repo" status --porcelain --untracked-files=all 2>/dev/null)" && [[ -z "$s" ]]
+  s="$(git -C "$repo" status --porcelain --untracked-files=all 2>/dev/null)" && [[ -z "$s" ]] || return 1
+  # fix r2 (Codex M1): no tracked file marked assume-unchanged (lower-case tag) or skip-worktree
+  # (S, s): git status does not show an edit to one, so it could enter the build unseen
+  s="$(git -C "$repo" ls-files -v 2>/dev/null)" || return 1
+  ! LC_ALL=C grep -q '^[a-zS]' <<<"$s"
 }
+build_env=() # fix r2 (security m3): the live build sees only what cargo and rustup need, no
+# RUSTFLAGS, RUSTC_WRAPPER, CARGO_BUILD_*, CARGO_TARGET_*, CARGO_PROFILE_* (they change the binary
+# while the identity still names HEAD) and no key
+for v in PATH HOME RUSTUP_HOME CARGO_HOME TMPDIR; do [[ -z "${!v+x}" ]] || build_env+=("$v=${!v}"); done
 head_rev() { git -C "$repo" rev-parse --verify -q HEAD 2>/dev/null || true; }
 sha_of() { py sha256 "$1" 2>/dev/null; } # one read of the file; empty when it cannot be read
 out_allowed() { # PATH: outside the repository, or at a path git ignores (a live run's output never dirties the tree)
@@ -286,11 +298,20 @@ verify_arc() { # STEP PAID: before every live step, the run's copy is the verifi
   [[ "$(head_rev)" == "$arc_rev" ]] ||
     die 2 "live mode: HEAD moved from $arc_rev, the revision the run's arc was built from (stopped before step $1)"
   if ((first_paid && $2)); then # B1: the tree again, right before the first paid step (one with a cap)
-    tree_clean || die 2 "live mode: the repository has modified, staged or untracked files before the first paid step (commit them first)"
+    tree_clean || die 2 "live mode: the repository has modified, staged or untracked files, or files marked assume-unchanged or skip-worktree, before the first paid step (commit them first)"
     first_paid=0
   fi
   [[ "$(sha_of "$arc")" == "$arc_sha" ]] ||
     die 2 "live mode: the run's arc copy no longer matches its recorded SHA-256 (stopped before step $1)"
+}
+
+parent_safe() { # the run directory's parent is the user's and not group or world writable
+  perl -e '@s = stat shift; exit(@s && $s[4] == $< && !($s[2] & 022) ? 0 : 1)' "$(dirname "$run")"
+}
+need_calibrate() { # live: the run's arc has `arc calibrate` (10b2); a fresh run's own new directory goes
+  env -u ANTHROPIC_API_KEY "$arc" calibrate --help >/dev/null 2>&1 && return 0
+  if [[ -z "$serves_only" ]]; then rm -rf -- "$run"; lock=""; fi
+  die 2 "live mode needs \`arc calibrate\` (10b2)"
 }
 
 # --- live refusals (exit 2, nothing run) ------------------------------------------------------
@@ -318,7 +339,7 @@ if [[ "$mode" == live ]]; then
   elif ((arc_given)); then
     die 2 "live mode builds and verifies its own arc: --arc is replay-only (scripts/seed-sweep hands its verified copy with ARC_SHOWCASE_ARC_*)"
   fi
-  tree_clean || die 2 "live mode: the repository has modified, staged or untracked files (commit them first: a live run records a clean revision)"
+  tree_clean || die 2 "live mode: the repository has modified, staged or untracked files, or files marked assume-unchanged or skip-worktree (commit them first: a live run records a clean revision)"
   out_allowed "${serves_only:-$out}" ||
     die 2 "live mode: the run directory is inside the tracked tree (put it outside the repository or under an ignored path such as runs/)"
   rev="$(head_rev)"
@@ -342,11 +363,16 @@ if [[ "$mode" == live ]]; then
         die 2 "the handed arc was built from $arc_rev, not HEAD $rev (binary of another revision)"
       [[ -f "$arc" ]] && cp -- "$arc" "$stage/arc" || die 2 "cannot copy the handed arc"
     else # B1: built here, from HEAD of a clean tree
-      env -u ANTHROPIC_API_KEY -u CARGO_BUILD_TARGET cargo build --release --locked -p arc-cli --target-dir "$repo/target" >&2 ||
+      # fix r2 (Codex B2): the binary copied is the one cargo reports it built (a `build.target` in
+      # a cargo config puts it under target/<triple>/, leaving an older target/release/arc behind)
+      env -i ${build_env[@]+"${build_env[@]}"} cargo build --release --locked -p arc-cli --target-dir "$repo/target" \
+        --message-format=json-render-diagnostics >"$stage/cargo.json" ||
         die 2 "live mode: the release build failed"
       [[ "$(head_rev)" == "$rev" ]] && tree_clean ||
         die 2 "live mode: HEAD moved or the tree changed during the build (binary of unknown revision)"
-      cp -- "$repo/target/release/arc" "$stage/arc" || die 2 "cannot copy the built arc"
+      built="$(py cargo-exe "$stage/cargo.json")" ||
+        die 2 "live mode: the build reported no single arc executable (binary of unknown location)"
+      cp -- "$built" "$stage/arc" || die 2 "cannot copy the built arc"
       arc_rev="$rev" arc_sha="$(sha_of "$stage/arc")"
     fi
     chmod 700 "$stage/arc"
@@ -354,7 +380,10 @@ if [[ "$mode" == live ]]; then
       die 2 "the arc copy's SHA-256 differs from the identity it was handed with"
     arc="$stage/arc"
   fi
-  env -u ANTHROPIC_API_KEY "$arc" calibrate --help >/dev/null 2>&1 || die 2 "live mode needs \`arc calibrate\` (10b2)"
+  # fix r2 (Codex B1 ordering): the run's own directory checks come before any arc of the run runs
+  # (a fresh run's: below, once the directory exists)
+  [[ -z "$serves_only" ]] || parent_safe || die 1 "preflight: $(dirname "$run") is not yours or is group or world writable"
+  [[ -z "$serves_only" ]] || need_calibrate
 else
   replay="$(abspath "${replay:-crates/arc-cli/tests/fixtures/mvp}")"
   [[ -d "$replay" ]] || die 2 "no replay directory: $replay"
@@ -384,6 +413,16 @@ else
   [[ -e "$out" || -L "$out" ]] && die 2 "--out exists: $out"
   mkdir -p "$(dirname "$out")" && mkdir "$out" && run="$(cd "$out" && pwd -P)"
   lock_run # a fresh directory of ours (umask 077)
+  if [[ -n "$stage" ]]; then # B2: the run's private copy; every arc command of the run uses it
+    # fix r2 (Codex B1 ordering, minor 1): the parent is checked before the copy runs, and the
+    # capability check runs the installed copy, not the staging one
+    parent_safe || { rm -rf -- "$run"; lock=""; die 1 "preflight: $(dirname "$run") is not yours or is group or world writable"; }
+    cp -- "$stage/arc" "$run/arc" && chmod 700 "$run/arc" || die 2 "cannot copy arc into $run"
+    [[ "$(sha_of "$run/arc")" == "$arc_sha" ]] || die 2 "the run's arc copy differs from the verified binary"
+    arc="$run/arc"
+    rm -rf "$stage" && stage=""
+    need_calibrate
+  fi
   mkdir "$run/steps" "$run/home"
   mkdir -p "$run/inputs/variants" # the snapshot: the named inputs only, never the whole folder
   for f in caps.env query.txt golden.txt variants.tsv dev.tsv; do
@@ -397,12 +436,6 @@ else
   done
   read_caps "$run/inputs/caps.env" && check_variants "$run/inputs" # the run uses the snapshot
   steps=()
-  if [[ -n "$stage" ]]; then # B2: the run's private copy; every arc command of the run uses it
-    cp -- "$stage/arc" "$run/arc" && chmod 700 "$run/arc" || die 2 "cannot copy arc into $run"
-    [[ "$(sha_of "$run/arc")" == "$arc_sha" ]] || die 2 "the run's arc copy differs from the verified binary"
-    arc="$run/arc"
-    rm -rf "$stage" && stage=""
-  fi
 fi
 in="$run/inputs"
 if [[ "$mode" == live ]]; then # M5/12 fix r3, row 1: what the run uses is what is committed

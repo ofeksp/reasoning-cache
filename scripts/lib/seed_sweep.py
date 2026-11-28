@@ -14,7 +14,6 @@ sweep stops exactly the groups it started (never a kill by name or pattern, B4g)
 group, a grace period, SIGKILL, then it waits until no member is left.
 """
 
-import hashlib
 import json
 import os
 import re
@@ -26,13 +25,15 @@ from decimal import Decimal, InvalidOperation
 
 sys.dont_write_bytecode = True  # no __pycache__ next to the scripts
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from showcase_report import GOLDEN_REFUSED, Record, Refused, answer_of, write_new  # noqa: E402
+from showcase_report import (GOLDEN_REFUSED, Record, Refused, answer_of, cargo_executable, sha256_regular,  # noqa: E402
+                             write_new)
 from sweep_report import (FUNC_RE, MAX_SEEDS, MICRO, REPO, SEED_NAME_RE, Unreadable,  # noqa: E402
                           Usage, cmd_report, ledger_path, read_caps, read_ledger, spend, worst_case)
 
 REFUSED_ENV = re.compile(r"ANTHROPIC_BASE_URL|ARC_MODEL_.*|ARC_EFFORT_.*|ARC_MAX_TOKENS_.*|ARC_RECORD|ARC_FIXTURES_DIR")
 BUDGET_RE = re.compile(r"[0-9]+(\.[0-9]{1,6})?")
 STREAM = 64 << 20  # a build's stderr (its trace) is read whole: the D66 summary is at its end
+BUILD_ENV = ("PATH", "HOME", "RUSTUP_HOME", "CARGO_HOME", "TMPDIR")  # fix r2: the live build's whole environment
 # Seconds between SIGTERM and SIGKILL of a child's group. Longer than arc's own cleanup after a
 # signal: `crates/arc-host/src/container.rs` `ContainerJobs::stop_all` waits up to its GRACE (30 s)
 # + 5 s = 35 s for the container runtime, whose CLI runs in its own process group (runner.rs), so
@@ -210,17 +211,19 @@ def classify(run_dir, rc):
 
 
 def sha256_of(path):
-    """D75 b: a file's SHA-256 (one read of the file, bounded by its size)."""
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
+    """D75 b: a regular file's SHA-256 (one read of the file, bounded by its size); None when it is
+    not a regular file (a symlink, a FIFO: refused without blocking, fix r2) or cannot be read."""
+    return sha256_regular(path)
 
 
 def tree_clean():
-    """D75 b: nothing modified, staged or untracked (ignored files do not count) in the repository."""
-    return git("status", "--porcelain", "--untracked-files=all") == ""
+    """D75 b: nothing modified, staged or untracked (ignored files do not count) in the repository,
+    and (fix r2, Codex M1) no tracked file marked assume-unchanged (a lower-case `git ls-files -v`
+    tag) or skip-worktree (`S`, `s`), whose edits git status does not show."""
+    if git("status", "--porcelain", "--untracked-files=all") != "":
+        return False
+    tags = git("ls-files", "-v")
+    return tags is not None and not re.search(r"(?m)^[a-zS]", tags)
 
 
 def out_allowed(out):
@@ -234,11 +237,26 @@ def out_allowed(out):
         rest.insert(0, os.path.basename(d))
         d = parent
     full, repo = os.path.join(os.path.realpath(d), *rest), os.path.realpath(REPO)
+    # fix r2 (tests m7): realpath keeps the case as typed, so on a case-insensitive filesystem a
+    # path inside the repository can fail the prefix test; git, run from the existing part, names
+    # the work tree it is in, compared by file identity
+    top = git_in(d, "rev-parse", "--show-toplevel")
+    if top is not None and same_file(top, repo):
+        if not rest:
+            return False if same_file(d, repo) else git_in(d, "check-ignore", "-q", "--", ".") is not None
+        return git_in(d, "check-ignore", "-q", "--", os.path.join(*rest)) is not None
     if full == repo:
         return False
     if not full.startswith(repo + os.sep):
         return True
     return git("check-ignore", "-q", "--", os.path.relpath(full, repo)) is not None
+
+
+def same_file(a, b):
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
 
 
 class Sweep:
@@ -293,15 +311,29 @@ class Sweep:
         if not rev or not re.fullmatch(r"[0-9a-f]{40}", rev):
             raise Stop("cannot read HEAD")
         print(f"seed-sweep: building arc at {rev}", flush=True)
-        argv = ["cargo", "build", "--release", "--locked", "-p", "arc-cli", "--target-dir", os.path.join(REPO, "target")]
-        rc = run_child(argv, self.env({}, ("ANTHROPIC_API_KEY", "CARGO_BUILD_TARGET")), os.path.join(self.out, "build.log"),
-                       None, cwd=REPO)  # this checkout's arc-cli, whatever the caller's directory (Codex r1a B2)
+        argv = ["cargo", "build", "--release", "--locked", "-p", "arc-cli", "--target-dir", os.path.join(REPO, "target"),
+                "--message-format=json-render-diagnostics"]
+        # fix r2 (security m3): only what cargo and rustup need; no RUSTFLAGS, RUSTC_WRAPPER,
+        # CARGO_BUILD_*, CARGO_TARGET_*, CARGO_PROFILE_* (they change the binary under HEAD's name)
+        env = {k: v for k, v in os.environ.items() if k in BUILD_ENV}
+        messages = os.path.join(self.out, "cargo.json")
+        rc = run_child(argv, env, messages, os.path.join(self.out, "build.log"),
+                       cwd=REPO)  # this checkout's arc-cli, whatever the caller's directory (Codex r1a B2)
         if rc != 0:
             raise Stop(f"the release build of arc exited {rc} (see build.log)")
         if git("rev-parse", "--verify", "HEAD") != rev or not tree_clean():
             raise Stop("HEAD moved or the tree changed during the build (binary of unknown revision)")
+        # fix r2 (Codex B2): the executable cargo reports it built, never a fixed path (a cargo
+        # config's `build.target` leaves an older target/release/arc behind)
+        try:
+            with open(messages, "rb") as f:
+                built = cargo_executable(f.read(64 << 20).decode("utf-8", "replace"))
+        except OSError:
+            built = None
+        if built is None:
+            raise Stop("the build reported no single arc executable (binary of unknown location)")
         dst = os.path.join(self.out, "arc.bin")  # not a seed name ([a-z0-9-]): no collision (Codex r1a M5)
-        with open(os.path.join(REPO, "target", "release", "arc"), "rb") as src:
+        with open(built, "rb") as src:
             fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o700)
             with os.fdopen(fd, "wb") as f:
                 for chunk in iter(lambda: src.read(1 << 20), b""):
@@ -415,8 +447,12 @@ class Stop(Exception):
 
 
 def git(*args):
+    return git_in(REPO, *args)
+
+
+def git_in(where, *args):
     try:
-        return subprocess.run(["git", "-C", REPO, *args], capture_output=True, text=True, check=True).stdout.strip()
+        return subprocess.run(["git", "-C", where, *args], capture_output=True, text=True, check=True).stdout.strip()
     except (OSError, subprocess.CalledProcessError):
         return None
 
@@ -474,7 +510,8 @@ def parse(argv):
         if a["arc"] is not None:  # D75 b
             raise Usage("live mode builds and verifies its own arc: --arc is replay-only")
         if not tree_clean():
-            raise Usage("live mode: the repository has modified, staged or untracked files (commit them first: "
+            raise Usage("live mode: the repository has modified, staged or untracked files, or files marked assume-unchanged or "
+                        "skip-worktree (commit them first: "
                         "a live sweep records a clean revision)")
         if not out_allowed(os.path.abspath(a["out"])):
             raise Usage("live mode: the sweep directory is inside the tracked tree (put it outside the repository "

@@ -6,7 +6,9 @@ run as `python3 -I`; no network. Commands (all called by scripts/showcase):
                                                  GOLDEN_REFUSED "-" or a GOLDEN_REFUSED key; ARC
                                                  "-" (no field) or REVISION:SHA256, the field
                                                  `arc` {revision, sha256}, D75 b)
-  sha256 FILE                                    print FILE's SHA-256 (hex; one read of the file)
+  sha256 FILE                                    print FILE's SHA-256 (hex; one read of the file); exit 1 unless a regular file
+  cargo-exe FILE                                 print the arc executable cargo JSON messages in FILE report; exit 1
+                                                 unless exactly one
   identity RUN_DIR                               print "revision sha256" of run.json's `arc`; exit
                                                  1 if it has none (a run recorded before D75 b)
   steps RUN_DIR                                  print the listed steps, one per line
@@ -607,17 +609,69 @@ def write_new(path, data):
     os.replace(tmp, path)
 
 
+def sha256_regular(path):
+    """D75 b: the SHA-256 of the regular file `path` (one read, bounded by its size), or None when
+    it is not one or cannot be read. Fix r2 (Codex M2): opened without following a symlink and
+    without blocking, and checked with fstat, so a FIFO swapped in for the binary is refused at
+    once instead of hanging the check."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        h = hashlib.sha256()
+        for chunk in iter(lambda: os.read(fd, 1 << 20), b""):
+            h.update(chunk)
+        return h.hexdigest()
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def cargo_executable(messages):
+    """D75 b, fix r2 (Codex B2): the path of the `arc` binary that `cargo build
+    --message-format=json-render-diagnostics` reports (its `compiler-artifact` message for the bin
+    target `arc`, `executable`), or None unless exactly one such path is reported. Lines that are
+    not JSON objects are skipped."""
+    found = set()
+    for line in messages.splitlines():
+        try:
+            m = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(m, dict) or m.get("reason") != "compiler-artifact":
+            continue
+        target, exe = m.get("target"), m.get("executable")
+        if (isinstance(target, dict) and target.get("name") == "arc" and isinstance(target.get("kind"), list)
+                and "bin" in target["kind"] and isinstance(exe, str) and os.path.isabs(exe)):
+            found.add(exe)
+    return found.pop() if len(found) == 1 else None
+
+
 def main(argv):
     if len(argv) < 2:
-        print("usage: showcase_report.py record|sha256|identity|owned|steps|meta|unlisted|golden|s-golden|s-golden-check|summary|report RUN_DIR ...", file=sys.stderr)
+        print("usage: showcase_report.py record|sha256|cargo-exe|identity|owned|steps|meta|unlisted|golden|s-golden|s-golden-check|summary|report RUN_DIR ...", file=sys.stderr)
         return 2
     cmd, run_dir, rest = argv[0], argv[1], argv[2:]
     if cmd == "sha256":  # D75 b: the binary's identity; bounded by the file's size, no network
-        h = hashlib.sha256()
-        with open(run_dir, "rb") as f:
-            for chunk in iter(lambda: f.read(1 << 20), b""):
-                h.update(chunk)
-        print(h.hexdigest())
+        sha = sha256_regular(run_dir)
+        if sha is None:
+            print("showcase report: sha256: not a readable regular file", file=sys.stderr)
+            return 1
+        print(sha)
+        return 0
+    if cmd == "cargo-exe":  # D75 b: the arc binary a live build reported (RUN_DIR is cargo's JSON output)
+        try:
+            with open(run_dir, "rb") as f:
+                exe = cargo_executable(f.read(64 << 20).decode("utf-8", "replace"))
+        except OSError:
+            exe = None
+        if exe is None:
+            return 1
+        print(exe)
         return 0
     if cmd == "record":
         mode, head, dirty, replay, demo_dir, refused, arc, steps = (rest[0], rest[1], rest[2], rest[3], rest[4],

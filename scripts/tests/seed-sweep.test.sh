@@ -125,7 +125,14 @@ cat >>"$t/cbin/cargo" <<'EOF'
 { echo "$*"; if [ -n "${ANTHROPIC_API_KEY+x}" ]; then echo "key set"; else echo "key unset"; fi; } >>"$T/cargo.log"
 [ -e "$T/ctl/cargo-fail" ] && { echo "error: could not compile" >&2; exit 101; }
 td=""; while [ $# -gt 0 ]; do [ "$1" = --target-dir ] && td="$2"; shift; done
-mkdir -p "$td/release" && cp "$T/bin/arc" "$td/release/arc" || exit 1
+# fix r2: ctl/cargo-triple builds under <target-dir>/<triple>/release (a cargo config's
+# build.target); the binary is reported on stdout as cargo's compiler-artifact message
+out="$td/release"; [ -e "$T/ctl/cargo-triple" ] && out="$td/aarch64-test-triple/release"
+mkdir -p "$out" && cp "$T/bin/arc" "$out/arc" || exit 1
+echo '{"reason":"compiler-artifact","target":{"name":"arc_cli","kind":["lib"]},"executable":null}'
+printf '{"reason":"compiler-artifact","target":{"name":"arc","kind":["bin"]},"executable":"%s"}\n' "$out/arc"
+echo '{"reason":"build-finished","success":true}'
+env | LC_ALL=C sort >"$T/cargo.env"
 echo "cwd $(pwd -P) target ${CARGO_BUILD_TARGET+set}${CARGO_BUILD_TARGET-unset}" >>"$T/cargo.log"
 if mv "$T/ctl/cargo.hook" "$T/ctl/cargo.hook.ran" 2>/dev/null; then bash "$T/ctl/cargo.hook.ran"; fi
 exit 0
@@ -134,7 +141,7 @@ chmod +x "$t/cbin/cargo"
 
 live_env=(ARC_SHOWCASE_LIVE=1 ARC_LIVE=1 "ANTHROPIC_API_KEY=$keysent" "ARC_GEMMA_DIR=$t/gemma"
   "ARC_CONTAINER_RUNTIME=$t/bin/runtime")
-reset() { rm -rf "$t/log" "$t/ctl" "$t/held.pid" "$t/held.pgid" "$t/cargo.log" "$(dirname "$ledger")"; mkdir -p "$t/ctl"; }
+reset() { rm -rf "$t/log" "$t/ctl" "$t/held.pid" "$t/held.pgid" "$t/cargo.log" "$t/cargo.env" "$(dirname "$ledger")"; mkdir -p "$t/ctl"; }
 n=0
 # sweep [VAR=VALUE...] -- ARGS...: the sweep under env -i in $sw (a new --out); output $t/out, status $rc.
 # The stub cargo is first on PATH; --arc is the stub arc unless ARGS hold --live (D75 b: a live
@@ -601,7 +608,7 @@ check "D75 b the test repository is clean before the identity tests" clean
 reset; sweep "${live_env[@]}" CARGO_BUILD_TARGET=bogus-triple -- --live --budget 50 --out "$t/sw/$((n + 1))" "${seeds[@]}" # run from the caller's directory (not the repository), a build target set
 check "B5 a live sweep: exit 0, both seeds done, one cargo build (release, locked, arc-cli, no key)" bash -c \
   '[[ $1 == 0 && $2 == "done|" && $3 == "done|" ]] &&
-   [[ "$(head -n 2 "$4")" == "build --release --locked -p arc-cli --target-dir $5/target"$'"'"'\n'"'"'"key unset" ]]' \
+   [[ "$(head -n 2 "$4")" == "build --release --locked -p arc-cli --target-dir $5/target --message-format=json-render-diagnostics"$'"'"'\n'"'"'"key unset" ]]' \
   _ "$rc" "$(st $A)" "$(st $B)" "$t/cargo.log" "$repo"
 check "B5 sweep.json records the identity (HEAD, the copy's SHA-256), head = that revision, dirty false" \
   test "$(js 'doc["arc"]["revision"] + " " + doc["arc"]["sha256"] + " " + doc["head"] + " " + str(doc["dirty"])')" = \
@@ -660,6 +667,50 @@ check "B5 a commit during the build stops the sweep (exit 1, binary of unknown r
 reset; sweep "${live_env[@]}" -- --live --budget 50 --out "$repo/runs/sw-in" "${seeds[@]}"
 check "B5 a sweep directory under an ignored path (runs/) is allowed and leaves the tree clean" bash -c \
   '[[ $1 == 0 ]] && [[ -z "$(git -C "$2" status --porcelain --untracked-files=all)" ]]' _ "$rc" "$repo"
+
+# --- M5/15b fix r2 ----------------------------------------------------------------------------
+# row 14 (tests m6): an edit (not a commit) during the build stops the sweep
+reset; printf '%s\n' "echo x >'$repo/during.txt'" >"$t/ctl/cargo.hook"
+live --budget 50 "${seeds[@]}"
+check "r2 an edit during the build stops the sweep (exit 1, binary of unknown revision, no arc call)" bash -c \
+  '[[ $1 == 1 && ! -e "$2/log" ]] && grep -qF "binary of unknown revision" "$3"' _ "$rc" "$t" "$t/out"
+rm -f "$repo/during.txt"
+# row 2 (Codex B2): a build.target build next to a stale target/release/arc: the reported binary is used
+reset; mkdir -p "$repo/target/release"; { cat "$t/bin/arc"; printf '\n# an older build\n'; } >"$repo/target/release/arc"
+touch "$t/ctl/cargo-triple"
+live --budget 50 "${seeds[@]}"
+check "r2 a build.target build: the sweep copies and records the binary cargo reported, not a stale one" bash -c \
+  '[[ $1 == 0 ]] && cmp -s "$2/arc.bin" "$3"' _ "$rc" "$sw" "$t/bin/arc" &&
+  check "r2 ... and records its identity" test "$(js 'doc["arc"]["sha256"]')" = "$stub_sha"
+rm -rf "$repo/target/aarch64-test-triple" "$repo/target/release/arc"
+# row 5 (security m3): the build's environment is an allowlist
+reset; sweep "${live_env[@]}" RUSTFLAGS=-Cbad RUSTC_WRAPPER=/bin/echo CARGO_PROFILE_RELEASE_LTO=off CARGO_TARGET_DIR="$t/x" \
+  CARGO_ENCODED_RUSTFLAGS=-Cbad -- --live --budget 50 --out "$t/sw/$((n + 1))" "${seeds[@]}"
+check "r2 the sweep's build environment is an allowlist (PATH, HOME, TMPDIR here; no RUSTFLAGS, CARGO_*, key)" bash -c \
+  '[[ $1 == 0 ]] && [[ "$(sed "s/=.*//" "$2" | grep -vxE "PWD|OLDPWD|SHLVL|_" | tr "\n" " ")" == "HOME PATH TMPDIR " ]]' _ "$rc" "$t/cargo.env"
+# row 5 (Codex M1): an assume-unchanged or skip-worktree file refuses the sweep
+for flag in assume-unchanged skip-worktree; do
+  git -C "$repo" update-index --"$flag" -- "demo/seeds/$A/query.txt"
+  sweep_refused "a tracked file marked $flag" "assume-unchanged or skip-worktree" -- --live --budget 50 --out "$t/sw/$((n + 1))" "${seeds[@]}"
+  git -C "$repo" update-index --no-"$flag" -- "demo/seeds/$A/query.txt"
+done
+# row 6 (Codex M2): a FIFO swapped in for the sweep's copy stops the sweep at once
+reset; printf '%s\n' "rm -f '$t/sw/$((n + 1))/arc.bin'; mkfifo '$t/sw/$((n + 1))/arc.bin'" >"$t/ctl/$A.serve-07.hook"
+SECONDS=0
+live --budget 50 "${seeds[@]}"
+check "r2 a FIFO in place of the sweep's copy stops it before the next variant solve (exit 1, < 20 s, $B not run)" bash -c \
+  '[[ $1 == 1 && $2 -lt 20 && $4 == "not run|" ]] && [[ -z "$(grep "vsolve" <<<"$3")" ]] && grep -qF "SHA-256" "$5"' \
+  _ "$rc" "$SECONDS" "$(keys)" "$(st $B)" "$t/out"
+# row 15 (tests m7): a sweep directory inside the repository typed in another case (a case-insensitive
+# filesystem) is refused like the exact path
+upper="$(dirname "$repo")/$(basename "$repo" | tr '[:lower:]' '[:upper:]')"
+if [[ "$upper" != "$repo" && -d "$upper" ]]; then
+  sweep_refused "a sweep directory inside the tracked tree, typed in another case" "inside the tracked tree" -- \
+    --live --budget 50 --out "$upper/demo/sw-case" "${seeds[@]}"
+  check "r2 nothing was created in the tree for the case-variant path" test ! -e "$repo/demo/sw-case"
+else
+  ok "r2 case-variant sweep directory: skipped (case-sensitive filesystem)"
+fi
 
 # B6: a replay sweep is unchanged: any --arc, no build, a dirty tree allowed, no identity
 reset; echo x >"$repo/notes.txt"

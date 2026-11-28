@@ -191,6 +191,7 @@ check("15b r2 (Codex B4): two backslashes in the cache against S one is not corr
 check("15b r2 (Codex B5): a decoded \"none\" hit is kept as the answer", v("theta","05")["answer"] == "none" and v("theta","05")["verdict"] == "unparsed")
 check("15b r2 (Codex B5): a hit without its answer line is unread (not null, unparsed even when S has none)", isinstance(v("theta","06")["answer"], str) and v("theta","06")["answer"].startswith("[missing]") and v("theta","06")["verdict"] == "unparsed")
 check("15b r2: a cut S answer never matches, even the same text from the cache", v("theta","07")["verdict"] == "unparsed")
+check("15b r2 (Codex B4): the seed solve answer is decoded too (one backslash each side)", v("theta","01")["verdict"] == "correct")
 '
 if [[ "$(python3 -I -B -c 'import sys; sys.path.insert(0, sys.argv[1]); import sweep_report as r; print(r.verdict("1", "0." + "0" * 39 + "1"))' "$root/scripts/lib")" == wrong ]]; then ok "B5c rounding at any precision: 1 against 0.(39 zeros)1 is wrong, no crash"; else fail "B5c rounding at any precision"; fi
 # M5/14 P7 (D73): `rounding` only when S shows a precision and the cache answer is more precise
