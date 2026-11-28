@@ -131,7 +131,11 @@ this check misses (casts, formatting, a hidden helper), and every other hard-cod
   stale. The PR does not hand-edit them; the lead hands the re-record to the manager (one-time
   live runs, the manager's call), and the re-recorded fixtures are committed on this branch
   before the merge (`merge-pr` runs `gate full`, which replays them, on the exact head).
-  `scripts/gate test` passes without them.
+  Amended in round 1 (the r1 implementer ran it): `q6_spike_replay` is not an `e2e*` binary, so
+  `gate test` replays the Q6 recording and fails on the new Phase 4 and J prompts. As 13b did
+  (7d75790), the slice deletes the stale `crates/arc-build/tests/fixtures/q6_spike/` recording;
+  the test then prints its skip line and passes until the re-record restores it. The MVP
+  recording stays (only `gate full` replays it).
 
 ## Wrong-hit argument
 P3 and P4 only refuse candidates; a refused candidate is retried or the build fails, and serve
