@@ -124,16 +124,17 @@ check("B5 summary.md names the rates with their denominators", "8 / 9" in md and
 if rep report --out "$t/re" "$t/fx/e" >"$t/re.out" 2>&1; then ok "report writes the summary of sweep e"; else
   fail "report on sweep e:"; sed 's/^/     /' "$t/re.out"; fi
 asserts "$t/re" '
-check("C2 summary.json: an equivalence-uncertain fallback carries T differences as a list, cleaned, not cut at the cell width", v("iota","02")["differences"] == ["uses `x` | y &#x202E;", "see ~/notes �[2J*bold*", "q" * 600])
-check("C2 summary.json: at most 8 differences; lines past 8 count as omitted", v("iota","03")["differences"] == [f"d{i}" for i in range(8)] and v("iota","03")["differences_omitted"] == 4)
-check("C2 summary.json: an equivalence fallback that printed none is an empty list", v("iota","04")["differences"] == [] and v("iota","04")["differences_omitted"] == 0)
+check("C2 summary.json: an equivalence-uncertain fallback carries T differences as a list, cleaned, not cut at the cell width", v("iota","02")["differences"] == ["uses `x` | y &#x202E;", "see ~/notes �[2J*bold*", "q" * 600, "r" * 1600 + " [cut]"])
+check("C2 summary.json: at most 8 differences; lines past 8 count as omitted", v("iota","03")["differences"] == [f"d{i}" + "w" * 78 for i in range(8)] and v("iota","03")["differences_omitted"] == 4)
+check("C2 summary.json: an equivalence fallback that printed none is an empty list; a count of 7 digits is ignored", v("iota","04")["differences"] == [] and v("iota","04")["differences_omitted"] == 0)
 check("C2 summary.json: hits and other reasons carry none (null)", all(v("iota", i)["differences"] is None for i in ("01", "05", "06", "07")))
 rows = {l.split(" | ")[0][2:]: l for l in md.split("\n") if l.startswith("| 0")}
 check("C2 a new last column in the seed table", "| verdict | serve cost | solve cost | T\x27s differences |" in md)
 cell2 = rows["02"].rsplit(" | ", 1)[1]
 check("C2 the cell joins with / and escapes Markdown (backtick, pipe, star, ampersand) and the HOME path", cell2.startswith("uses \\`x\\` \\| y \\&#x202E; / see ~/notes �\\[2J\\*bold\\* / qqq"))
 check("C2 the cell is cut at 512 characters (7 escapes added) with a visible mark", cell2.endswith("q \\[cut\\] |") and len(cell2) == len("x" * 519 + " \\[cut\\] |"))
-check("C2 the cell names the omitted count", rows["03"].endswith("| d0 / d1 / d2 / d3 / d4 / d5 / d6 / d7 / 4 more omitted |"))
+joined3 = " / ".join(f"d{i}" + "w" * 78 for i in range(8))
+check("C2 a cell over both limits keeps the omitted count: the text is cut to leave it room", rows["03"].endswith("| " + joined3[:512 - len(" / 4 more omitted")] + " \\[cut\\] / 4 more omitted |"))
 check("C2 none printed on an equivalence fallback without difference lines", rows["04"].endswith("| none printed |"))
 check("C2 - on hits and other fallback reasons", all(rows[i].endswith(" | - |") for i in ("01", "05", "06", "07")))
 check("C2 no difference of another reason leaks into the summary", "not shown" not in md and "not shown" not in json.dumps(s))

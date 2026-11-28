@@ -781,12 +781,20 @@ def money(x):
 
 def differences_cell(v):
     """M5/13c C2: the seed table's last cell: `-` unless the row is an equivalence fallback, then
-    T's differences joined with ` / ` (and the omitted count), `none printed` without any; cut at
-    DIFFERENCES_CUT characters with a mark, then Markdown-escaped."""
+    T's differences joined with ` / ` (and the omitted count), `none printed` without any. The
+    cleaned differences are cut first, with a mark, so that they and the count fit in
+    DIFFERENCES_CUT characters (the count stays visible, Codex 13c r1 m6); then the cell is
+    Markdown-escaped."""
     if v["differences"] is None:
         return "-"
-    items = list(v["differences"]) + ([f"{v['differences_omitted']} more omitted"] if v["differences_omitted"] else [])
-    return md(" / ".join(items), DIFFERENCES_CUT) if items else "none printed"
+    count = f"{v['differences_omitted']} more omitted" if v["differences_omitted"] else ""
+    text = " / ".join(v["differences"])
+    if not text and not count:
+        return "none printed"
+    if text:
+        text = clean(text, cut=DIFFERENCES_CUT - (len(" / " + count) if count else 0))
+    cell = " / ".join(part for part in (text, count) if part)
+    return md(cell, cut=len(cell))
 
 
 def write_md(sweeps_meta, seeds, t, sc):

@@ -189,14 +189,17 @@ make_run(d, "theta", "replay", "Lee has 2 cats and 3 dogs. How many pets?", [
 sweep_json(d, "replay", [("theta", "done", None)], budget=None)
 
 e = os.path.join(OUT, "e")  # M5/13c C2: T's differences on equivalence fallbacks
-NINE = "".join(f"difference d{i}\n" for i in range(9)) + "differences omitted 3\n"  # 9: over arc's 8
+# 9 differences of 80 characters (over arc's 8) and a count: the cell hits both its 512-character
+# cut and the omitted count (Codex 13c r1 m6)
+NINE = "".join(f"difference d{i}{'w' * 78}\n" for i in range(9)) + "differences omitted 3\n"
 make_run(e, "iota", "replay", "Ivy has 6 cups and 2 jugs. How many?", [
     (hit("8", "1", "$0.000500"), 0, None, None),
     (fallback("equivalence-uncertain", "0.9", "8", "$0.000500",
               f"difference uses `x` | y &#x202E;\ndifference see {HOME}/notes \x1b[2J*bold*\n"
-              f"difference {'q' * 600}\n"), 0, "v02", None),
+              f"difference {'q' * 600}\ndifference {'r' * 1700}\n"), 0, "v02", None),
     (fallback("not-equivalent", "0.9", "9", "$0.000500", NINE), 0, "v03", None),
-    (fallback("not-equivalent", "0.9", "10", "$0.000500"), 0, "v04", None),  # none printed (or pre-13c)
+    # none printed (or pre-13c); a count over 6 digits is not a count line (review r1, tests m2)
+    (fallback("not-equivalent", "0.9", "10", "$0.000500", "differences omitted 1234567\n"), 0, "v04", None),
     (fallback("below-threshold", "0.2", "11", "$0.000500", "difference not shown\n"), 0, "v05", None),
     (fallback("unexplained-number", "0.9", "12", "$0.000500", "difference not shown either\n"), 0, "v06", None),
     (hit("8", "0.9", "$0.000500"), 0, "v07", (0, "answer 8\n")),
