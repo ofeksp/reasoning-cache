@@ -391,22 +391,30 @@ fn decide(relation: Relation, a: Option<Operand>, b: Option<Operand>) -> bool {
 }
 
 /// `value` as an operand of `contract`'s slot; `None` when it is not a number or cannot be
-/// read exactly ([`Decimal::parse`], [`Decimal::over_100`]).
+/// read exactly ([`Decimal::parse`]).
 fn operand(contract: &Contract, value: &Value) -> Option<Operand> {
     let percent = contract.kind == Kind::Percent;
-    let exact = Decimal::parse(value.as_number()?)?.over_100(percent)?;
-    let decimal = exact.bounded();
-    Some(Operand { exact, decimal })
+    let exact = Decimal::parse(value.as_number()?)?.over_100(percent);
+    Some(Operand::new(exact))
+}
+
+impl Operand {
+    fn new(exact: Decimal) -> Self {
+        let decimal = exact.bounded();
+        Self { exact, decimal }
+    }
 }
 
 /// A number exactly as JSON writes it (the shortest decimal for a float, so `0.33` is
 /// 33 × 10^-2, never the binary `f64` behind it): its sign and `digits × 10^exponent`, the
 /// significant digits with no leading or trailing zero (empty for zero, which has no sign).
+/// The exponent is held in `i128` so a percent's shift ([`Decimal::over_100`]) never
+/// overflows; [`Decimal::from_text`] still reads only a final exponent within `i64`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Decimal {
     negative: bool,
     digits: String,
-    exponent: i64,
+    exponent: i128,
 }
 
 impl Decimal {
@@ -416,12 +424,13 @@ impl Decimal {
     }
 
     /// A JSON number's text, read exactly. `None` when the text is not a plain JSON number
-    /// (a mantissa with a character other than digits and one `.`), when its exponent does
-    /// not fit an `i64`, or when the final exponent (after moving the point past the fraction
-    /// and dropping the trailing zeros) of a non-zero value does not fit an `i64`. `serde_json`'s default `Number` text (an `i64`, a
-    /// `u64`, or a float's shortest round trip, exponent within ±324) always parses; the
-    /// failures are reachable only with `arbitrary_precision`, and the caller then breaks the
-    /// condition ([`decide`]).
+    /// (a mantissa other than JSON's `int[.frac]`: digits, no leading zero but a lone `0`,
+    /// and at least one digit after a `.`), when its exponent does not fit an `i64`, or when
+    /// the final exponent (after moving the point past the fraction and dropping the
+    /// trailing zeros) of a non-zero value does not fit an `i64`. `serde_json`'s default
+    /// `Number` text (an `i64`, a `u64`, or a float's shortest round trip, exponent within
+    /// ±324) always parses; the failures are reachable only with `arbitrary_precision`, and
+    /// the caller then breaks the condition ([`decide`]).
     fn from_text(text: &str) -> Option<Self> {
         let (negative, text) = match text.strip_prefix('-') {
             Some(rest) => (true, rest),
@@ -431,8 +440,16 @@ impl Decimal {
             Some((m, e)) => (m, e.parse::<i64>().ok()?),
             None => (text, 0),
         };
-        let (int, frac) = mantissa.split_once('.').unwrap_or((mantissa, ""));
-        if !(int.bytes().chain(frac.bytes())).all(|b| b.is_ascii_digit()) {
+        let (int, frac) = match mantissa.split_once('.') {
+            Some((_, "")) => return None,
+            Some(parts) => parts,
+            None => (mantissa, ""),
+        };
+        let leading_zero = int.len() > 1 && int.starts_with('0');
+        if int.is_empty()
+            || leading_zero
+            || !(int.bytes().chain(frac.bytes())).all(|b| b.is_ascii_digit())
+        {
             return None;
         }
         let digits = format!("{int}{frac}");
@@ -441,11 +458,14 @@ impl Decimal {
         if significant.is_empty() {
             return Some(Self::zero());
         }
-        // In `i128` (lengths are far below 2^64), narrowed once: only the final exponent
-        // must fit, not a step (`1.0e-9223372036854775808` is `1e-9223372036854775808`).
+        // In `i128` (lengths are far below 2^64), checked once: only the final exponent must
+        // fit an `i64`, not a step (`1.0e-9223372036854775808` is `1e-9223372036854775808`).
         let shift = i128::try_from(digits.len() - kept.len()).ok()?;
         let frac_len = i128::try_from(frac.len()).ok()?;
-        let exponent = i64::try_from(i128::from(exponent) - frac_len + shift).ok()?;
+        let exponent = i128::from(exponent) - frac_len + shift;
+        if i64::try_from(exponent).is_err() {
+            return None;
+        }
         Some(Self {
             negative,
             digits: significant.to_owned(),
@@ -462,12 +482,13 @@ impl Decimal {
     }
 
     /// The same divided by 100 when `percent` (a zero too: its exponent is then -2, which the
-    /// integral relations' powers of ten see, as before D74; the order ignores it).
-    fn over_100(mut self, percent: bool) -> Option<Self> {
+    /// integral relations' powers of ten see, as before D74; the order ignores it). In the
+    /// `i128` exponent, so a percent at `i64::MIN` still reads (Codex r2 B1).
+    fn over_100(mut self, percent: bool) -> Self {
         if percent {
-            self.exponent = self.exponent.checked_sub(2)?;
+            self.exponent -= 2;
         }
-        Some(self)
+        self
     }
 
     /// As `mantissa × 10^exponent` in `i128` and `i32`; `None` beyond [`MAX_DIGITS`]
@@ -497,8 +518,9 @@ impl Decimal {
         }
         // Same sign, both non-zero: the place of the leading digit, then the digits from it
         // (no trailing zeros, so a longer run that starts with the shorter one is larger).
-        // `len` is at most a JSON number's length, so `i128` holds the sum.
-        let lead = |d: &Self| i128::from(d.exponent) + d.digits.len() as i128;
+        // The exponent is within `i64` (less 2) and `len` at most a JSON number's length, so
+        // `i128` holds the sum.
+        let lead = |d: &Self| d.exponent + d.digits.len() as i128;
         let magnitude = lead(self)
             .cmp(&lead(other))
             .then_with(|| self.digits.cmp(&other.digits));

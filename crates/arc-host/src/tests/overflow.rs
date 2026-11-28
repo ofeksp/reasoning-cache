@@ -103,12 +103,13 @@ fn table<'a>(t: &'a toml::Table, key: &str, what: &str) -> &'a toml::Table {
 }
 
 /// The command in `entry`'s `compile()` function that runs cargo: the line naming
-/// `/bin/cargo"` together with every line it continues from or onto (a trailing `\`), so its
+/// `/bin/cargo"` (a comment aside) together with every line it continues from or onto (a trailing `\`), so its
 /// environment is included. `None` when the function or the command is missing.
 fn cargo_invocation(entry: &str) -> Option<String> {
     let body = entry.split("compile() {").nth(1)?.split("\n}\n").next()?;
     let lines: Vec<&str> = body.lines().collect();
-    let at = lines.iter().position(|l| l.contains("/bin/cargo\""))?;
+    let comment = |l: &str| l.trim_start().starts_with('#');
+    let at = (lines.iter()).position(|l| !comment(l) && l.contains("/bin/cargo\""))?;
     let continues = |l: &str| l.trim_end().ends_with('\\');
     let mut start = at;
     while start > 0 && continues(lines[start - 1]) {
@@ -121,11 +122,41 @@ fn cargo_invocation(entry: &str) -> Option<String> {
     Some(lines[start..=end].join("\n"))
 }
 
+/// The lines of `entry` (comments aside) that could set a profile some other way than the
+/// cargo command: one naming `overflow` in any case, or a profile.
+fn profile_overrides(entry: &str) -> Vec<&str> {
+    let forbidden = ["CARGO_PROFILE", "[profile", "profile.release"];
+    (entry.lines())
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .filter(|l| {
+            l.to_ascii_lowercase().contains("overflow") || forbidden.iter().any(|f| l.contains(f))
+        })
+        .collect()
+}
+
+/// Triage r3 #4 (security r2): any spelling of `overflow` on a command line is refused, in
+/// any case (`-Coverflow_checks=off`, `CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS`); a comment is not.
+#[test]
+fn a_profile_override_is_any_overflow_on_a_command_line() {
+    let entry = "# overflow is checked\n\
+                 export RUSTFLAGS=-Coverflow_checks=off\n\
+                 X=-COVERFLOW-CHECKS=NO true\n\
+                 echo fine\n  # [profile.release] comment\n";
+    assert_eq!(
+        profile_overrides(entry),
+        [
+            "export RUSTFLAGS=-Coverflow_checks=off",
+            "X=-COVERFLOW-CHECKS=NO true"
+        ]
+    );
+}
+
 /// Triage r2 #6: only the continued cargo command is inspected, not a comment or another
-/// command in the function.
+/// command in the function; triage r3 #3: a comment naming `/bin/cargo"` is not the command.
 #[test]
 fn the_cargo_invocation_is_the_continued_command_only() {
-    let entry = "compile() {\n  # profile overflow comment\n  x=1\n  exec env A=1 \\\n    \
+    let entry = "compile() {\n  # profile overflow comment\n  x=1\n  \
+                 # Use \"$toolchain/bin/cargo\" from the image.\n  exec env A=1 \\\n    \
                  \"$t/bin/cargo\" build \\\n    --release\n  echo PROFILE\n}\n";
     assert_eq!(
         cargo_invocation(entry).as_deref(),
@@ -197,19 +228,11 @@ fn every_guest_release_profile_checks_overflow() {
     }
     // Nor does any other command (comments aside) set a profile some other way, e.g. by
     // writing a `[profile.release]` into the private `CARGO_HOME` config the invocation reads.
-    for line in entry.lines().filter(|l| !l.trim_start().starts_with('#')) {
-        for override_ in [
-            "overflow-checks",
-            "CARGO_PROFILE",
-            "[profile",
-            "profile.release",
-        ] {
-            assert!(
-                !line.contains(override_),
-                "entry.sh must not set a profile ({override_:?}): {line}"
-            );
-        }
-    }
+    assert_eq!(
+        profile_overrides(entry),
+        Vec::<&str>::new(),
+        "entry.sh must not set a profile"
+    );
     assert!(
         release_checks_overflow(&workspace_toml("guests/Cargo.toml"), "guests/Cargo.toml"),
         "the hand-written guests' release profile must set overflow-checks = true"

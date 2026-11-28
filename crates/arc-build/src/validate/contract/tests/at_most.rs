@@ -209,3 +209,33 @@ fn an_operand_that_cannot_be_read_exactly_breaks_the_condition() {
         assert!(!decide(relation, None, None), "{relation:?}: both unread");
     }
 }
+
+/// Triage r3 #2 (tests r2-m1): malformed text is refused, never read as zero: an empty or
+/// digit-free mantissa, an empty side of the `.`, or a leading zero JSON does not write.
+#[test]
+fn from_text_refuses_a_mantissa_with_no_digit() {
+    for text in [
+        "", "-", ".", "e5", "-.e3", "-e1", ".5", "1.", "1.e2", "00", "01", "-01.5",
+    ] {
+        assert_eq!(Decimal::from_text(text), None, "{text:?}");
+    }
+    for (text, zero) in [("0", true), ("-0", true), ("0.0", true), ("0.5", false)] {
+        let d = Decimal::from_text(text);
+        assert!(d.is_some(), "{text:?}");
+        assert_eq!(d == Some(Decimal::zero()), zero, "{text:?}");
+    }
+}
+
+/// Triage r3 #1 (Codex r2 B1): two equal percents at exponent `i64::MIN` (readable only with
+/// `arbitrary_precision`, so through the text parser) compare equal: the percent shift is
+/// carried in the wide exponent, not refused for leaving `i64`.
+#[test]
+fn at_most_accepts_equal_min_exponent_percents() {
+    let read = |text: &str| Decimal::from_text(text).map(|d| Operand::new(d.over_100(true)));
+    let a = read("1e-9223372036854775808");
+    assert!(a.is_some());
+    assert!(decide(Relation::AtMost, a.clone(), a.clone()));
+    let bigger = read("2e-9223372036854775808");
+    assert!(decide(Relation::AtMost, a.clone(), bigger.clone()));
+    assert!(!decide(Relation::AtMost, bigger, a));
+}
