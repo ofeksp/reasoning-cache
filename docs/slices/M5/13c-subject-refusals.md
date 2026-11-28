@@ -148,7 +148,8 @@ and the serve's output unspecified; the choices go into **D72 (c)**.
   question's own wording, (ii) every quantity
   and action stays with the same person or role (13b's role guard, unchanged), (iii) a pronoun
   that could refer to more than one person, or a question whose answer may contain a name or a
-  pronoun, keeps any change a difference. **The sweep's 16 near misses:** 15 keep every name,
+  pronoun, keeps any change a difference, (iv) the word does not enter the computation (its
+  length or spelling). **The sweep's 16 near misses:** 15 keep every name,
   pronoun and number and ask a different unknown (sweep 2's `06-near-miss.txt` of each seed;
   e.g. nurse-shifts "How many hours does she work in total?"), so C3 never applies and check 2
   refuses them as today. **book-payment 06** ("Ben has 45 dollars. He pays Ana 7 dollars ...")
