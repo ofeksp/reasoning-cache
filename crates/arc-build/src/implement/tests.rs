@@ -1112,6 +1112,32 @@ async fn narration_problems_block_dispatch() {
     );
 }
 
+/// M5/14 P3: a candidate that rounds (and otherwise builds and narrates) is not run and not
+/// sent to J; B's next request carries the `precision` entry, and the try counts against the
+/// try budget.
+#[tokio::test]
+async fn rounding_candidate_is_not_run_nor_judged() {
+    let rounding = patched(
+        ADD_RS,
+        "let sum = first + second;",
+        "let sum = ((first + second) * 100.0).round() / 100.0;\n    \
+         if sum >= 0.0 {\n        narrate(\"dispatched\")?;\n        \
+         return Err(\"DISPATCHED-SENTINEL\".to_owned());\n    }",
+    );
+    let reply = helper_reply(&rounding, &json!(3), &json!(4));
+    let o = run("add", &[&reply, &add_reply()], &[PASS], cfg(2, 0), &env()).await;
+    let c = o.result.unwrap();
+    assert_eq!(c.iterations, 2);
+    assert_eq!(o.j.len(), 1, "only the second candidate is judged");
+    let next = feedback_of(&o.b[1]);
+    assert_eq!(next.len(), 1, "{next:?}");
+    assert_eq!(next[0].0, "precision", "{next:?}");
+    assert!(next[0].1.contains("(a) rounds"), "{next:?}");
+    // One try only: the rounding candidate exhausts the budget, and nothing ran.
+    let (r, _) = implement("add", &[&reply], cfg(1, 0), &env()).await;
+    assert_eq!(stages(&exhausted(r, 1)), [Stage::Precision]);
+}
+
 async fn modal_feedback(mode: &str, env: &Env) -> Vec<Feedback> {
     let (r, reqs) = implement("add", &[&modal(mode)], cfg(1, 0), env).await;
     assert_eq!(reqs.len(), 1);

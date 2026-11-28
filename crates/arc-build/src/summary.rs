@@ -32,6 +32,8 @@ pub enum TryOutcome {
     Component,
     /// … the narration check's (D38; listed first, D39 c).
     Narration,
+    /// … the precision check's (D73; after narration).
+    Precision,
     /// … the dispatch's.
     Run,
     /// … what the run wrote.
@@ -53,6 +55,7 @@ impl TryOutcome {
             Self::Build => "build",
             Self::Component => "component",
             Self::Narration => "narration",
+            Self::Precision => "precision",
             Self::Run => "run",
             Self::Outputs => "outputs",
             Self::Judge => "judge",
@@ -68,6 +71,7 @@ impl TryOutcome {
             Stage::Build => Self::Build,
             Stage::Component => Self::Component,
             Stage::Narration => Self::Narration,
+            Stage::Precision => Self::Precision,
             Stage::Run => Self::Run,
             Stage::Outputs => Self::Outputs,
             Stage::Judge => Self::Judge,

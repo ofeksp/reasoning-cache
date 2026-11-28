@@ -437,3 +437,58 @@ fn stated_import_rules_match_the_check() {
         assert!(!passes(&bare, 2), "{bare}");
     }
 }
+
+/// Prompt text, whitespace runs folded to one space (the constants wrap lines).
+fn folded(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The precision rule both Phase 4 and Phase 5 state (M5/14 P1, P2; D73).
+const PRECISION_RULE: [&str; 2] = [
+    "No function rounds or truncates an intermediate value",
+    "only the root may round, only its final answer, and only when the question asks for a \
+     precision (decimal places, nearest unit) or the answer must be a whole number",
+];
+
+/// M5/14 P1 (D73): Phase 4 states the precision rule.
+#[test]
+fn p1_planning_states_the_precision_rule() {
+    let text = folded(&structured_system(PLANNING));
+    for needle in PRECISION_RULE {
+        assert!(text.contains(needle), "{needle:?} not in: {text}");
+    }
+}
+
+/// M5/14 P2 (D73): Phase 5 states the same rule, full precision (no rounding to S's display),
+/// and the static precision check up front: what it refuses and that a refused file is not run.
+#[test]
+fn p2_implement_states_the_precision_rule_and_check() {
+    let text = folded(&implement_system(2));
+    for needle in PRECISION_RULE.into_iter().chain([
+        "Compute at full precision: never round to cents or to a number of decimals to match how \
+         S displayed a value",
+        "Precision rule (checked before the function runs; a file that fails it is not run)",
+        "`round` or `round_ties_even`",
+        "`floor`, `ceil` or `trunc` of an expression that multiplies or divides by a power of ten",
+        "a format precision such as `{:.2}` whose text is parsed back to a number",
+        "stage \"precision\"",
+    ]) {
+        assert!(text.contains(needle), "{needle:?} not in: {text}");
+    }
+}
+
+/// M5/14 P5 (D73): J's one-way agreement rule for an output more precise than S's shown value.
+#[test]
+fn p5_judge_states_the_precision_agreement_rule() {
+    let text = folded(&judge_system());
+    for needle in [
+        "S's value has a nonzero digit after the decimal point",
+        "the output has more decimal places than S's value",
+        "rounding the output to S's decimal places (half up or half to even) gives S's value \
+         numerically",
+        "Any other difference is a disagreement",
+        "fewer decimal places than S's value never agrees by this rule",
+    ] {
+        assert!(text.contains(needle), "{needle:?} not in: {text}");
+    }
+}

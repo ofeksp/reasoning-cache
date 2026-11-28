@@ -1,0 +1,364 @@
+// `BuilderConfig` is `#[non_exhaustive]`; tests set fields on defaults.
+#![allow(clippy::field_reassign_with_default)]
+
+use super::*;
+use crate::artifacts::Shape;
+
+/// The rules found in `src`, by line (host faults fail the test).
+fn found(src: &str) -> Vec<(usize, Rule)> {
+    sites(src, &BuilderConfig::default())
+        .unwrap()
+        .into_iter()
+        .map(|s| (s.line, s.rule))
+        .collect()
+}
+
+/// `body` as the body of a helper function `h`, after a narrating `run` (so `h` is unreached).
+fn in_helper(body: &str) -> String {
+    format!(
+        "use arc_guest::narrate;\npub fn run() -> Result<(), String> {{ narrate(\"n\")?; Ok(()) }}\n\
+         fn h(x: f64, n: f64, size: f64) -> f64 {{\n{body}\n}}\n"
+    )
+}
+
+/// The rules found in `body` placed in a helper (its first line is line 4).
+#[track_caller]
+fn rules(body: &str) -> Vec<Rule> {
+    found(&in_helper(body))
+        .into_iter()
+        .map(|(_, r)| r)
+        .collect()
+}
+
+#[track_caller]
+fn flagged(body: &str, rule: Rule) {
+    assert_eq!(rules(body), [rule], "{body}");
+}
+
+#[track_caller]
+fn clean(body: &str) {
+    assert_eq!(rules(body), [], "{body}");
+}
+
+/// The showcase recording's revenue helper (M5/13b, `arc show` of the live store, function 1).
+const SHOWCASE_REVENUE: &str = r#"use arc_guest::{load, narrate, store, Value};
+use serde_json::json;
+
+fn to_number(v: &Value, what: &str) -> Result<f64, String> {
+    match v {
+        Value::Number(n) => n.as_f64().ok_or(format!("{what} is not a finite number")),
+        Value::String(s) => s
+            .trim()
+            .trim_start_matches('$')
+            .replace(',', "")
+            .parse::<f64>()
+            .map_err(|e| format!("cannot parse {what} from {s:?}: {e}")),
+        _ => Err(format!("{what} has unexpected value {v}")),
+    }
+}
+
+pub fn run() -> Result<(), String> {
+    let qty_v = load("quantity sold per day")?
+        .ok_or("no input matches \"quantity sold per day\"")?
+        .value;
+    let price_v = load("price per unit in dollars")?
+        .ok_or("no input matches \"price per unit in dollars\"")?
+        .value;
+    let qty = to_number(&qty_v, "quantity sold per day")?;
+    let price = to_number(&price_v, "price per unit in dollars")?;
+    narrate(&format!("Quantity sold per day: {qty}; price per unit: ${price}"))?;
+    let revenue = qty * price;
+    let rounded = (revenue * 100.0).round() / 100.0;
+    let out = if rounded.fract() == 0.0 && rounded.abs() < 9.0e15 {
+        json!(rounded as i64)
+    } else {
+        json!(rounded)
+    };
+    narrate(&format!("Daily revenue = {qty} × ${price} = ${out}"))?;
+    store("daily revenue for the product in dollars", &out)?;
+    narrate(&format!("Stored daily revenue for the product: ${out}"))?;
+    Ok(())
+}
+"#;
+
+#[test]
+fn a_round_is_flagged_with_its_line() {
+    let src = in_helper("    let y = x * 3.0;\n    y.round()");
+    assert_eq!(found(&src), [(5, Rule::Round)]);
+    let p = check(&src, &BuilderConfig::default()).unwrap();
+    assert_eq!(p.len(), 1, "{p:?}");
+    assert!(p[0].starts_with("line 5: (a) "), "{p:?}");
+    assert!(p[0].contains("\"y.round()\""), "{p:?}");
+}
+
+#[test]
+fn a_every_form_of_round_is_flagged() {
+    for body in [
+        "x.round()",
+        "x.round_ties_even()",
+        "f64::round(x)",
+        "core::primitive::f64::round_ties_even(x)",
+        "<f64>::round(x)",
+        "round(x)",
+        "[x].iter().copied().map(f64::round).sum()",
+        "{ let f = f64::round; f(x) }",
+    ] {
+        flagged(body, Rule::Round);
+    }
+}
+
+#[test]
+fn b_a_scaled_cut_is_flagged() {
+    for body in [
+        "(x * 100.0).floor() / 100.0",
+        "(x * 100.0 + 0.5).floor() / 100.0",
+        "(x / 0.01).trunc()",
+        "(1000 as f64 * x).ceil()",
+        "(x * 1e2).floor()",
+        "(x * 10f64.powi(2)).floor()",
+        "(x * 10.0_f64.powf(n)).trunc()",
+        "(x * f64::powi(10.0, 3)).floor()",
+        "f64::floor(x * 100.0)",
+        "x.mul_add(1.0, 0.0).max((x * 100.0).abs()).floor()",
+        "{ let mut y = x; y *= 1_000.0; y }.trunc()",
+    ] {
+        flagged(body, Rule::ScaledCut);
+    }
+}
+
+#[test]
+fn c_rounding_through_text_is_flagged() {
+    for body in [
+        "format!(\"{:.2}\", x).parse::<f64>().unwrap_or(0.0)",
+        "format!(\"{x:.3}\").trim().parse().unwrap_or(0.0)",
+        "format!(\"{:.*}\", 2, x).parse().unwrap_or(0.0)",
+        "(format!(\"v={{}} {:>8.2}\", x)).parse().unwrap_or(0.0)",
+    ] {
+        flagged(body, Rule::TextRound);
+    }
+}
+
+#[test]
+fn showcase_revenue_helper_is_flagged() {
+    assert_eq!(found(SHOWCASE_REVENUE), [(28, Rule::Round)]);
+}
+
+#[test]
+fn ten_decimal_rounding_is_flagged() {
+    flagged("let v = (x * 1e10).trunc() / 1e10; v", Rule::ScaledCut);
+    assert_eq!(
+        rules("(x * 1e10).round() / 1e10"),
+        [Rule::Round],
+        "(a) and not also (b): `round` is not a cut"
+    );
+}
+
+#[test]
+fn the_whole_file_is_checked() {
+    let cases = [
+        "struct S;\nimpl S { fn m(x: f64) -> f64 { x.round() } }\n",
+        "fn outer() { fn inner(x: f64) -> f64 { x.round() } }\n",
+        "fn unreached(x: f64) -> f64 { x.round() }\n",
+        "fn c() -> f64 { let f = |x: f64| x.round(); f(1.5) }\n",
+        "const C: fn(f64) -> f64 = f64::round;\n",
+        "fn j(x: f64) -> serde_json::Value { serde_json::json!({\"v\": x.round(), \"w\": 1}) }\n",
+        "fn j(x: f64) -> serde_json::Value { json!([1, (x * 100.0).round()]) }\n",
+        "fn v(x: f64) -> Vec<f64> { vec![x.round(); 3] }\n",
+        "fn n(x: f64) { let _ = narrate(&format!(\"{}\", x.round())); }\n",
+        "fn d(x: f64) -> String { format!(\"{v}\", v = x.round()) }\n",
+    ];
+    for case in cases {
+        let src = format!("pub fn run() -> Result<(), String> {{ Ok(()) }}\n{case}");
+        let last = 1 + case.lines().count();
+        assert_eq!(found(&src), [(last, Rule::Round)], "{src}");
+    }
+}
+
+/// A `json!` object's values are parsed one by one (split at the lone `:`), so (c), which the
+/// token scan does not see, is found there too; a `::` path is not split.
+#[test]
+fn json_object_values_are_parsed() {
+    let src = "fn j(x: f64) -> serde_json::Value {\n    json!({\"v\": format!(\"{:.2}\", x)\
+               .parse::<f64>().unwrap_or(0.0), \"w\": f64::round(x)})\n}\n";
+    assert_eq!(
+        found(src),
+        [(2, Rule::TextRound), (2, Rule::Round)],
+        "{src}"
+    );
+}
+
+#[test]
+fn macro_tokens_that_do_not_parse_are_scanned() {
+    let src = "fn m(x: f64) { vec![@ x.round() => ]; vec![@ (x * 100.0).floor() => ]; \
+               vec![@ f64::round => ]; vec![@ round (x) =>]; }";
+    let rules: Vec<Rule> = found(src).into_iter().map(|(_, r)| r).collect();
+    assert_eq!(
+        rules,
+        [Rule::Round, Rule::ScaledCut, Rule::Round, Rule::Round],
+        "{src}"
+    );
+    // Raw tokens: a variable named `round`, or a cut of an unscaled value, is not flagged.
+    for clean in [
+        "fn m(round: f64) { vec![@ round + 1.0 =>]; }",
+        "fn m(x: f64) { vec![@ (x * 2.0).floor() =>]; }",
+        "fn m(x: f64) { vec![@ (x * 1.0).floor() =>]; }",
+    ] {
+        assert_eq!(found(clean), [], "{clean}");
+    }
+}
+
+#[test]
+fn meaningful_cuts_casts_and_displayed_precision_pass() {
+    for body in [
+        "(n / size).floor()",
+        "(n / size).ceil()",
+        "x.ceil()",
+        "x.floor() + x.trunc()",
+        "(x * 2.0).floor()",
+        "(x * 1.0).floor()",
+        "(x * 7.0 / 365.0).floor()",
+        "(x * 1010.0).floor()",
+        "(x + 100.0).floor()",
+        "x * 100.0",
+        "(x as i64) as f64",
+        "{ let _ = narrate(&format!(\"{:.2}\", x)); x }",
+        "format!(\"{x}\").parse().unwrap_or(0.0)",
+        "format!(\"{{:.2}}{x}\").parse().unwrap_or(0.0)",
+        "{ let round = 3.0; round + x }",
+        "{ let rounds = x; rounds }",
+        "{ let s = \"x.round()\"; s.len() as f64 }",
+    ] {
+        clean(body);
+    }
+}
+
+#[test]
+fn literal_powers() {
+    let power = |s: &str| literal_power(&syn::parse_str::<Lit>(s).unwrap());
+    for (lit, p) in [
+        ("10", Some(1)),
+        ("10.0", Some(1)),
+        ("100.0", Some(2)),
+        ("1_000", Some(3)),
+        ("1e2", Some(2)),
+        ("1E10", Some(10)),
+        ("1.0e-2", Some(-2)),
+        ("0.01", Some(-2)),
+        ("100f64", Some(2)),
+        ("0x64", Some(2)),
+        ("1", Some(0)),
+        ("1.0", Some(0)),
+        ("0.0", None),
+        ("2.0", None),
+        ("110.0", None),
+        ("101", None),
+        ("\"100\"", None),
+    ] {
+        assert_eq!(power(lit), p, "{lit}");
+    }
+}
+
+#[test]
+fn precision_phrases() {
+    for yes in [
+        "What is the total, rounded to the nearest cent?",
+        "Round your answer to 2 decimal places.",
+        "Give it to one decimal place",
+        "ROUNDING to whole dollars",
+        "to the nearest whole number",
+        "to 3 significant figures",
+        "to two significant digits",
+        "round trip and then round the answer",
+    ] {
+        assert!(states_precision(yes), "{yes}");
+    }
+    for no in [
+        "How much does a round trip cost?",
+        "the round-trip fare is {{1}} dollars",
+        "a decimal number of apples",
+        "significant savings",
+        "Maya picks {{1}} apples",
+        "groundwork and surrounding fields",
+    ] {
+        assert!(!states_precision(no), "{no}");
+    }
+}
+
+#[test]
+fn root_exemption() {
+    let contract = |kind| Contract {
+        kind,
+        shape: Shape::Scalar,
+        min: None,
+        max: None,
+    };
+    let plain = "How much does she earn in {{1}} days?";
+    assert!(!root_exempt(plain, &contract(Kind::Number)));
+    assert!(!root_exempt(plain, &contract(Kind::Money)));
+    assert!(root_exempt(plain, &contract(Kind::Integer)));
+    let asks = "How much does she earn, rounded to the nearest cent?";
+    assert!(root_exempt(asks, &contract(Kind::Money)));
+}
+
+#[test]
+fn more_than_eight_sites_list_eight_and_a_count() {
+    let rounds = |n: usize| "    let _y = x.round();\n".repeat(n);
+    let body = rounds(11);
+    let src = in_helper(&format!("{body}    x"));
+    let p = check(&src, &BuilderConfig::default()).unwrap();
+    assert_eq!(p.len(), MAX_LISTED_SITES + 1, "{p:?}");
+    for (i, problem) in p.iter().take(MAX_LISTED_SITES).enumerate() {
+        assert!(
+            problem.starts_with(&format!("line {}: ", 4 + i)),
+            "{problem}"
+        );
+    }
+    assert_eq!(p[MAX_LISTED_SITES], "… and 3 more rounding sites");
+    // Exactly eight: no count entry.
+    let body = rounds(8);
+    let p = check(
+        &in_helper(&format!("{body}    x")),
+        &BuilderConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(p.len(), MAX_LISTED_SITES, "{p:?}");
+}
+
+#[test]
+fn site_text_is_cut_and_quoted() {
+    let long = format!("    let y = x.round(); // {}\"<\n    y", "z".repeat(200));
+    let p = check(&in_helper(&long), &BuilderConfig::default()).unwrap();
+    assert_eq!(p.len(), 1, "{p:?}");
+    assert!(p[0].contains("\"let y = x.round(); // zzz"), "{p:?}");
+    assert!(p[0].contains("…;"), "cut: {p:?}");
+    assert!(!p[0].contains(&"z".repeat(100)), "{p:?}");
+}
+
+/// Bounds: a source at the size cap is checked without fault; one byte over (or too deep, or
+/// unparsable) has no precision problems: the narration check reports it.
+#[test]
+fn limits_are_the_narration_checks() {
+    let mut c = BuilderConfig::default();
+    let src = in_helper("x.round()");
+    c.max_narration_source_bytes = 4096;
+    let padded = format!("{src}{}", "/".repeat(4096 - src.len()));
+    assert_eq!(padded.len(), 4096);
+    assert_eq!(sites(&padded, &c).unwrap().len(), 1);
+    let over = format!("{padded}/");
+    assert_eq!(sites(&over, &c).unwrap(), []);
+    c.max_narration_source_depth = 2;
+    assert_eq!(sites(&in_helper("((x)).round()"), &c).unwrap(), []);
+    assert_eq!(found("fn f( { x.round() }"), []);
+}
+
+/// Bounds: a large file of macro tokens at the default cap is checked in reasonable time.
+#[test]
+fn a_large_macro_heavy_source_is_checked() {
+    let line = "    let _ = vec![@ (x * 2.0).floor(), json!({\"a\": [x, x]}) => ];\n";
+    let body = line.repeat(BuilderConfig::default().max_narration_source_bytes / line.len() - 2);
+    let src = in_helper(&format!("{body}x.round()"));
+    assert!(src.len() <= BuilderConfig::default().max_narration_source_bytes);
+    let start = std::time::Instant::now();
+    assert_eq!(found(&src).len(), 1);
+    assert!(start.elapsed() < std::time::Duration::from_secs(20));
+}

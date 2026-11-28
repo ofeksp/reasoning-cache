@@ -124,7 +124,10 @@ the values it stores) and \"calls\" (array of strings: ids of the functions it c
 functions it calls, ending with the root.
 - \"root\" (string): the id of the entry function; no function calls it, and every function \
 is reachable from it. The root stores exactly one output, the final answer: its \"outputs\" \
-lists that one value and nothing else.";
+lists that one value and nothing else.
+Precision: No function rounds or truncates an intermediate value; only the root may round, only \
+its final answer, and only when the question asks for a precision (decimal places, nearest unit) \
+or the answer must be a whole number. Plan no rounding step for any other function.";
 
 /// Phase 5 task: B writes, or reuses, one planned function as one Rust file (§2.2.1 Phase 5,
 /// D39, D41; the contract is `docs/caches/README.md`). M5/13 B5 (D72 b): the root stores its
@@ -153,6 +156,11 @@ writeln, matches, assert family, panic, unreachable, json, concat, stringify. No
 extern, no macro definitions, no inner attributes, no include or env macros. There is no \
 filesystem, network, environment, clock or randomness.
 - Emit integral results as JSON integers.
+- Precision: No function rounds or truncates an intermediate value; only the root may round, \
+only its final answer, and only when the question asks for a precision (decimal places, nearest \
+unit) or the answer must be a whole number. Compute at full precision: never round to cents or \
+to a number of decimals to match how S displayed a value; the judge accepts a more precise value \
+that rounds to the value S showed.
 - When \"function\" has \"root\": true, the data also holds \"answer_contract\", the kind, shape \
 and bounds of the final answer. The root stores the answer as a JSON value of that contract: \
 \"shape\" is the outer JSON structure (\"scalar\" one value, \"list\" an array, \"table\" an \
@@ -211,13 +219,28 @@ when sites >= 1 + decision_points / {n}, the division rounded down: for example,
     )
 }
 
+/// The precision rule `precision::check` enforces (§2.2.1 Phase 5, D73, M5/14 P2), stated for B
+/// up front: what it refuses, the root's exemption (`precision::root_exempt`) and the feedback
+/// stage.
+pub const PRECISION_RULE: &str = "\
+Precision rule (checked before the function runs; a file that fails it is not run): anywhere in \
+the file (every function, method, closure and macro argument, called or not) there is no `round` \
+or `round_ties_even` (called, or named as in `.map(f64::round)`), no `floor`, `ceil` or `trunc` \
+of an expression that multiplies or divides by a power of ten (such as `(x * 100.0).floor()`), \
+and no rounding through text: a format precision such as `{:.2}` whose text is parsed back to a \
+number. Only the root is exempt, and only when the problem template asks for a precision (round, \
+nearest, decimal places, significant figures) or \"answer_contract\" has kind \"integer\". Each \
+offending site is reported with stage \"precision\".";
+
 /// Phase 5's system prompt (§2.2.1 Phase 5, B's implementation step) for a build whose
-/// narration check uses `branches_per_narration`:
-/// the preamble, the task, the narration rule and the SDK reference. The same bytes for every
-/// function and try of a build (D70 c), so its cache breakpoint is read back.
+/// narration check uses `branches_per_narration`: the preamble, the task, the narration rule,
+/// the precision rule and the SDK reference. The same bytes for every function and try of a
+/// build (D70 c), so its cache breakpoint is read back.
 pub fn implement_system(branches_per_narration: usize) -> String {
     let rule = narration_rule(branches_per_narration);
-    system(&format!("{IMPLEMENT}\n{rule}\n\n{ARC_GUEST_REFERENCE}"))
+    system(&format!(
+        "{IMPLEMENT}\n{rule}\n{PRECISION_RULE}\n\n{ARC_GUEST_REFERENCE}"
+    ))
 }
 
 /// The judge J's system prompt (§2.2.1 Phase 5, D38). No preamble shared with B: J is not
@@ -239,6 +262,12 @@ Judge the run:
 1. Find the part of the transcript that matches the function's description. Do the outputs \
 agree with the values S reached there?
 2. When an expected answer is given, do the outputs agree with it?
+Numbers agree when they are numerically equal, with one exception in one direction only: an \
+output agrees with a value S wrote when S's value has a nonzero digit after the decimal point (it \
+shows a precision, like $6.14; not 565 or 565.0), the output has more decimal places than S's \
+value, and rounding the output to S's decimal places (half up or half to even) gives S's value \
+numerically (6.1425 agrees with $6.14). Any other difference is a disagreement; an output with \
+fewer decimal places than S's value never agrees by this rule.
 3. Is the narration faithful to the computation: does it describe the steps the function \
 actually took, with the values it actually used and produced?
 Pass only if all hold.
