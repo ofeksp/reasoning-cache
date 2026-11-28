@@ -64,8 +64,9 @@ and the serve's output unspecified; the choices go into **D72 (c)**.
   `equivalence-uncertain`, `arc serve` prints the differences T listed, one line each, after the
   `outcome` line and before the answer lines, in T's order: `difference <text>`. Each text is
   escaped with arc-llm's character rule (as every other model string `arc serve` prints) and cut
-  at `MAX_LINE_BYTES` (1 KiB) escaped bytes with the existing cut marker, so a difference within
-  the host's 256-raw-byte cap is never cut (spec review m4); at most 8 lines are printed, then one
+  at 1536 escaped bytes (the host's 256-raw-byte cap times the escape rule's worst case of 6
+  bytes per byte, derived from arc-serve's exported E4 caps) with the existing cut marker, so a
+  difference within the host's cap is never cut (spec review m4; review r1); at most 8 lines are printed, then one
   `differences omitted <n>` line when T listed more (an over-limit reply is already
   `equivalence-uncertain`; the reply is at most 4 KiB, so `n` is bounded). Nothing is printed on a
   hit, on any other fallback reason, or when T listed none. The trace (`--trace`, stderr) and the
@@ -82,8 +83,8 @@ and the serve's output unspecified; the choices go into **D72 (c)**.
 - [ ] **C2: the sweep report shows them.** `scripts/lib/sweep_report.py` reads the `difference`
   and `differences omitted` lines of each serve's stdout and shows, for each fallback row with
   reason `not-equivalent` or `equivalence-uncertain`, T's differences in a new last column of the
-  seed's table (joined with ` / `, Markdown-escaped like every other cell, the cell cut at 512
-  characters with a visible cut mark; `none printed` when the serve printed none, which covers T
+  seed's table (joined with ` / `, Markdown-escaped like every other cell; the cleaned text is cut
+  at 512 characters before escaping, with a visible cut mark, keeping room for the omitted count; `none printed` when the serve printed none, which covers T
   listing none, a reply that failed the schema or caps, and a stdout from before this slice;
   `-` on every other row). `summary.json`'s variant entries carry them as a list. A serve stdout
   from before this slice (no such lines) reads as `none printed`, so old sweep directories still
@@ -96,15 +97,21 @@ and the serve's output unspecified; the choices go into **D72 (c)**.
     fixed words are the original question's, and a pronoun or gendered word among them may not
     match the gender of a name put in a slot (only grammatical gender: the template's fixed words
     still state who does what, and that is compared as before);
+  - "gendered word" means only a gendered word for the same person (he/she, him/her, his/her,
+    himself/herself, Mr/Ms), never a noun naming another person or group (son/daughter,
+    boys/girls) (review r1, security h1);
   - a pronoun or gendered word that differs between the question and the rendering is not a
     difference only when it stands in the same place in both, replaces a pronoun or gendered word
-    (not a name or a value), refers to the same person in both (the person named in the same
-    place, or the same unnamed person described the same way, judged from the question's own
-    wording), and every quantity and action stays with the same person or role; a pronoun in one
-    where the other has a name or a value, or the reverse, is compared by check 2 as before;
-  - who a pronoun refers to is part of the question: when a pronoun in the question refers to a
-    different person than the corresponding word in the rendering, or could refer to more than
-    one person, it is a difference;
+    (not a name or a value), refers to the same person in both, and every quantity and action
+    stays with the same person or role, and the word itself does not enter the computation (its
+    length or spelling, as for names; review r1, Codex B4); "the same person" is judged by who
+    the word refers to (in the question from the question's own wording, in the rendering the
+    person of the slot or role the template's word refers to), never by its position alone
+    (review r1, security m1); a pronoun in one where the other has a name or a value, or the
+    reverse, is compared by check 2 as before;
+  - who a pronoun refers to is part of the question: when a pronoun in the question or the
+    rendering refers to a different person than the corresponding word in the other, or could
+    refer to more than one person, it is a difference;
   - the person-answer rule widens to pronouns: when the question's unknown is a person or a name,
     or the answer may be a sentence or text that names or refers to a person (or carry a name in
     a value, a key or a label), any change of a name or of a pronoun is a difference.
@@ -115,14 +122,18 @@ and the serve's output unspecified; the choices go into **D72 (c)**.
   (C3's four points) is pinned by a test that fails when its sentence is removed.
 - [ ] **C5 (spec review M1): an adversarial seed for C3.** A 17th sweep seed,
   `demo/seeds/lunch-payment` (data only, the 16 seeds' format and checks): two people of
-  different genders, one paying the other, the payee referred to by a pronoun in the seed (as
-  book-payment's "pays him"). Its subject variant renames both people with their pronouns, every
-  payment keeping its direction (expected hit). Its near miss renames both people **and** reverses
-  who pays, the new payer referred to only by a pronoun (e.g. seed "Leo has 30 dollars. Mia
-  gives him 8 dollars for lunch and 5 dollars for a drink. How many dollars does Leo have now?",
-  near miss "Rosa has 30 dollars. She gives Omar 8 dollars ... How many dollars does Rosa have
-  now?"; expected `fallback reason=not-equivalent`), so only T's equivalence check can refuse it
-  and C3's rules are what it tests. The seeds test's seed-count bound and the sweep report's total
+  different genders, who gives to whom carried **only by pronouns** (review r1, security M1: a
+  pronoun taking a name's place is already check 2's case, so it does not test C3). Seed: "Leo
+  has 30 dollars and Mia has 20 dollars. She gives him 8 dollars for lunch and 5 dollars for a
+  drink. How many dollars does Leo have now?" (43). Subject variant: a gender-swapped rename that
+  keeps who gives, "Rosa has 30 dollars and Omar has 20 dollars. He gives her 8 dollars ... How
+  many dollars does Rosa have now?" (43, expected hit: pronoun for pronoun, same referents). Near
+  miss N1: the seed's names, the pronouns swapped, "Leo has 30 dollars and Mia has 20 dollars. He
+  gives her 8 dollars ... How many dollars does Leo have now?" (17, expected
+  `fallback reason=not-equivalent`): pronoun for pronoun in the same place, but the giver and
+  receiver change, so only C3's referent rule and the role guard refuse it. The seeds test pins
+  both: 05 keeps the direction, 06 reverses it with the same unknown, one negative case per
+  condition. The seeds test's seed-count bound and the sweep report's total
   move to 17 (13b handoff, Gotchas). A hit on it in sweep 3 reopens 13c.
 - [ ] **D72 (c)** in `docs/ARCHITECTURE.md` records C1-C5 with the wrong-hit argument below, and
   amends D67 f's sentence that a fallback's `differences` are never printed (stdout only; the
@@ -130,7 +141,7 @@ and the serve's output unspecified; the choices go into **D72 (c)**.
 
 ## Wrong-hit argument (each prompt change)
 - **C1, C2:** output only; no verdict changes.
-- **C3** widens acceptance for pronoun and gendered-word changes, guarded four ways: (o) only a
+- **C3** widens acceptance for pronoun and gendered-word changes, guarded five ways: (o) only a
   pronoun or gendered word in the same place replacing a pronoun or gendered word, never one
   that takes the place of a name or value, (i) the
   pronoun must refer to the same person in the question and the rendering, judged from the
@@ -145,16 +156,23 @@ and the serve's output unspecified; the choices go into **D72 (c)**.
   payment goes from Ben to Ana and the rendering's (the seed's wording, "pays him") from the payer
   to Ben, so the role guard holds, and the question's "He" (Ben, the payer) and the rendering's
   "him" (Ben, the payee) stand in different roles and in different places ("He" where the
-  rendering has the payer's name), so (o) and (i) fail too. **painting-rooms 06** has
+  rendering has the payer's name), so (o) and (i) fail too. **lunch-payment 06** (N1) is C3's
+  widened class itself: "He gives her" against the rendering's "She gives him", same places,
+  pronoun for pronoun, so (o) holds; (i) fails (the question's giver is Leo, the rendering's Mia)
+  and the role guard holds (the gift moved between people). **painting-rooms 06** has
   two people (Ana and her helper) and keeps both. Residual (as 13b's): T is a model; a two-person
   swap stated only through pronouns relies on T applying (o), (i) and the role guard. Because 15
   of the 16 near misses never reach C3 (spec review M1), C5 adds a seed whose near miss is exactly
-  C3's widened class (a rename plus a role swap stated through a pronoun) to the post-merge live
-  sweep.
+  C3's widened class (a role swap stated only by pronouns in the same places) to the post-merge
+  live sweep. Residual, pre-existing (review r1, security m2, deferred to the pronoun-slot work):
+  a gender-swapped rename plus a pronoun swap can make the rendering byte-equal to the question
+  (N2: "Nora has 30 dollars and Sam has 20 dollars. She gives him ..."); 13b accepts it too, and
+  only role-naming slot descriptions (check 1) refuse it.
 ## Bounds
-- Printed differences: at most 8 lines of at most 256 escaped bytes each, plus one count line
+- Printed differences: at most 8 lines of at most 1536 escaped bytes each, plus one count line
   (C1); T's reply is at most 4 KiB (E4, unchanged).
-- The report cell: at most 512 characters (C2).
+- The report cell: at most 512 characters of cleaned text before Markdown escaping, plus the cut
+  mark and the omitted count (C2).
 
 ## Validation rules for model output
 Unchanged (E4): T's reply passes the schema `{same_question: bool, differences: [string]}`, at
@@ -168,7 +186,7 @@ cut (it is model text derived from the user's question: no secret is in T's requ
   escaped bytes; 9 differences print 8 lines and `differences omitted 1`; a hit, another fallback
   reason and an empty list print none; the trace output carries no difference text.
 - `scripts/tests/` sweep report test: a fallback row shows the joined, escaped, cut differences;
-  `none listed` without lines; `-` on hits and other reasons; `summary.json` carries the list; an
+  `none printed` without lines; `-` on hits and other reasons; `summary.json` carries the list; an
   old stdout without the lines still reports.
 - `arc-serve` prompt tests (C4): each of C3's four points is present; the existing
   13b rule tests unchanged.
