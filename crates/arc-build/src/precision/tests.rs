@@ -173,6 +173,10 @@ fn b_a_scaled_cut_is_flagged() {
         "(x / f64::powi(10.0, -2)).floor() / 100.0",
         "(x / 10f64.powi(n)).floor()",
         "(x * 10f64.powi(n)).floor()",
+        // Codex r2 M5 (row 4): a cast that can change the exponent's sign makes it unknown.
+        "(x / 10_f64.powi(255_u8 as i8 as i32)).floor()",
+        "(x / 10_f64.powi(-2_i32 as u8 as i32)).floor()",
+        "(x / 10_f64.powi(200 as i8 as i32)).floor()",
     ] {
         flagged(body, Rule::ScaledCut);
     }
@@ -190,6 +194,15 @@ fn b_a_scale_down_is_not_flagged() {
         "(x * 0.01).floor()",
         "{ let mut y = x; y /= 100.0; y }.floor()",
         "{ let mut y = x; y *= 0.1; y }.floor()",
+        // Test review r2 R1-R6 (row 11): the exponent's sign, in the clean direction.
+        "(x * 10f64.powi(-2)).floor()",
+        "(n / 10f64.powi(2)).ceil()",
+        "(x * 10f64.powi((-2))).floor()",
+        "(x * 10f64.powi(-2 as i32)).floor()",
+        "(x * 10f64.powf(-2.0)).floor()",
+        "(x * 10f64.powi(0)).floor()",
+        "(x * 10f64.powf(-2.5 as f64)).floor()",
+        "(x * 10f64.powi(-2i8 as i32)).floor()",
     ] {
         clean(body);
     }
@@ -333,6 +346,10 @@ fn c_rounding_through_text_is_flagged() {
         "format!(concat!(\"{:\", \".2}\"), x).parse::<f64>().unwrap_or(0.0)",
         "format!(concat!(\"{:\", concat!(\".\", 2), \"}\"), x).parse().unwrap_or(0.0)",
         "(&format!(\"{:.2}\", x)).parse().unwrap_or(0.0)",
+        // Test review r2 m3 (row 13): a reborrow through a deref.
+        "(&*format!(\"{:.2}\", x)).parse().unwrap_or(0.0)",
+        // Test review r2 R9: a nested `concat!` as the first argument of a `concat!`.
+        "format!(concat!(concat!(\"{:.2}\"), \"\"), x).parse().unwrap_or(0.0)",
         "format!(\"{:.2}\", x)[..].parse().unwrap_or(0.0)",
         "str::parse::<f64>(&format!(\"{:.2}\", x)).unwrap_or(0.0)",
         "f64::from_str(&format!(\"{:.2}\", x)).unwrap_or(0.0)",
@@ -427,6 +444,10 @@ fn macro_tokens_that_do_not_parse_are_scanned() {
         // Row 6: a one-segment cut call, a negative scale and a `powi` of 10, in raw tokens.
         (
             "fn m(x: f64) { vec![@ floor(x * 100.0) =>]; }",
+            Rule::ScaledCut,
+        ),
+        (
+            "fn m(mut y: f64) { vec![@ { y *= -100.0; y }.floor() =>]; }",
             Rule::ScaledCut,
         ),
         (
@@ -530,25 +551,50 @@ fn precision_phrases() {
         "How much is it, to the cent?",
         "Answer to 2 d.p. please",
         "(d.p.) two",
+        // Round-2 amendment (security r2-m1, tests m4, triage rows 2 and 15): the wider list.
+        "Give it to two places.",
+        "Answer in cents.",
+        "to 2 dp",
+        "to 1dp",
+        "2dp",
+        "to 2 d.p",
+        "give it to 2 d.p",
+        "to the penny",
+        "how many pennies",
+        "to the tenths place",
+        "to the hundredth",
+        "to the nearest thousandths",
+        "to one decimal",
+        "to the closest cent",
+        "correct to two places",
+        "as a whole number",
+        "a decimal number of apples",
+        "Compute d.p when d is {{1}}",
+        "a dp of 3",
+        "she spent ten cents to the store",
+        "a tenth of the cake",
     ] {
         assert!(states_precision(yes), "{yes}");
     }
     for no in [
         "How much does a round trip cost?",
         "the round-trip fare is {{1}} dollars",
-        "a decimal number of apples",
         "significant savings",
         "Maya picks {{1}} apples",
         "groundwork and surrounding fields",
         "How much do 3 round trips cost?",
         "a round-trips fare",
-        "she spent ten cents to the store",
-        "a dp of 3",
         // Codex r2a 2: an algebraic product is not the abbreviation.
         "Compute d * p when d is {{1}} and p is {{2}}",
-        "Compute d.p when d is {{1}}",
         "the d p ratio",
         "and.p.s",
+        // Codex r2 M6 (row 5): a longer dotted abbreviation is a unit, not `d.p.`.
+        "The instrument reads {{1}} d.p.m.",
+        "a reading in d.p.m",
+        "the dpi of the screen",
+        "a whole loaf",
+        "the numbers",
+        "decimally",
     ] {
         assert!(!states_precision(no), "{no}");
     }
@@ -754,4 +800,31 @@ fn the_worst_shapes_spend_the_budget() {
     let chains = in_helper(&chain.repeat((cap - 200) / chain.len()));
     assert!(chains.len() <= cap);
     assert_eq!(unchecked(&chains, &c), Some(Unchecked::OverBudget));
+}
+
+/// Codex r2 M2 (triage row 3): the walks of a cut's operand spend a unit for every node they
+/// visit (items, types, patterns and statements too), so a type inside a cut chain cannot be
+/// walked again and again for free.
+#[test]
+fn cut_budget_counts_type_nodes() {
+    let depth = BuilderConfig::default().max_narration_source_depth;
+    let fields = "f64, ".repeat(32);
+    let src = in_helper(&format!("{{ type T = ({fields}); x }}.floor().ceil()"));
+    assert_eq!(find(&src, depth, WORK_BUDGET), Found::Sites(vec![]));
+    assert_eq!(
+        find(&src, depth, 40),
+        Found::Unchecked(Unchecked::OverBudget)
+    );
+    let pats = "_, ".repeat(32);
+    let src = in_helper(&format!("{{ let ({pats}) = t; x }}.floor().ceil()"));
+    assert_eq!(
+        find(&src, depth, 40),
+        Found::Unchecked(Unchecked::OverBudget)
+    );
+    let items = "fn g() {} ".repeat(32);
+    let src = in_helper(&format!("{{ {items} x }}.floor().ceil()"));
+    assert_eq!(
+        find(&src, depth, 40),
+        Found::Unchecked(Unchecked::OverBudget)
+    );
 }

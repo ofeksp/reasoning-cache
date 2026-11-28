@@ -589,6 +589,7 @@ impl Builder {
             transcript: transcript.to_owned(),
             expected_answer: (target.root).then(|| analysis.isolation.expected_output.clone()),
             states_precision: target.root && precision::states_precision(template),
+            root: target.root,
         };
         judge
             .check_reference(&reference)

@@ -404,6 +404,8 @@ async fn root_validation_tells_j_when_the_question_asks_a_precision() {
             data(j)["reference"]["question_states_precision"],
             json!(true)
         );
+        // Round-2 amendment (Codex r2 B1, row 1): both stages judge the root's run.
+        assert_eq!(data(j)["reference"]["root"], json!(true));
     }
     let o = validate(&[&extracted(10, 0.5)], &[PASS, PASS], cfg(1, 0), &env()).await;
     passed(o.result);

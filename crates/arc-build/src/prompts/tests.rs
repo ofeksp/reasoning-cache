@@ -506,11 +506,19 @@ fn p5_judge_states_the_precision_agreement_rule() {
          from the inputs S used",
         // Round-1 amendment (Codex r1 B1): the host's flag, not J's guess, ends the exception.
         "\"question_states_precision\": true",
-        "the exception does not apply to the function's final answer",
         // Codex r2a 3: the flag covers the phrase rule's wordings only; J still applies the
         // rule to any wording the transcript shows.
         "or the transcript shows that the problem asks for the final answer at a precision \
          (decimal places, nearest unit, any wording)",
+        // Round-2 amendment (Codex r2 B1, triage row 1): the precision clauses are the root's
+        // only, by the host's root flag; a helper keeps the exception.
+        "\"root\": true when the function is the root (its output is the final answer to the \
+         problem) and false for a helper step",
+        "These precision clauses apply only when \"root\" is true",
+        "the exception does not apply to the root's answer: it must equal S's rounded value",
+        "When \"root\" is false the function is a helper: its outputs are intermediate values, \
+         kept at full precision, and the exception applies to them whatever the problem asks of \
+         the final answer",
     ] {
         assert!(text.contains(needle), "{needle:?} not in: {text}");
     }

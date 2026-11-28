@@ -2249,11 +2249,17 @@ async fn root_judge_distinguishes_requested_precision() {
         "{without}"
     );
     assert_eq!(with["expected_answer"], without["expected_answer"]);
+    // Round-2 amendment (Codex r2 B1, row 1): J learns which run is the root's.
+    assert_eq!(
+        (&with["root"], &without["root"]),
+        (&json!(true), &json!(true))
+    );
     let helper = judged("add", add_reply(), true).await;
     assert!(
         helper.get("question_states_precision").is_none(),
         "{helper}"
     );
+    assert_eq!(helper["root"], json!(false), "{helper}");
 }
 
 #[tokio::test]

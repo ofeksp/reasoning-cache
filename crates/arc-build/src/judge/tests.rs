@@ -34,6 +34,7 @@ fn reference() -> Reference {
         transcript: "TRANSCRIPT-SENTINEL 3 + 4 = 7".to_owned(),
         expected_answer: Some("EXPECTED-SENTINEL 7".to_owned()),
         states_precision: false,
+        root: false,
     }
 }
 
@@ -137,6 +138,7 @@ async fn the_precision_flag_is_in_the_reference_only_when_set() {
         let fake = Arc::new(FakeTransport::new());
         script(&fake, &[PASS]);
         let mut r = reference();
+        r.root = true;
         r.states_precision = states_precision;
         judge(&fake, cfg(1, 0)).judge(&run(), &r).await.unwrap();
         crate::test_support::data(&fake.requests()[0])["reference"].clone()
@@ -146,6 +148,33 @@ async fn the_precision_flag_is_in_the_reference_only_when_set() {
     let set = reference_sent(true).await;
     assert_eq!(set["question_states_precision"], json!(true));
     assert_eq!(set["transcript"], unset["transcript"]);
+}
+
+/// Round-2 amendment (Codex r2 B1, triage row 1): J's request always says whether the run is
+/// the root's, and the precision flag reaches J only on a root run, whatever the caller set.
+#[tokio::test]
+async fn the_root_flag_is_always_sent_and_gates_the_precision_flag() {
+    let reference_sent = |root: bool, states_precision: bool| async move {
+        let fake = Arc::new(FakeTransport::new());
+        script(&fake, &[PASS]);
+        let mut r = reference();
+        r.root = root;
+        r.states_precision = states_precision;
+        judge(&fake, cfg(1, 0)).judge(&run(), &r).await.unwrap();
+        crate::test_support::data(&fake.requests()[0])["reference"].clone()
+    };
+    let root = reference_sent(true, true).await;
+    assert_eq!(root["root"], json!(true));
+    assert_eq!(root["question_states_precision"], json!(true));
+    let plain_root = reference_sent(true, false).await;
+    assert_eq!(plain_root["root"], json!(true));
+    assert!(plain_root.get("question_states_precision").is_none());
+    let helper = reference_sent(false, true).await;
+    assert_eq!(helper["root"], json!(false));
+    assert!(
+        helper.get("question_states_precision").is_none(),
+        "{helper}"
+    );
 }
 
 #[tokio::test]
@@ -337,6 +366,7 @@ async fn text_caps_and_the_run_cap_are_as_sent() {
         transcript: MIXED.to_owned(),
         expected_answer: Some(MIXED.to_owned()),
         states_precision: false,
+        root: false,
     };
     assert_eq!(j.judge(&small_run, &at_cap).await.unwrap(), Verdict::Pass);
     let mut over = at_cap.clone();
@@ -537,6 +567,7 @@ async fn oversized_case_makes_no_call() {
         transcript: "x".repeat(16),
         expected_answer: Some("y".repeat(8)),
         states_precision: false,
+        root: false,
     };
     // At every cap: accepted.
     assert_eq!(j.judge(&run(), &ok).await.unwrap(), Verdict::Pass);

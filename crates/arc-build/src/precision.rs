@@ -17,20 +17,24 @@
 //!   contains, anywhere inside it, a scale-up by a power of ten: a multiplication (`*`, `*=`) by
 //!   a power of ten above 1 (`10.0`, `100`, `1e2`, `-100.0`, or a `powi`/`powf`/`pow` of a
 //!   literal 10 by a positive exponent) or a division (`/`, `/=`) by one below 1 (`0.01`,
-//!   `10f64.powi(-2)`; an exponent that is not a literal counts either way). A division by a
-//!   power of ten above 1 (`(n / 10.0).ceil()`, boxes of 10) is a count, not flagged.
+//!   `10f64.powi(-2)`; an exponent that is not a literal, or a literal behind a cast that may
+//!   change its sign, counts either way). A division by a power of ten above 1
+//!   (`(n / 10.0).ceil()`, boxes of 10) is a count, not flagged.
 //! - **(b2)** a remainder or Euclidean step by a power of ten below 1 (`x % 0.01`, `%=`,
 //!   `rem_euclid(0.001)`, `div_euclid(0.01)`): cutting decimals without a cut call.
 //! - **(c)** a parse (`.parse`, `str::parse(..)`, `f64::from_str(..)`, `FromStr::from_str(..)`)
-//!   of a chain (method calls, parentheses, references, indexing) that starts at a `format!`,
-//!   `write!` or `writeln!` whose format string, also one built by `concat!` from literals, has
-//!   a precision (`{:.2}`, `{x:.3}`, `{:.*}`): rounding through text.
+//!   of a chain (method calls, parentheses, references, derefs, indexing) that starts at a
+//!   `format!`, `write!` or `writeln!` whose format string, also one built by `concat!` from
+//!   literals, has a precision (`{:.2}`, `{x:.3}`, `{:.*}`): rounding through text.
 //!
 //! Not flagged: `floor`, `ceil` and `trunc` of anything else, integer division, casts, and a
 //! precision format that is only displayed. Known misses (D73; left to the Phase 5 prompt and to
 //! M6): a scaled value bound to a variable and cut later, `as` casts, text parsed in another
 //! statement, a power of ten held in a named constant or split into factors, `mul_add`,
-//! `ops::Mul::mul`, `fract` arithmetic, a cut named as a value (`.map(f64::floor)`).
+//! `ops::Mul::mul`, `fract` arithmetic, a cut named as a value (`.map(f64::floor)`), a power of
+//! a base other than 10 (`0.1f64.powi(2)`), a call in a (c) chain (`String::from(..)`), a
+//! computed divisor (`x / (1.0 / 100.0)`), and the token scan's imprecision (a divisor read as
+//! its leading literal, a power call not read whole).
 //!
 //! **Fail closed.** A source the check cannot fully check fails it with one entry
 //! ([`Unchecked`]): over the narration check's size or nesting limits (it shares them, and its
@@ -58,10 +62,11 @@ use crate::artifacts::{Contract, Kind};
 /// Sites listed one by one in the feedback; the rest are counted in one more entry (P3).
 pub const MAX_LISTED_SITES: usize = 8;
 
-/// The scan's work budget, in units of one token walked or parsed or one expression visited
-/// outside the single pass over the file. A source at the default size cap with ordinary
-/// macro use spends a small fraction of it; nested macro groups that do not parse, or long
-/// chains of cuts, spend it, and the source then fails closed ([`Unchecked::OverBudget`]).
+/// The scan's work budget, in units of one token walked or parsed or one node (expression,
+/// item, statement, type or pattern) visited outside the single pass over the file. A source at
+/// the default size cap with ordinary macro use spends a small fraction of it; nested macro
+/// groups that do not parse, or long chains of cuts, spend it, and the source then fails closed
+/// ([`Unchecked::OverBudget`]).
 pub const WORK_BUDGET: u64 = 2_000_000;
 
 /// A fault of the host, not of B's source: the check could not run.
@@ -229,9 +234,16 @@ const QUOTE_CUT: usize = 80;
 const EXCERPT_LEAD: usize = 24;
 
 /// Whether the problem template states a precision (P4 i, D73): case-insensitive, on words of
-/// letters: `round`, `rounded` or `rounding` not followed by the word `trip` or `trips`
-/// (`round trip`, `round-trips`), `nearest`, `decimal place(s)`, `decimals`, `d.p.`,
-/// `to the cent`, `significant figure(s)` or `significant digit(s)`.
+/// letters (digits and punctuation split words, so `2dp` holds the word `dp`): `round`,
+/// `rounded` or `rounding` not followed by the word `trip` or `trips` (`round trip`,
+/// `round-trips`), `nearest`, `closest`, `decimal`, `decimals`, `places`, `dp`, `cent`,
+/// `cents`, `penny`, `pennies`, `tenth(s)`, `hundredth(s)`, `thousandth(s)`, `whole number(s)`,
+/// `significant figure(s)` or `significant digit(s)`, or the abbreviation `d.p` ([`states_dp`]).
+///
+/// The list is wide on purpose (round-2 amendment, security r2-m1): the rule both exempts the
+/// root from the check and tells J the question asks a precision, which turns J's one-way
+/// exception off for the root's answer. Over-matching is safe on both counts; a missed phrasing
+/// leaves only J's own reading of the transcript between an unrounded root answer and a pass.
 pub fn states_precision(template: &str) -> bool {
     let lower = template.to_lowercase();
     let words: Vec<&str> = lower
@@ -242,23 +254,26 @@ pub fn states_precision(template: &str) -> bool {
         let next = words.get(i + 1).copied();
         match *word {
             "round" | "rounded" | "rounding" => !matches!(next, Some("trip" | "trips")),
-            "nearest" | "decimals" => true,
-            "decimal" => matches!(next, Some("place" | "places")),
+            "nearest" | "closest" | "decimal" | "decimals" | "places" | "dp" | "cent" | "cents"
+            | "penny" | "pennies" | "tenth" | "tenths" | "hundredth" | "hundredths"
+            | "thousandth" | "thousandths" => true,
+            "whole" => matches!(next, Some("number" | "numbers")),
             "significant" => matches!(next, Some("figure" | "figures" | "digit" | "digits")),
-            "to" => next == Some("the") && words.get(i + 2).copied() == Some("cent"),
             _ => false,
         }
     }) || states_dp(&lower)
 }
 
-/// Whether `lower` holds the abbreviation `d.p.` as written, dots included, not inside a word
-/// (Codex r2a 2: `d * p` is a product, not the abbreviation).
+/// Whether `lower` holds the abbreviation `d.p` (with or without a final dot) with a word
+/// boundary on both sides: no letter before it (Codex r2a 2: `d * p` is a product, `and.p` is
+/// not it), and after it, past one optional dot, no letter or digit (Codex r2 M6: `d.p.m.` is
+/// a unit).
 fn states_dp(lower: &str) -> bool {
-    lower.match_indices("d.p.").any(|(at, _)| {
-        !lower[..at]
-            .chars()
-            .next_back()
-            .is_some_and(char::is_alphanumeric)
+    lower.match_indices("d.p").any(|(at, m)| {
+        let before = lower[..at].chars().next_back();
+        let rest = &lower[at + m.len()..];
+        let after = rest.strip_prefix('.').unwrap_or(rest).chars().next();
+        !before.is_some_and(char::is_alphabetic) && !after.is_some_and(char::is_alphanumeric)
     })
 }
 
@@ -586,7 +601,8 @@ fn pieces(tokens: TokenStream) -> Vec<Vec<TokenTree>> {
 }
 
 /// Whether `expr` contains a scale-up by a power of ten (P3 b): a product with a factor above
-/// 1, or a quotient by a divisor below 1. Each expression visited spends one unit of `work`.
+/// 1, or a quotient by a divisor below 1. Each node visited (expression, item, statement, type
+/// or pattern) spends one unit of `work`.
 fn scaled(expr: &Expr, work: &mut Work) -> bool {
     struct Scale<'w> {
         found: bool,
@@ -594,8 +610,34 @@ fn scaled(expr: &Expr, work: &mut Work) -> bool {
     }
     impl<'ast> Visit<'ast> for Scale<'_> {
         fn visit_expr(&mut self, e: &'ast Expr) {
-            if !self.found && self.work.spend(1) {
+            if self.go() {
                 visit::visit_expr(self, e);
+            }
+        }
+
+        // Items, statements, types and patterns inside the operand are walked too, so each
+        // spends a unit like an expression (Codex r2 M2).
+        fn visit_item(&mut self, i: &'ast syn::Item) {
+            if self.go() {
+                visit::visit_item(self, i);
+            }
+        }
+
+        fn visit_stmt(&mut self, s: &'ast syn::Stmt) {
+            if self.go() {
+                visit::visit_stmt(self, s);
+            }
+        }
+
+        fn visit_type(&mut self, t: &'ast syn::Type) {
+            if self.go() {
+                visit::visit_type(self, t);
+            }
+        }
+
+        fn visit_pat(&mut self, p: &'ast syn::Pat) {
+            if self.go() {
+                visit::visit_pat(self, p);
             }
         }
 
@@ -620,6 +662,12 @@ fn scaled(expr: &Expr, work: &mut Work) -> bool {
             for piece in &raw {
                 self.found = self.found || raw_scaled(piece, self.work);
             }
+        }
+    }
+    impl Scale<'_> {
+        /// Whether to walk on into a node: nothing found yet, and one unit spent for it.
+        fn go(&mut self) -> bool {
+            !self.found && self.work.spend(1)
         }
     }
     let mut s = Scale { found: false, work };
@@ -675,7 +723,7 @@ fn sign(expr: &Expr) -> Option<Ordering> {
     match expr {
         Expr::Paren(p) => sign(&p.expr),
         Expr::Group(g) => sign(&g.expr),
-        Expr::Cast(c) => sign(&c.expr),
+        Expr::Cast(c) if keeps_sign(c) => sign(&c.expr),
         Expr::Unary(u) if matches!(u.op, UnOp::Neg(_)) => sign(&u.expr).map(Ordering::reverse),
         Expr::Lit(l) => {
             let digits = match &l.lit {
@@ -694,6 +742,45 @@ fn sign(expr: &Expr) -> Option<Ordering> {
             })
         }
         _ => None,
+    }
+}
+
+/// Whether cast `c` keeps its operand's sign (Codex r2 M5: `255_u8 as i8` is negative): a cast
+/// to a float, or to a signed integer of a float literal (saturating) or of an integer literal
+/// that fits every signed type (at most 127), through parentheses, groups and negation. Any
+/// other cast makes the exponent unknown, so it counts on either side.
+fn keeps_sign(c: &syn::ExprCast) -> bool {
+    let target = match &*c.ty {
+        syn::Type::Path(p) if p.qself.is_none() => p.path.get_ident().map(Ident::to_string),
+        _ => None,
+    };
+    let Some(target) = target else {
+        return false;
+    };
+    if matches!(target.as_str(), "f32" | "f64") {
+        return true;
+    }
+    if !matches!(
+        target.as_str(),
+        "i8" | "i16" | "i32" | "i64" | "i128" | "isize"
+    ) {
+        return false;
+    }
+    let mut operand = &*c.expr;
+    loop {
+        operand = match operand {
+            Expr::Paren(p) => &p.expr,
+            Expr::Group(g) => &g.expr,
+            Expr::Unary(u) if matches!(u.op, UnOp::Neg(_)) => &u.expr,
+            Expr::Lit(l) => {
+                return match &l.lit {
+                    Lit::Float(_) => true,
+                    Lit::Int(i) => i.base10_parse::<u8>().is_ok_and(|v| v <= 127),
+                    _ => false,
+                };
+            }
+            _ => return false,
+        };
     }
 }
 
@@ -732,6 +819,8 @@ fn formats_with_precision(mut expr: &Expr, work: &mut Work) -> bool {
             Expr::Paren(p) => &p.expr,
             Expr::Group(g) => &g.expr,
             Expr::Reference(r) => &r.expr,
+            // A reborrow through a deref (`&*format!(..)`, test review r2 m3).
+            Expr::Unary(u) if matches!(u.op, UnOp::Deref(_)) => &u.expr,
             Expr::Index(i) => &i.expr,
             Expr::Macro(m) => {
                 let formats = m
