@@ -66,9 +66,13 @@ async fn a_paid_b_with_a_checked_container_is_not_refused() {
     let (b_fake, j_fake) = fakes();
     let dir = private_tempdir();
     let (b, j) = paid(&b_fake, &j_fake, &dir);
+    // The production build function (not `memo_build`, which would memoise the scripted
+    // engine's unloadable bytes under `ADD_RS` for other tests; Codex r1 #2).
     let mut env = env();
-    let config = FunctionBuildConfig::for_container(&cache_dir());
-    let container = FakeEngine::working().check(&config).unwrap();
+    env.build_fn = build_component;
+    let config = FunctionBuildConfig::for_container(&dir.path().join("cache"));
+    let engine = FakeEngine::working();
+    let container = engine.check(&config).unwrap();
     env.host.build = Arc::new(config.with_container(container));
     let mut library = env.library();
     let r = b
@@ -78,6 +82,11 @@ async fn a_paid_b_with_a_checked_container_is_not_refused() {
         panic!("refused: {problems:?}");
     }
     assert_eq!(b_fake.calls(), 1, "B was asked for the source");
+    assert_eq!(
+        engine.builds_started(),
+        1,
+        "the candidate built in the container"
+    );
 }
 
 /// A3: a free B with a host build config builds on the host (no test seam).

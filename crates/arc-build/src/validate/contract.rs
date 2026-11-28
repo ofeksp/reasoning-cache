@@ -432,9 +432,10 @@ impl Decimal {
         }
     }
 
-    /// The same divided by 100 when `percent`.
+    /// The same divided by 100 when `percent` (a zero too: its exponent is then -2, which the
+    /// integral relations' powers of ten see, as before D74; the order ignores it).
     fn over_100(mut self, percent: bool) -> Option<Self> {
-        if percent && !self.digits.is_empty() {
+        if percent {
             self.exponent = self.exponent.checked_sub(2)?;
         }
         Some(self)
@@ -444,7 +445,7 @@ impl Decimal {
     /// significant digits or an `i32` exponent.
     fn bounded(&self) -> Option<(i128, i32)> {
         if self.digits.is_empty() {
-            return Some((0, 0));
+            return Some((0, i32::try_from(self.exponent).ok()?));
         }
         if self.digits.len() > MAX_DIGITS {
             return None;

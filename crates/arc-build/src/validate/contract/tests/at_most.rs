@@ -26,6 +26,19 @@ fn n(a: Value, b: Value) -> bool {
     at_most_holds(number(), a, number(), b)
 }
 
+/// C2 (Codex r1 #1): a zero percent keeps its -2 exponent in the integral relations, so
+/// `integral_quotient(0 %, 1e-39)` stays whole (10^37 fits in `i128`, 10^39 does not).
+#[test]
+fn integral_quotient_accepts_zero_percent_over_1e_minus_39() {
+    let cs = contracts(
+        vec![percent(), number()],
+        vec![cond(Relation::IntegralQuotient, 1, 2)],
+    );
+    assert_eq!(kinds(&cs, &[json!(0), json!(1e-39)]), []);
+    assert!(at_most_holds(percent(), json!(0), number(), json!(0)));
+    assert!(at_most_holds(number(), json!(0), percent(), json!(0.0)));
+}
+
 #[test]
 fn at_most_is_exact_at_a_percent_boundary() {
     // 29 % is 0.29: equal, so both directions hold (f64 reads 0.29 × 100 as 28.999…).
