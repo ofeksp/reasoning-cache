@@ -262,13 +262,12 @@ fn exempt(line: &str) -> Option<&'static str> {
     }
 }
 
-/// The `answer` line's value: on a hit, the JSON after the last ` = `.
-fn answer_of(stdout: &str) -> &str {
-    let line = stdout
-        .lines()
-        .find_map(|l| l.strip_prefix("answer "))
-        .unwrap_or_else(|| panic!("no answer line: {stdout}"));
-    line.rsplit_once(" = ").map_or(line, |(_, v)| v)
+/// The `answer` line's value as `scripts/lib/showcase_report.py`'s own `answer_of` reads it
+/// (M5/15b C3: on a hit the value after the leftmost ` = ` whose remainder is one complete JSON
+/// value, unescaped; a cut or unparsed line is the script's `[cut] …` / `[unparsed] …` text,
+/// which never equals an expected answer), so this test and the report cannot drift apart.
+fn answer_of(stdout: &str) -> String {
+    script_call("answer_of(sys.stdin.read())[1]", stdout, &[])
 }
 
 /// A plain decimal (`-?[0-9]+(\.[0-9]+)?`) without trailing fractional zeros, so `680` and
@@ -314,12 +313,21 @@ fn serve_span_closed(stderr: &str) -> bool {
 /// stdin, so this test and the report's summary cannot drift apart. It runs
 /// through [`run_with`], bounded by [`PATH_OF_TIMEOUT`].
 fn script_path_of(stderr: &str, outcome: &str) -> String {
+    script_call("path_of(sys.stdin.read(), sys.argv[2])", stderr, &[outcome])
+}
+
+/// `expr` (a call on the script's module, bound as `mod`'s names) evaluated by
+/// `scripts/lib/showcase_report.py` under `python3 -I -B`, with `input` on its stdin and `args`
+/// as `sys.argv[2..]`; its `str` on stdout.
+fn script_call(expr: &str, input: &str, args: &[&str]) -> String {
     let script = repo().join("scripts/lib/showcase_report.py");
-    let program = "import importlib.util, sys\n\
-        spec = importlib.util.spec_from_file_location('showcase_report', sys.argv[1])\n\
-        mod = importlib.util.module_from_spec(spec)\n\
-        spec.loader.exec_module(mod)\n\
-        sys.stdout.write(mod.path_of(sys.stdin.read(), sys.argv[2]))\n";
+    let program = format!(
+        "import importlib.util, sys\n\
+         spec = importlib.util.spec_from_file_location('showcase_report', sys.argv[1])\n\
+         mod = importlib.util.module_from_spec(spec)\n\
+         spec.loader.exec_module(mod)\n\
+         sys.stdout.write(str(mod.{expr}))\n"
+    );
     let out = run_with(
         Command::new("python3")
             .arg("-I")
@@ -327,8 +335,8 @@ fn script_path_of(stderr: &str, outcome: &str) -> String {
             .arg("-c")
             .arg(program)
             .arg(&script)
-            .arg(outcome),
-        Some(stderr.as_bytes().to_vec()),
+            .args(args),
+        Some(input.as_bytes().to_vec()),
         PATH_OF_TIMEOUT,
     );
     assert!(out.status.success(), "{}", text(&out.stderr));
@@ -471,7 +479,7 @@ fn recorded_showcase_replays_and_passes_the_mvp() {
         }
         if let Some(expected) = answer {
             assert_eq!(
-                decimal(answer_of(&stdout)),
+                decimal(&answer_of(&stdout)),
                 decimal(expected),
                 "{name}: answer"
             );
@@ -494,6 +502,31 @@ fn recorded_showcase_replays_and_passes_the_mvp() {
         };
         assert_eq!(path, want, "{name}: path");
     }
+
+    // M5/15b D2: the report's own verdicts on this replay (the script's `summary`, not a
+    // re-implementation): every variant of the recording matches, 07's fallback `90 km/h`
+    // included (D75 d).
+    let out = run_with(
+        Command::new("python3")
+            .arg("-I")
+            .arg("-B")
+            .arg(repo().join("scripts/lib/showcase_report.py"))
+            .arg("summary")
+            .arg(&run_dir),
+        None,
+        PATH_OF_TIMEOUT,
+    );
+    assert!(out.status.success(), "summary: {}", text(&out.stderr));
+    let summary = text(&out.stdout);
+    let variants: Vec<&str> = summary
+        .lines()
+        .filter(|l| l.starts_with("variant "))
+        .collect();
+    assert_eq!(variants.len(), PASS.len(), "{summary}");
+    assert!(
+        !summary.contains("mismatch"),
+        "the report flags a mismatch:\n{summary}"
+    );
 }
 
 #[test]
@@ -506,6 +539,13 @@ fn decimals_compare_without_trailing_zeros() {
     assert_eq!(decimal("1."), "1.");
     assert_eq!(answer_of("outcome hit\nanswer x = 437.5\n"), "437.5");
     assert_eq!(answer_of("outcome fallback\nanswer 90 km/h\n"), "90 km/h");
+    // M5/15b C1, C3: the script's parser, not the last ` = `.
+    assert_eq!(
+        answer_of("outcome hit\nanswer result = \"x = 4\"\n"),
+        "x = 4"
+    );
+    assert_eq!(answer_of("outcome hit\nanswer a = b = 4\n"), "4");
+    assert!(answer_of("outcome hit\nanswer x = 4\u{2026}[cut]\n").starts_with("[cut] "));
 }
 
 #[test]

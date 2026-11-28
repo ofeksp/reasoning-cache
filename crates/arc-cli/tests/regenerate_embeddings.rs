@@ -335,7 +335,7 @@ fn g4_write_serve_llm_fixtures() {
         };
         let key = StoreKey::at(&sandbox.key_path()).unwrap();
         let serving = runtime.block_on(async {
-            let session = ServeSession::open(CacheStore::new(&store, key), env, |_: &str| None)
+            let session = ServeSession::open(CacheStore::new(&store, key), env)
                 .await
                 .unwrap_or_else(|e| panic!("open: {e}"));
             session.serve(case.question).await

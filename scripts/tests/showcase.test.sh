@@ -68,6 +68,7 @@ mkdir -p "$repo/scripts/lib" "$repo/demo" "$t/home" "$t/tmp" "$t/bin" "$t/ctl" "
 cp "$root/scripts/showcase" "$repo/scripts/"
 cp "$root/scripts/lib/showcase_report.py" "$repo/scripts/lib/"
 cp -R "$root/demo/showcase" "$repo/demo/"
+printf '/target/\n/runs/\n' >"$repo/.gitignore" # D75 b: the live build's output and run dirs are ignored
 git -C "$repo" init -q
 git -C "$repo" add -A
 git -C "$repo" -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false commit -qm init
@@ -82,7 +83,9 @@ cp "$here/showcase/transcript.txt" "$t/transcript.txt"
 # $t/release.fifo; see hold_open),
 # no-calibrate (calibrate --help fails), record-fixtures (serve --help
 # lists it), help.hook (a one-shot script run by `calibrate --help`: the live refusals, after the
-# checks of DIR and before the snapshot). Each call: $t/log/NNN/{argv,env}.
+# checks of DIR and before the snapshot), hook-<sub> / hook-serve-NN (a one-shot script run before
+# the step's output: D75 b's commit, edit or binary swap mid-run). Each call:
+# $t/log/NNN/{argv,env,self} (self: the path the stub ran as, D75 b's private copy).
 cat >"$t/bin/arc" <<EOF
 #!/bin/bash
 T="$t"
@@ -92,6 +95,7 @@ mkdir -p "$T/log"
 n=$(( $(cat "$T/log/n" 2>/dev/null || echo 0) + 1 )); echo "$n" >"$T/log/n"
 d="$T/log/$(printf %03d "$n")"; mkdir "$d"
 printf '%s\n' "$@" >"$d/argv"
+echo "$0" >"$d/self"
 for v in ARC_BUDGET_USD ARC_RECORD ARC_FIXTURES_DIR HOME RUSTUP_HOME CARGO_HOME ARC_RUN_ID; do
   if [ -n "${!v+x}" ]; then echo "$v=${!v}"; else echo "$v unset"; fi
 done >"$d/env"
@@ -99,14 +103,15 @@ if [ -n "${ANTHROPIC_API_KEY+x}" ]; then echo "key set"; else echo "key unset"; 
 arg() { local want="$1"; shift; while [ $# -gt 0 ]; do [ "$1" = "$want" ] && { echo "$2"; return; }; shift; done; }
 sub="${1:-}"
 [ "${2:-}" = --help ] || [ "$sub" = --help ] && {
-  [ "$sub" = calibrate ] && [ -e "$T/ctl/no-calibrate" ] && exit 2
   [ "$sub" = calibrate ] && mv "$T/ctl/help.hook" "$T/ctl/help.hook.ran" 2>/dev/null && bash "$T/ctl/help.hook.ran"
+  [ "$sub" = calibrate ] && [ -e "$T/ctl/no-calibrate" ] && exit 2
   [ "$sub" = serve ] && [ -e "$T/ctl/record-fixtures" ] && echo "  --record-fixtures"
   [ "$sub" = --help ] && [ -e "$T/ctl/arc-broken" ] && exit 1
   exit 0; }
 key="$sub"
 [ "$sub" = serve ] && key="serve-$(basename "$(arg --question "$@")" | cut -c1-2)"
 [ -e "$T/ctl/kill-$key" ] && kill -9 "$PPID" # an interrupted run: the script dies mid-step
+if mv "$T/ctl/hook-$key" "$T/ctl/hook-$key.ran" 2>/dev/null; then bash "$T/ctl/hook-$key.ran"; fi
 # a step still running: block until the test releases it. One-shot (the mv is atomic): a second
 # script that wrongly gets this far runs on and fails the test instead of hanging it.
 if mv "$T/ctl/hold-$key" "$T/ctl/held-$key" 2>/dev/null; then
@@ -135,6 +140,31 @@ if [ -n "\${ANTHROPIC_API_KEY+x}" ]; then echo "key set" >>"$t/rtkey"; else echo
 cat "$t/ctl/image-label" 2>/dev/null || echo sha256:00
 EOF
 chmod +x "$t/bin/arc" "$t/bin/runtime"
+# The stub cargo (D75 b: a live run builds its own arc). Each call appends its argv and whether
+# it saw the key to $t/cargo.log, then copies the stub arc to <--target-dir>/release/arc. ctl:
+# cargo-fail (the build fails), cargo.hook (a one-shot script run after the copy: a commit or an
+# edit during the build).
+mkdir -p "$t/cbin"
+cat >"$t/cbin/cargo" <<EOF
+#!/bin/bash
+T="$t"
+EOF
+cat >>"$t/cbin/cargo" <<'EOF'
+{ echo "$*"; if [ -n "${ANTHROPIC_API_KEY+x}" ]; then echo "key set"; else echo "key unset"; fi; } >>"$T/cargo.log"
+[ -e "$T/ctl/cargo-fail" ] && { echo "error: could not compile" >&2; exit 101; }
+td=""; while [ $# -gt 0 ]; do [ "$1" = --target-dir ] && td="$2"; shift; done
+# fix r2: ctl/cargo-triple builds under <target-dir>/<triple>/release (a cargo config's
+# build.target); the binary is reported on stdout as cargo's compiler-artifact message
+out="$td/release"; [ -e "$T/ctl/cargo-triple" ] && out="$td/aarch64-test-triple/release"
+mkdir -p "$out" && cp "$T/bin/arc" "$out/arc" || exit 1
+echo '{"reason":"compiler-artifact","target":{"name":"arc_cli","kind":["lib"]},"executable":null}'
+printf '{"reason":"compiler-artifact","target":{"name":"arc","kind":["bin"]},"executable":"%s"}\n' "$out/arc"
+echo '{"reason":"build-finished","success":true}'
+env | LC_ALL=C sort >"$T/cargo.env"
+if mv "$T/ctl/cargo.hook" "$T/ctl/cargo.hook.ran" 2>/dev/null; then bash "$T/ctl/cargo.hook.ran"; fi
+exit 0
+EOF
+chmod +x "$t/cbin/cargo"
 
 serve_outs() { # canned serve outputs that match variants.tsv (02 as 680.0: a decimal compare)
   printf 'outcome hit\nanswer profit = 680.0\n' >"$t/ctl/serve-02.out"
@@ -153,17 +183,20 @@ fast_trace='2026-11-27T00:00:00.000001Z  INFO serve:check{outcome=ok fast_accept
 2026-11-27T00:00:00.000002Z  INFO serve{outcome=hit ms=3}: arc_serve::flow: close time.busy=3.00ms time.idle=1.00µs'
 eq_trace='2026-11-27T00:00:00.000001Z  INFO serve:equivalence{verdict=same ms=1}: arc_serve::flow: close time.busy=1.00ms time.idle=1.00µs
 2026-11-27T00:00:00.000002Z  INFO serve{outcome=hit ms=3}: arc_serve::flow: close time.busy=3.00ms time.idle=1.00µs'
-reset() { rm -rf "$t/log" "$t/ctl"; mkdir -p "$t/ctl" "$t/runs"; serve_outs; } # run dirs stay: each test names its own
+reset() { rm -rf "$t/log" "$t/ctl" "$t/cargo.log" "$t/cargo.env"; mkdir -p "$t/ctl" "$t/runs"; serve_outs; } # run dirs stay: each test names its own
 live_env=(ARC_SHOWCASE_LIVE=1 ARC_LIVE=1 "ANTHROPIC_API_KEY=$keysent" "ARC_GEMMA_DIR=$t/gemma"
   "ARC_CONTAINER_RUNTIME=$t/bin/runtime")
 # sc [VAR=VALUE...] -- ARGS...: the script under env -i; stdout+stderr in $t/out, status in $rc.
+# The stub cargo is first on PATH. --arc is the stub arc unless ARGS hold --live (D75 b: a live
+# run builds its own) or their own --arc.
 sc() {
-  local envs=()
+  local envs=() arcs=(--arc "$t/bin/arc") a
   while [[ "$1" != -- ]]; do envs+=("$1"); shift; done
   shift
+  for a in "$@"; do [[ "$a" == --live || "$a" == --arc ]] && arcs=(); done
   rc=0
-  env -i PATH="$PATH" HOME="$t/home" TMPDIR="$t/tmp" SHOWCASE_UNRELATED="$sentinel" \
-    ${envs[@]+"${envs[@]}"} "$repo/scripts/showcase" --arc "$t/bin/arc" "$@" >"$t/out" 2>&1 || rc=$?
+  env -i PATH="$t/cbin:$PATH" HOME="$t/home" TMPDIR="$t/tmp" SHOWCASE_UNRELATED="$sentinel" \
+    ${envs[@]+"${envs[@]}"} "$repo/scripts/showcase" ${arcs[@]+"${arcs[@]}"} "$@" >"$t/out" 2>&1 || rc=$?
 }
 calls() { local f; for f in "$t"/log/[0-9]*/argv; do [[ -f "$f" ]] && head -n 1 "$f"; done; }
 paid_calls() { # calls that are not --help, container-context or show
@@ -447,8 +480,8 @@ check "ARC_SHOWCASE_BUILD_CAP=5.254 is the build's ARC_BUDGET_USD; the bound rou
 # Codex B1: tracing goes off at entry, whatever the caller turned on (bash -x, SHELLOPTS, BASH_XTRACEFD)
 reset; touch "$t/ctl/record-fixtures"
 rc=0
-env -i PATH="$PATH" HOME="$t/home" TMPDIR="$t/tmp" SHOWCASE_UNRELATED="$sentinel" "${live_env[@]}" \
-  SHELLOPTS=xtrace BASH_XTRACEFD=1 bash -x "$repo/scripts/showcase" --arc "$t/bin/arc" --live --out "$t/runs/xt" \
+env -i PATH="$t/cbin:$PATH" HOME="$t/home" TMPDIR="$t/tmp" SHOWCASE_UNRELATED="$sentinel" "${live_env[@]}" \
+  SHELLOPTS=xtrace BASH_XTRACEFD=1 bash -x "$repo/scripts/showcase" --live --out "$t/runs/xt" \
   >"$t/xt.stdout" 2>"$t/xt.stderr" || rc=$?
 check "bash -x scripts/showcase (SHELLOPTS=xtrace, BASH_XTRACEFD=1): tracing off at entry, key in neither stream" bash -c '
   [[ $1 == 0 ]] && grep -q "set +x" "$2" "$3" && ! grep -qF "$4" "$2" "$3" && grep -q "hard bound" "$2"' _ "$rc" "$t/xt.stdout" "$t/xt.stderr" "$keysent"
@@ -540,11 +573,14 @@ check "replay --serves-only still reads the run's snapshot (its edited SERVE_COU
 rm -rf "$t/runs/rx"
 reset
 touch "$t/ctl/record-fixtures"
-sc "${live_env[@]}" -- --live --serves-only "$t/runs/lf"
+sc "${live_env[@]}" -- --live --out "$t/runs/lf2" # at the current HEAD: a live resume needs it (D75 b, B4)
+reset
+touch "$t/ctl/record-fixtures"
+sc "${live_env[@]}" -- --live --serves-only "$t/runs/lf2"
 check "live --serves-only: old recordings move aside, calibration records into a fresh namespace" bash -c '
   [[ $1 == 0 ]] && [[ -d "$2/superseded/1/fixtures/calibrate" ]] && [[ -d "$2/superseded/1/fixtures/serve-01" ]] &&
   [[ -d "$2/fixtures/calibrate/embeddings" ]] &&
-  [[ "$(python3 -I -c "import json,sys; print(json.load(open(sys.argv[1]))[\"mode\"])" "$2/run.json")" == live ]]' _ "$rc" "$t/runs/lf"
+  [[ "$(python3 -I -c "import json,sys; print(json.load(open(sys.argv[1]))[\"mode\"])" "$2/run.json")" == live ]]' _ "$rc" "$t/runs/lf2"
 check "preflight commands never see the key (runtime saw it unset)" bash -c '[[ -s "$1" ]] && ! grep -q "key set" "$1"' _ "$t/rtkey"
 set_cap SERVE_RECORD off
 
@@ -1091,6 +1127,286 @@ sc "${live_env[@]}" -- --live --serves-only "$t/runs/ridp"
 check "B2d live resume refuses when the recorded DIR's committed file differs from the snapshot (exit 2)" \
   test "$rc" = 2 -a ! -e "$t/log"
 set_cap SERVE_RECORD off
+
+# --- D75 b: a live recording names and verifies its binary (M5/15b B1-B5, B6) -------------------
+sha_of() { python3 -I -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$1"; }
+headrev() { git -C "$repo" rev-parse HEAD; }
+gcommit() { git -C "$repo" -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false commit -q "$@"; }
+stub_sha="$(sha_of "$t/bin/arc")"
+ident() { python3 -I -c 'import json, sys; a = json.load(open(sys.argv[1])).get("arc"); print("none" if a is None else a["revision"] + " " + a["sha256"])' "$1/run.json"; }
+selfs() { # the paths arc ran as (every call: fix r2 runs the capability check from the run's copy)
+  local d; for d in "$t"/log/[0-9]*; do
+    [[ -f "$d/self" ]] || continue
+    cat "$d/self"
+  done | sort -u
+}
+cargo_ok() { # the one build: release, locked, arc-cli, the repository's target dir, no key
+  [[ "$(cat "$t/cargo.log")" == "build --release --locked -p arc-cli --target-dir $repo/target --message-format=json-render-diagnostics"$'\n'"key unset" ]]
+}
+clean() { [[ -z "$(git -C "$repo" status --porcelain --untracked-files=all)" ]]; }
+check "D75 b the test repository is clean before the live identity tests" clean
+reset
+sc "${live_env[@]}" -- --live --out "$t/runs/b1"
+run="$t/runs/b1"
+check "B1 a fresh live run builds arc itself and passes" test "$rc" = 0
+check "B1 the build ran once with the fixed arguments and without the key" cargo_ok
+check "B2 every arc command of the run (preflight and the calibrate --help check included) ran the run's private copy" \
+  test "$(selfs)" = "$run/arc"
+check "B2 the private copy is a regular owner-only file holding the built bytes" bash -c '
+  [[ -f "$1/arc" && ! -L "$1/arc" ]] && cmp -s "$1/arc" "$2" &&
+  python3 -I -c "import os, stat, sys; sys.exit(stat.S_IMODE(os.lstat(sys.argv[1]).st_mode) != 0o700)" "$1/arc"' _ "$run" "$t/bin/arc"
+check "B3 run.json records the identity (HEAD, the copy's SHA-256), head = that revision, dirty false" bash -c '
+  [[ "$(cat)" == "$2 $3" ]] && python3 -I -c "
+import json, sys
+j = json.load(open(sys.argv[1]))
+assert j[\"head\"] == sys.argv[2] and j[\"dirty\"] is False and set(j[\"arc\"]) == {\"revision\", \"sha256\"}, j" "$1/run.json" "$2"' \
+  _ "$run" "$(headrev)" "$stub_sha" <<<"$(ident "$run")"
+check "B3 the summary and the report read a run.json with the identity" bash -c \
+  '[[ -s "$1/report.html" ]] && "$2/scripts/showcase" report "$1" "$3" >/dev/null 2>&1' _ "$run" "$repo" "$t/b1.html"
+check "B1 a live run leaves the tree clean (target/ and its own files are ignored or outside)" clean
+
+# B1 refusals: exit 2 before anything is built or run, the reason named
+live_refused() { # what, the message, then sc's arguments after the live environment
+  local what="$1" msg="$2"; shift 2
+  sc "${live_env[@]}" -- "$@"
+  check "B1 live refused: $what (exit 2, no build, no arc command, says so)" bash -c \
+    '[[ $1 == 2 && ! -e "$2/log" && ! -e "$2/cargo.log" ]] && grep -qF -- "$3" "$4"' _ "$rc" "$t" "$msg" "$t/out"
+}
+reset; echo note >"$repo/notes.txt"
+live_refused "an untracked file outside the demo dir" "modified, staged or untracked" --live --out "$t/runs/bd1"
+check "B1 nothing was created for the refused run" test ! -e "$t/runs/bd1"
+rm "$repo/notes.txt"
+reset; echo '{}' >>"$repo/crates/arc-cli/tests/fixtures/mvp/calibration.json"
+live_refused "a modified tracked file" "modified, staged or untracked" --live --out "$t/runs/bd2"
+git -C "$repo" checkout -q -- crates/arc-cli/tests/fixtures/mvp/calibration.json
+reset; echo staged >"$repo/staged.txt"; git -C "$repo" add staged.txt
+live_refused "a staged file" "modified, staged or untracked" --live --out "$t/runs/bd3"
+git -C "$repo" rm -q --cached staged.txt; rm "$repo/staged.txt"
+reset
+live_refused "an explicit --arc" "--arc is replay-only" --live --arc "$t/bin/arc" --out "$t/runs/bd4"
+reset
+live_refused "a run directory inside the tracked tree" "inside the tracked tree" --live --out "$repo/demo/run-x"
+reset
+live_refused "a run directory that leaves an ignored path with .." "inside the tracked tree" --live --out "$repo/runs/../demo/run-y"
+reset
+sc "${live_env[@]}" ARC_SHOWCASE_ARC_REVISION="$(headrev)" -- --live --arc "$t/bin/arc" --out "$t/runs/bd5"
+check "B1 live refused: a handed revision without its SHA-256 (exit 2, nothing built or run)" bash -c \
+  '[[ $1 == 2 && ! -e "$2/log" && ! -e "$2/cargo.log" ]] && grep -qF "must both be set" "$3"' _ "$rc" "$t" "$t/out"
+check "D75 b the refusals left the tree clean" clean
+reset
+sc "${live_env[@]}" -- --live --out "$repo/runs/inside"
+check "B1 a run directory under an ignored path (runs/) is allowed and leaves the tree clean" bash -c \
+  '[[ $1 == 0 ]] && [[ -z "$(git -C "$2" status --porcelain --untracked-files=all)" ]] && [[ -f "$2/runs/inside/arc" ]]' _ "$rc" "$repo"
+
+# B1: the build's own failures and races
+built_refused() { # what, the message, the run dir
+  check "B1 live refused: $1 (exit 2, no arc command, says so, no run dir)" bash -c \
+    '[[ $1 == 2 && ! -e "$2/log" && ! -e "$5" ]] && grep -qF -- "$3" "$4"' _ "$rc" "$t" "$2" "$t/out" "$3"
+}
+reset; touch "$t/ctl/cargo-fail"
+sc "${live_env[@]}" -- --live --out "$t/runs/bf1"
+built_refused "a failed build" "release build failed" "$t/runs/bf1"
+reset; printf '%s\n' "git -C '$repo' -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false commit -q --allow-empty -m during-build" >"$t/ctl/cargo.hook"
+sc "${live_env[@]}" -- --live --out "$t/runs/bf2"
+built_refused "a commit during the build (binary of unknown revision)" "binary of unknown revision" "$t/runs/bf2"
+reset; printf '%s\n' "echo x >'$repo/during.txt'" >"$t/ctl/cargo.hook"
+sc "${live_env[@]}" -- --live --out "$t/runs/bf3"
+built_refused "an edit during the build (binary of unknown revision)" "binary of unknown revision" "$t/runs/bf3"
+rm -f "$repo/during.txt"
+# the tree is checked again right before the first paid step (after the build and the --help checks)
+reset; printf '%s\n' "echo x >'$repo/late.txt'" >"$t/ctl/help.hook"
+sc "${live_env[@]}" -- --live --out "$t/runs/bf4"
+check "B1 a tree made dirty after the build is refused right before the first paid step (exit 2, nothing paid)" bash -c \
+  '[[ $1 == 2 && -z $2 ]] && grep -qF "before the first paid step" "$3"' _ "$rc" "$(paid_calls)" "$t/out"
+rm -f "$repo/late.txt"
+
+# B2: the copy is checked before every paid step
+reset; printf '%s\n' "printf '\\n# swapped\\n' >>'$t/runs/bs1/arc'" >"$t/ctl/hook-solve"
+sc "${live_env[@]}" -- --live --out "$t/runs/bs1"
+check "B2 a binary swapped after verification stops the run before the next step (exit 2, no build step)" bash -c \
+  '[[ $1 == 2 && "$(tr "\n" " " <<<"$2")" == "solve " ]] && grep -qF "SHA-256" "$3"' _ "$rc" "$(paid_calls)" "$t/out"
+reset; printf '%s\n' "printf '\\n# swapped\\n' >>'$t/runs/bs2/arc'" >"$t/ctl/hook-serve-03"
+sc "${live_env[@]}" -- --live --out "$t/runs/bs2"
+check "B2 a swap during serve-03 stops the run before serve-04" bash -c \
+  '[[ $1 == 2 && $(grep -c serve <<<"$2") == 3 ]] && grep -qF "SHA-256" "$3"' _ "$rc" "$(paid_calls)" "$t/out"
+reset; printf '%s\n' "git -C '$repo' -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false commit -q --allow-empty -m mid-run" >"$t/ctl/hook-solve"
+sc "${live_env[@]}" -- --live --out "$t/runs/bs3"
+check "B2 HEAD moved during the run stops it before the next step (exit 2, no build step)" bash -c \
+  '[[ $1 == 2 && "$(tr "\n" " " <<<"$2")" == "solve " ]] && grep -qF "HEAD moved" "$3"' _ "$rc" "$(paid_calls)" "$t/out"
+
+# B4: a live resume uses the run's own copy and refuses another revision, a dirty tree, a changed copy
+reset
+sc "${live_env[@]}" -- --live --out "$t/runs/b4"
+reset
+sc "${live_env[@]}" -- --live --serves-only "$t/runs/b4"
+check "B4 a live resume builds nothing and runs the run's own copy for every command" bash -c \
+  '[[ $1 == 0 && $2 == "$3/arc" ]] && [[ ! -e "$4/cargo.log" ]] && [[ "$(cat)" == "$5 $6" ]]' \
+  _ "$rc" "$(selfs)" "$t/runs/b4" "$t" "$(headrev)" "$stub_sha" <<<"$(ident "$t/runs/b4")"
+# Codex r1a M2: a resume's first step (calibrate) is free; the tree check waits for the first paid serve
+rm -rf "$t/runs/b4m"; cp -R "$t/runs/b4" "$t/runs/b4m"
+reset; printf '%s\n' "echo x >'$repo/late2.txt'" >"$t/ctl/hook-calibrate"
+sc "${live_env[@]}" -- --live --serves-only "$t/runs/b4m"
+check "B1 a live resume: a tree dirtied during the free calibration stops it before the first paid serve (exit 2)" bash -c \
+  '[[ $1 == 2 && -z "$(grep serve <<<"$2")" ]] && grep -qF "before the first paid step" "$3"' _ "$rc" "$(paid_calls)" "$t/out"
+rm -f "$repo/late2.txt"
+resume_refused() { # what, the message, the run dir
+  reset
+  sc "${live_env[@]}" -- --live --serves-only "$3"
+  check "B4 live resume refused: $1 (exit 2, no build, no arc command, nothing moved)" bash -c \
+    '[[ $1 == 2 && ! -e "$2/log" && ! -e "$2/cargo.log" && ! -e "$5/superseded/2" && ! -e "$5/lock" ]] && grep -qF -- "$3" "$4"' \
+    _ "$rc" "$t" "$2" "$t/out" "$3"
+}
+echo x >"$repo/notes.txt"
+resume_refused "a dirty tree" "modified, staged or untracked" "$t/runs/b4"
+rm "$repo/notes.txt"
+rm -rf "$t/runs/b4c"; cp -R "$t/runs/b4" "$t/runs/b4c"; printf '\n# other\n' >>"$t/runs/b4c/arc"
+resume_refused "a copy whose SHA-256 differs from the recorded one" "SHA-256" "$t/runs/b4c"
+rm -rf "$t/runs/b4l"; cp -R "$t/runs/b4" "$t/runs/b4l"; rm "$t/runs/b4l/arc"; ln -s "$t/bin/arc" "$t/runs/b4l/arc"
+resume_refused "a symlink in place of the copy" "not a regular file" "$t/runs/b4l"
+rm -rf "$t/runs/b4o"; cp -R "$t/runs/b4" "$t/runs/b4o"
+python3 -I -c 'import json, sys; p = sys.argv[1]; j = json.load(open(p)); del j["arc"]; json.dump(j, open(p, "w"))' "$t/runs/b4o/run.json"
+resume_refused "a run recorded before D75 (no identity)" "recorded before D75" "$t/runs/b4o"
+reset
+sc "${live_env[@]}" -- --live --arc "$t/bin/arc" --serves-only "$t/runs/b4"
+check "B4 live resume refused: an explicit --arc (exit 2, nothing run)" bash -c \
+  '[[ $1 == 2 && ! -e "$2/log" && ! -e "$2/cargo.log" ]] && grep -qF -- "--arc is replay-only" "$3"' _ "$rc" "$t" "$t/out"
+gcommit --allow-empty -m moved
+resume_refused "HEAD moved since the run (binary of another revision)" "binary of another revision" "$t/runs/b4"
+
+# B5's showcase side: a handed binary and identity (scripts/seed-sweep's interface)
+reset
+sc "${live_env[@]}" ARC_SHOWCASE_ARC_REVISION="$(headrev)" ARC_SHOWCASE_ARC_SHA256="$stub_sha" -- \
+  --live --arc "$t/bin/arc" --out "$t/runs/bh"
+check "B5 a handed binary: no build, the run copies it and records the handed identity" bash -c \
+  '[[ $1 == 0 && $2 == "$3/arc" ]] && [[ ! -e "$4/cargo.log" ]] && [[ "$(cat)" == "$5 $6" ]]' \
+  _ "$rc" "$(selfs)" "$t/runs/bh" "$t" "$(headrev)" "$stub_sha" <<<"$(ident "$t/runs/bh")"
+handed_refused() { # what, the message, the revision, the hash, then extra args
+  local what="$1" msg="$2" r="$3" h="$4"; shift 4
+  reset
+  sc "${live_env[@]}" ARC_SHOWCASE_ARC_REVISION="$r" ARC_SHOWCASE_ARC_SHA256="$h" -- --live "$@" --out "$t/runs/bhx"
+  check "B5 a handed binary refused: $what (exit 2, no build, no arc command)" bash -c \
+    '[[ $1 == 2 && ! -e "$2/log" && ! -e "$2/cargo.log" && ! -e "$2/runs/bhx" ]] && grep -qF -- "$3" "$4"' _ "$rc" "$t" "$msg" "$t/out"
+}
+handed_refused "of another revision" "binary of another revision" "$(printf 'a%.0s' {1..40})" "$stub_sha" --arc "$t/bin/arc"
+handed_refused "whose SHA-256 differs" "SHA-256" "$(headrev)" "$(printf '0%.0s' {1..64})" --arc "$t/bin/arc"
+handed_refused "without --arc" "needs --arc" "$(headrev)" "$stub_sha"
+echo x >"$repo/notes.txt"
+handed_refused "with a dirty tree" "modified, staged or untracked" "$(headrev)" "$stub_sha" --arc "$t/bin/arc"
+rm "$repo/notes.txt"
+
+# --- M5/15b fix r2 ----------------------------------------------------------------------------
+# row 2 (Codex B2): cargo puts the new binary under target/<triple>/ (a cargo config's build.target)
+# while an older target/release/arc is still there: the run copies and records the one cargo built
+reset; mkdir -p "$repo/target/release"; { cat "$t/bin/arc"; printf '\n# an older build\n'; } >"$repo/target/release/arc"
+touch "$t/ctl/cargo-triple"
+sc "${live_env[@]}" -- --live --out "$t/runs/r2t"
+check "r2 a build.target build: the binary cargo reported is the one copied and recorded, not a stale target/release/arc" bash -c \
+  '[[ $1 == 0 ]] && cmp -s "$2/arc" "$3" && [[ "$(cat)" == "$4 $5" ]]' _ "$rc" "$t/runs/r2t" "$t/bin/arc" "$(headrev)" "$stub_sha" \
+  <<<"$(ident "$t/runs/r2t")"
+rm -rf "$repo/target/aarch64-test-triple" "$repo/target/release/arc"
+# row 2: a build that reports no arc executable is refused
+reset; printf '%s\n' '#!/bin/bash' 'exit 0' >"$t/cbin/cargo.quiet"; chmod +x "$t/cbin/cargo.quiet"
+mv "$t/cbin/cargo" "$t/cbin/cargo.real"; mv "$t/cbin/cargo.quiet" "$t/cbin/cargo"
+sc "${live_env[@]}" -- --live --out "$t/runs/r2q"
+mv "$t/cbin/cargo.real" "$t/cbin/cargo"
+check "r2 a build that reports no arc executable is refused (exit 2, no arc command, no run dir)" bash -c \
+  '[[ $1 == 2 && ! -e "$2/log" && ! -e "$3" ]] && grep -qF "no single arc executable" "$4"' _ "$rc" "$t" "$t/runs/r2q" "$t/out"
+# row 5 (Codex M1): a tracked file marked assume-unchanged or skip-worktree hides its edit from git status
+for flag in assume-unchanged skip-worktree; do
+  git -C "$repo" update-index --"$flag" -- demo/showcase/query.txt
+  reset
+  live_refused "a tracked file marked $flag" "assume-unchanged or skip-worktree" --live --out "$t/runs/r2-$flag"
+  git -C "$repo" update-index --no-"$flag" -- demo/showcase/query.txt
+done
+# row 5 (security m3): the build sees only PATH, HOME, RUSTUP_HOME, CARGO_HOME and TMPDIR
+reset
+sc "${live_env[@]}" RUSTFLAGS=-Cbad CARGO_ENCODED_RUSTFLAGS=-Cbad RUSTC_WRAPPER=/bin/echo CARGO_PROFILE_RELEASE_LTO=off \
+  CARGO_TARGET_DIR="$t/elsewhere" CARGO_BUILD_RUSTFLAGS=-Cbad RUSTUP_HOME="$t/rustup" -- --live --out "$t/runs/r2e"
+check "r2 the build environment is an allowlist (no RUSTFLAGS, RUSTC_WRAPPER, CARGO_PROFILE_*, CARGO_TARGET_*, CARGO_BUILD_*, key)" bash -c \
+  '[[ $1 == 0 ]] && [[ "$(sed "s/=.*//" "$2" | grep -vxE "PWD|OLDPWD|SHLVL|_" | tr "\n" " ")" == "HOME PATH RUSTUP_HOME TMPDIR " ]]' _ "$rc" "$t/cargo.env"
+# row 6 (Codex M2): a FIFO in place of the run's copy is refused at once, not waited on
+# fix r3 row 10 (tests n1, Codex r2 minor 1): under a watchdog, so a blocking open fails the case
+# instead of hanging the suite. On the deadline the FIFO is opened read-write (a reader stuck in
+# open() then goes on) and only the PID this test started is ever killed, never by name.
+sc_watched() { # SECS FIFO, then sc's arguments (live, own --out); sets rc and late (1: the deadline passed)
+  local secs="$1" fifo="$2" envs=() p i=0; shift 2
+  while [[ "$1" != -- ]]; do envs+=("$1"); shift; done
+  shift
+  late=0
+  # Codex r3 #4: $p is the script itself (env execs it), not a wrapper subshell
+  env -i PATH="$t/cbin:$PATH" HOME="$t/home" TMPDIR="$t/tmp" SHOWCASE_UNRELATED="$sentinel" \
+    ${envs[@]+"${envs[@]}"} "$repo/scripts/showcase" "$@" >"$t/out" 2>&1 & p=$!
+  while kill -0 "$p" 2>/dev/null && ((i < secs * 10)); do sleep 0.1; i=$((i + 1)); done
+  if kill -0 "$p" 2>/dev/null; then
+    late=1
+    if [[ -p "$fifo" ]]; then exec 5<>"$fifo"; exec 5>&-; fi
+    i=0; while kill -0 "$p" 2>/dev/null && ((i < 50)); do sleep 0.1; i=$((i + 1)); done
+    kill "$p" 2>/dev/null || true
+    i=0; while kill -0 "$p" 2>/dev/null && ((i < 50)); do sleep 0.1; i=$((i + 1)); done
+    kill -KILL "$p" 2>/dev/null || true
+  fi
+  rc=0; wait "$p" 2>/dev/null || rc=$?
+}
+reset; printf '%s\n' "rm -f '$t/runs/r2f/arc'; mkfifo '$t/runs/r2f/arc'" >"$t/ctl/hook-solve"
+sc_watched 20 "$t/runs/r2f/arc" "${live_env[@]}" -- --live --out "$t/runs/r2f"
+check "r2 a FIFO swapped in for the copy stops the run before the next step, without hanging (exit 2, within 20 s)" bash -c \
+  '[[ $1 == 2 && $2 == 0 && "$(tr "\n" " " <<<"$3")" == "solve " ]] && grep -qF "SHA-256" "$4"' _ "$rc" "$late" "$(paid_calls)" "$t/out"
+# fix r3 row 1 (Codex r2 B1): a failed capability check never removes a run directory by a
+# pathname whose parent may have been renamed meanwhile. The failing check (help.hook) swaps the
+# parent for one holding a run directory of the same name with an arc and a lock of its own.
+reset; mkdir -p "$t/sw3/p"; touch "$t/ctl/no-calibrate"
+printf '%s\n' "mv '$t/sw3/p' '$t/sw3/p.moved'; mkdir -p '$t/sw3/p/r3c/lock'; echo other >'$t/sw3/p/r3c/arc'" >"$t/ctl/help.hook"
+sc "${live_env[@]}" -- --live --out "$t/sw3/p/r3c"
+check "r3 a parent swapped during the failed capability check: the replacement run directory is untouched (exit 2, named)" bash -c \
+  '[[ $1 == 2 && "$(cat "$2/arc")" == other && -d "$2/lock" && -z "$4" ]] && grep -qF "left in place" "$3"' \
+  _ "$rc" "$t/sw3/p/r3c" "$t/out" "$(paid_calls)"
+reset; touch "$t/ctl/no-calibrate"
+printf '%s\n' "echo extra >'$t/runs/r3x/extra'" >"$t/ctl/help.hook"
+sc "${live_env[@]}" -- --live --out "$t/runs/r3x"
+check "r3 a run directory holding more than its arc and lock is left whole, and named (exit 2)" bash -c \
+  '[[ $1 == 2 && -f "$2/extra" && -f "$2/arc" ]] && grep -qF "left in place" "$3"' _ "$rc" "$t/runs/r3x" "$t/out"
+# Codex r3 #3: a file inside the lock: nothing is removed (the arc copy is not unlinked first)
+reset; touch "$t/ctl/no-calibrate"
+printf '%s\n' "echo keep >'$t/runs/r3k/lock/keep'" >"$t/ctl/help.hook"
+sc "${live_env[@]}" -- --live --out "$t/runs/r3k"
+check "r3 a run directory whose lock is not empty is left whole, its arc copy kept, and named (exit 2)" bash -c \
+  '[[ $1 == 2 && -f "$2/lock/keep" && -f "$2/arc" ]] && grep -qF "left in place" "$3"' _ "$rc" "$t/runs/r3k" "$t/out"
+# fix r3 row 6 (security m1): an --out inside the repository typed in another case (a
+# case-insensitive filesystem) is refused like the exact path
+upper="$(dirname "$repo")/$(basename "$repo" | tr '[:lower:]' '[:upper:]')"
+if [[ "$upper" != "$repo" && -d "$upper" ]]; then
+  reset
+  live_refused "a run directory inside the tracked tree, typed in another case" "inside the tracked tree" --live --out "$upper/demo/run-case"
+  check "r3 nothing was created in the tree for the case-variant path" test ! -e "$repo/demo/run-case"
+else
+  ok "r3 case-variant run directory: skipped (case-sensitive filesystem)"
+fi
+# fix r3 row 2 (Codex r2 M2): a new name that git would read as pathspec magic is a plain name
+reset
+live_refused "a run directory whose first new name is git pathspec magic (:(top)runs)" "inside the tracked tree" \
+  --live --out "$repo/demo/:(top)runs/probe"
+check "r3 nothing was created for the pathspec-magic path" test ! -e "$repo/demo/:(top)runs"
+# row 10 (Codex B1, ordering): the run directory's parent is checked before any arc of the run runs
+reset; mkdir -p "$t/gw"; chmod 777 "$t/gw"
+sc "${live_env[@]}" -- --live --out "$t/gw/r2p"
+check "r2 a fresh run under a group/world-writable parent: refused before any arc command (exit 1, no run dir)" bash -c \
+  '[[ $1 == 1 && ! -e "$2/log" && ! -e "$3" ]] && grep -qF "group or world writable" "$4"' _ "$rc" "$t" "$t/gw/r2p" "$t/out"
+chmod 700 "$t/gw"
+reset
+sc "${live_env[@]}" -- --live --out "$t/gw/r2r"
+chmod 777 "$t/gw"; reset
+sc "${live_env[@]}" -- --live --serves-only "$t/gw/r2r"
+check "r2 a resume whose run directory's parent is group/world writable: refused before any arc command (exit 1)" bash -c \
+  '[[ $1 == 1 && ! -e "$2/log" ]] && grep -qF "group or world writable" "$3"' _ "$rc" "$t" "$t/out"
+chmod 700 "$t/gw"
+
+# B6: replay is unchanged: any --arc, no build, no clean tree, no identity recorded
+reset; echo x >"$repo/notes.txt"
+sc ARC_SHOWCASE_ARC_REVISION=junk -- --replay "$t/fx" --out "$t/runs/b6"
+check "B6 replay runs any --arc on a dirty tree: no build, no copy, no identity in run.json" bash -c \
+  '[[ $1 == 0 && $2 == "$3/bin/arc" ]] && [[ ! -e "$3/cargo.log" && ! -e "$4/arc" ]] && [[ "$(cat)" == none ]]' \
+  _ "$rc" "$(selfs)" "$t" "$t/runs/b6" <<<"$(ident "$t/runs/b6")"
+rm "$repo/notes.txt"
 
 # --- B3t: the sentinel and the key never reach an artifact ---------------------------------------
 check "no test artifact holds the unrelated sentinel or the key" bash -c \

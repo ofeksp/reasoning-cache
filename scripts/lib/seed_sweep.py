@@ -3,6 +3,12 @@ answer to every hit, one record and one summary. Standard library only, run as `
 scripts/seed-sweep (its header has the usage). Every paid step runs in scripts/showcase or here
 as `arc solve`, each under its seed's caps.env cap with its own ledger run id (B3c, B4c).
 
+Live, the sweep builds arc itself once (D75 b: `cargo build --release --locked -p arc-cli` on a
+clean tree at HEAD), keeps a private copy in the sweep directory, records its identity (revision,
+SHA-256) in sweep.json and hands that copy and identity to every seed's showcase
+(ARC_SHOWCASE_ARC_REVISION, ARC_SHOWCASE_ARC_SHA256); every variant solve runs the same copy. Before
+each seed and each variant solve the copy's hash and HEAD are checked again (a mismatch: Stop).
+
 Children run in their own process group (`start_new_session`), so on SIGINT or SIGTERM the
 sweep stops exactly the groups it started (never a kill by name or pattern, B4g): SIGTERM to the
 group, a grace period, SIGKILL, then it waits until no member is left.
@@ -10,6 +16,7 @@ group, a grace period, SIGKILL, then it waits until no member is left.
 
 import json
 import os
+import tempfile
 import re
 import signal
 import subprocess
@@ -19,13 +26,15 @@ from decimal import Decimal, InvalidOperation
 
 sys.dont_write_bytecode = True  # no __pycache__ next to the scripts
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from showcase_report import GOLDEN_REFUSED, Record, Refused, answer_of, write_new  # noqa: E402
+from showcase_report import (GOLDEN_REFUSED, Record, Refused, answer_of, cargo_executable, read_cargo_stream,  # noqa: E402
+                             sha256_regular, write_new)
 from sweep_report import (FUNC_RE, MAX_SEEDS, MICRO, REPO, SEED_NAME_RE, Unreadable,  # noqa: E402
                           Usage, cmd_report, ledger_path, read_caps, read_ledger, spend, worst_case)
 
 REFUSED_ENV = re.compile(r"ANTHROPIC_BASE_URL|ARC_MODEL_.*|ARC_EFFORT_.*|ARC_MAX_TOKENS_.*|ARC_RECORD|ARC_FIXTURES_DIR")
 BUDGET_RE = re.compile(r"[0-9]+(\.[0-9]{1,6})?")
 STREAM = 64 << 20  # a build's stderr (its trace) is read whole: the D66 summary is at its end
+BUILD_ENV = ("PATH", "HOME", "RUSTUP_HOME", "CARGO_HOME", "TMPDIR")  # fix r2: the live build's whole environment
 # Seconds between SIGTERM and SIGKILL of a child's group. Longer than arc's own cleanup after a
 # signal: `crates/arc-host/src/container.rs` `ContainerJobs::stop_all` waits up to its GRACE (30 s)
 # + 5 s = 35 s for the container runtime, whose CLI runs in its own process group (runner.rs), so
@@ -104,13 +113,14 @@ def alive(pgid):
         return True
 
 
-def run_child(argv, env, out, err):
+def run_child(argv, env, out, err, cwd=None):
     """The child's exit status (negative: the signal that ended it); Interrupted on a signal to the
     sweep, after the child's whole group is gone."""
     check_pending()
-    with open(out, "wb") as o, (open(err, "wb") if err else open(os.devnull, "wb")) as e:
+    with (open(out, "wb") if isinstance(out, str) else os.fdopen(os.dup(out.fileno()), "wb")) as o, \
+            (open(err, "wb") if err else open(os.devnull, "wb")) as e:
         p = subprocess.Popen(argv, env=env, stdin=subprocess.DEVNULL, stdout=o, stderr=e if err else subprocess.STDOUT,
-                             start_new_session=True)
+                             start_new_session=True, cwd=cwd)
     while True:
         if pending:
             stop_group(p)
@@ -202,6 +212,56 @@ def classify(run_dir, rc):
     return "done", None
 
 
+def sha256_of(path):
+    """D75 b: a regular file's SHA-256 (one read of the file, bounded by its size); None when it is
+    not a regular file (a symlink, a FIFO: refused without blocking, fix r2) or cannot be read."""
+    return sha256_regular(path)
+
+
+def tree_clean():
+    """D75 b: nothing modified, staged or untracked (ignored files do not count) in the repository,
+    and (fix r2, Codex M1) no tracked file marked assume-unchanged (a lower-case `git ls-files -v`
+    tag) or skip-worktree (`S`, `s`), whose edits git status does not show."""
+    if git("status", "--porcelain", "--untracked-files=all") != "":
+        return False
+    tags = git("ls-files", "-v")
+    return tags is not None and not re.search(r"(?m)^[a-zS]", tags)
+
+
+def out_allowed(out):
+    """D75 b: OUT (absolute, normalised) is outside the repository or at a path git ignores, so the
+    sweep's own output never makes the tree dirty."""
+    d, rest = out, []
+    while not os.path.isdir(d):
+        parent = os.path.dirname(d)
+        if parent == d:
+            return False
+        rest.insert(0, os.path.basename(d))
+        d = parent
+    full, repo = os.path.join(os.path.realpath(d), *rest), os.path.realpath(REPO)
+    # fix r2 (tests m7): realpath keeps the case as typed, so on a case-insensitive filesystem a
+    # path inside the repository can fail the prefix test; git, run from the existing part, names
+    # the work tree it is in, compared by file identity. Fix r3 (Codex r2 M2): each path git reads
+    # starts with ./, so a first name such as `:(top)runs` is a name, never pathspec magic
+    top = git_in(d, "rev-parse", "--show-toplevel")
+    if top is not None and same_file(top, repo):
+        if not rest:
+            return False if same_file(d, repo) else git_in(d, "check-ignore", "-q", "--", ".") is not None
+        return git_in(d, "check-ignore", "-q", "--", os.path.join(".", *rest)) is not None
+    if full == repo:
+        return False
+    if not full.startswith(repo + os.sep):
+        return True
+    return git("check-ignore", "-q", "--", os.path.join(".", os.path.relpath(full, repo))) is not None
+
+
+def same_file(a, b):
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
 class Sweep:
     def __init__(self, a):
         self.a, self.out = a, a["out"]
@@ -214,11 +274,14 @@ class Sweep:
         self.tag = f"sw-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{os.getpid()}-{os.urandom(3).hex()}"
         self.head = git("rev-parse", "HEAD") or "unknown"
         self.dirty = bool(git("status", "--porcelain"))
+        self.arc, self.identity = a["arc"], None  # live: the sweep's verified copy and its identity (D75 b)
 
     def write(self):
         doc = {"format": "arc-seed-sweep", "version": 1, "mode": self.mode, "head": self.head, "dirty": self.dirty,
                "budget": self.budget, "run_id_prefix": self.tag + "-", "spend": self.spent, "stop": self.stop,
                "seeds": self.entries}
+        if self.identity is not None:
+            doc["arc"] = self.identity
         tmp = os.path.join(self.out, "sweep.json.tmp")
         if os.path.lexists(tmp):
             os.unlink(tmp)
@@ -243,6 +306,56 @@ class Sweep:
             self.spent = {"usd": str(usd.quantize(MICRO)), "source": f"worst case (ledger unreadable: {e})", "open": 0}
         return usd
 
+    def build_arc(self):
+        """D75 b, live: build arc at HEAD of the clean tree (the build sees no key), check HEAD and
+        the tree did not change meanwhile, keep a private owner-only copy in the sweep directory
+        and record its identity. Any failure stops the sweep before its first paid step."""
+        rev = git("rev-parse", "--verify", "HEAD")
+        if not rev or not re.fullmatch(r"[0-9a-f]{40}", rev):
+            raise Stop("cannot read HEAD")
+        print(f"seed-sweep: building arc at {rev}", flush=True)
+        argv = ["cargo", "build", "--release", "--locked", "-p", "arc-cli", "--target-dir", os.path.join(REPO, "target"),
+                "--message-format=json-render-diagnostics"]
+        # fix r2 (security m3): only what cargo and rustup need; no RUSTFLAGS, RUSTC_WRAPPER,
+        # CARGO_BUILD_*, CARGO_TARGET_*, CARGO_PROFILE_* (they change the binary under HEAD's name)
+        env = {k: v for k, v in os.environ.items() if k in BUILD_ENV}
+        # an anonymous file held across the build (Codex r2 #1: no path under --out to swap)
+        with tempfile.TemporaryFile() as messages:
+            rc = run_child(argv, env, messages, os.path.join(self.out, "build.log"),
+                           cwd=REPO)  # this checkout's arc-cli, whatever the caller's directory (Codex r1a B2)
+            if rc != 0:
+                raise Stop(f"the release build of arc exited {rc} (see build.log)")
+            if git("rev-parse", "--verify", "HEAD") != rev or not tree_clean():
+                raise Stop("HEAD moved or the tree changed during the build (binary of unknown revision)")
+            # fix r2 (Codex B2): the executable cargo reports it built, never a fixed path (a cargo
+            # config's `build.target` leaves an older target/release/arc behind)
+            messages.seek(0)
+            text = read_cargo_stream(messages)
+        built = None if text is None else cargo_executable(text)
+        if built is None:
+            raise Stop("the build reported no single arc executable (binary of unknown location)")
+        dst = os.path.join(self.out, "arc.bin")  # not a seed name ([a-z0-9-]): no collision (Codex r1a M5)
+        with open(built, "rb") as src:
+            fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o700)
+            with os.fdopen(fd, "wb") as f:
+                for chunk in iter(lambda: src.read(1 << 20), b""):
+                    f.write(chunk)
+        sha = sha256_of(dst)
+        if sha is None:  # Codex r2 #3: never an identity without a hash
+            raise Stop("cannot hash the sweep's arc copy")
+        self.arc, self.identity = dst, {"revision": rev, "sha256": sha}
+        self.head, self.dirty = rev, False
+        self.write()
+
+    def check_arc(self, before):
+        """D75 b, live: before a paid step, HEAD is still the copy's revision and the copy is unchanged."""
+        if self.identity is None:
+            return
+        if git("rev-parse", "--verify", "HEAD") != self.identity["revision"]:
+            raise Stop(f"HEAD moved from {self.identity['revision']}, the revision of the sweep's arc (before {before})")
+        if sha256_of(self.arc) != self.identity["sha256"]:
+            raise Stop(f"the sweep's arc copy no longer matches its recorded SHA-256 (before {before})")
+
     def env(self, extra, unset=()):
         env = {k: v for k, v in os.environ.items() if k not in unset}
         env.update(extra)
@@ -254,12 +367,15 @@ class Sweep:
         os.mkdir(base, 0o700)
         prefix = f"{self.tag}-{i + 1:02d}-"
         argv = [os.path.join(REPO, "scripts", "showcase"), "--demo-dir", seed_dir, "--out", os.path.join(base, "run"),
-                "--arc", a["arc"]] + (["--live"] if self.mode == "live" else ["--replay", os.path.join(a["replay"], name)])
+                "--arc", self.arc] + (["--live"] if self.mode == "live" else ["--replay", os.path.join(a["replay"], name)])
         log = os.path.join(base, "showcase.log")
         print(f"seed-sweep: {name}: showcase", flush=True)
         extra = {"ARC_SHOWCASE_RUN_ID": prefix}
         if self.mode == "live":  # the showcase refuses a snapshot above it before any paid step (fix r3, row 1)
             extra["ARC_SHOWCASE_ADMITTED_USD"] = str(a["worst"][name])
+            # D75 b: the verified copy and its identity; the showcase checks the hash, HEAD and the tree
+            extra["ARC_SHOWCASE_ARC_REVISION"] = self.identity["revision"]
+            extra["ARC_SHOWCASE_ARC_SHA256"] = self.identity["sha256"]
         rc = run_child(argv, self.env(extra), log, None)
         state, reason = classify(os.path.join(base, "run"), rc)
         if state == "stop":
@@ -293,9 +409,10 @@ class Sweep:
             vid, file = m.group(1), rows[m.group(1)]["file"]
             if rec.read(f"inputs/{file}", 32768)[0] == query:
                 continue  # the seed's own S answer (no call)
+            self.check_arc(f"the variant solve {vid}")
             d = os.path.join(base, f"solve-{vid}")
             os.mkdir(d, 0o700)
-            argv = [self.a["arc"], "solve", "--question", os.path.join(run, "inputs", file),
+            argv = [self.arc, "solve", "--question", os.path.join(run, "inputs", file),
                     "--out", os.path.join(d, "transcript.txt")]
             unset = ("ARC_BUDGET_USD", "ARC_RECORD", "ARC_FIXTURES_DIR", "ARC_RUN_ID")
             if self.mode == "live":
@@ -335,8 +452,12 @@ class Stop(Exception):
 
 
 def git(*args):
+    return git_in(REPO, *args)
+
+
+def git_in(where, *args):
     try:
-        return subprocess.run(["git", "-C", REPO, *args], capture_output=True, text=True, check=True).stdout.strip()
+        return subprocess.run(["git", "-C", where, *args], capture_output=True, text=True, check=True).stdout.strip()
     except (OSError, subprocess.CalledProcessError):
         return None
 
@@ -349,7 +470,7 @@ def listdir(path):
 
 
 def parse(argv):
-    a = {"live": False, "replay": None, "out": None, "budget": None, "arc": os.path.join(REPO, "target", "release", "arc"),
+    a = {"live": False, "replay": None, "out": None, "budget": None, "arc": None,
          "seeds": [], "counts": {}, "worst": {}, "caps": {}}
     dirs, it = [], iter(argv)
     for x in it:
@@ -391,6 +512,15 @@ def parse(argv):
         # of them only (security M1, fix r3 row 4).
         if not os.environ.get("HOME", "").startswith("/"):
             raise Usage("live mode needs an absolute HOME (the budget guard's ledger is found from it)")
+        if a["arc"] is not None:  # D75 b
+            raise Usage("live mode builds and verifies its own arc: --arc is replay-only")
+        if not tree_clean():
+            raise Usage("live mode: the repository has modified, staged or untracked files, or files marked assume-unchanged or "
+                        "skip-worktree (commit them first: "
+                        "a live sweep records a clean revision)")
+        if not out_allowed(os.path.abspath(a["out"])):
+            raise Usage("live mode: the sweep directory is inside the tracked tree (put it outside the repository "
+                        "or under an ignored path such as runs/)")
     else:  # no recorded seed fixtures are committed yet: replay names its directory (fix r2, row 15)
         if not a["replay"]:
             raise Usage("replay needs --replay DIR (no recorded seed-sweep fixtures are committed)")
@@ -411,7 +541,7 @@ def parse(argv):
         if not a["live"] and not os.path.isdir(os.path.join(a["replay"], name)):
             raise Usage(f"no replay directory for seed {name}: {os.path.join(a['replay'], name)}")
         a["seeds"].append((name, os.path.abspath(d)))
-    a["arc"] = os.path.abspath(a["arc"])
+    a["arc"] = os.path.abspath(a["arc"] or os.path.join(REPO, "target", "release", "arc"))  # live: replaced by the build
     a["out"] = os.path.abspath(a["out"])
     return a
 
@@ -455,6 +585,8 @@ def main(argv):
     sw, code, current = Sweep(a), 0, None
     try:
         sw.write()
+        if sw.mode == "live":
+            sw.build_arc()
         for i, (name, d) in enumerate(a["seeds"]):
             check_pending()
             current = None
@@ -472,6 +604,7 @@ def main(argv):
                 raise Stop(f"seed {name} cannot be read again before it starts: {e}")
             if (now[0], now[2]) != (a["worst"][name], a["caps"][name]):
                 raise Stop(f"seed {name}: its caps or worst case changed since the pre-check (now ${now[0]})")
+            sw.check_arc(f"seed {name}")  # D75 b: the seed has not started (it stays `not run`)
             current = sw.entries[i]
             current.update(state="stopped", reason="in progress")
             sw.write()

@@ -142,7 +142,7 @@ async fn an_invalid_context_config_is_refused_at_open_before_any_call() {
     let fake = Arc::new(FakeTransport::new());
     let mut e = env(&free_client(&fake), roomy());
     e.context.load_min_score = 2.0;
-    let r = open_missing(e, &[]).await;
+    let r = open_missing(e).await;
     assert!(matches!(r, Err(OpenError::Context(_))), "{r:?}");
     assert_eq!(fake.calls(), 0);
 }
@@ -243,7 +243,7 @@ fn poll_once<F: Future>(fut: F) -> std::task::Poll<F::Output> {
 fn open_outside_a_runtime_keeps_the_runtime_error_as_its_source() {
     let fake = Arc::new(FakeTransport::new());
     let e = env(&free_client(&fake), roomy());
-    match poll_once(open_missing(e, &[])) {
+    match poll_once(open_missing(e)) {
         std::task::Poll::Ready(Err(e @ OpenError::Runtime(_))) => {
             assert!(std::error::Error::source(&e).is_some(), "{e:?}");
         }

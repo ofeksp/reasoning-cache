@@ -936,68 +936,110 @@ async fn t_model_mismatch_is_refused_at_open_and_s_may_differ() {
     assert_eq!(fake.calls(), 0);
 }
 
-/// Opens a missing store under `env` with `vars` as the environment.
-async fn open_missing(env: ServeEnv, vars: &[(&str, &str)]) -> Result<ServeSession, OpenError> {
+/// Opens a missing store under `env` (M5/15b: `open` reads no environment).
+async fn open_missing(env: ServeEnv) -> Result<ServeSession, OpenError> {
     let keys = crate::tests::private_tempdir();
     let key = StoreKey::at(&keys.path().join("store.key")).unwrap();
     let store = CacheStore::new(keys.path().join("no-such-store"), key);
-    let vars: BTreeMap<String, String> = (vars.iter())
-        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-        .collect();
-    ServeSession::open(store, env, move |k| vars.get(k).cloned()).await
+    ServeSession::open(store, env).await
 }
 
+/// A paid client over `fake` that records every exchange into `fixtures` (M5/15b A2), its
+/// guard capped at `run_cap` micro-dollars, its ledger in `ledger`.
+fn recording_client(
+    fake: &Arc<FakeTransport>,
+    ledger: &tempfile::TempDir,
+    fixtures: &tempfile::TempDir,
+    run_cap: u64,
+) -> Arc<LlmClient> {
+    let ledger_path = ledger.path().join("ledger.jsonl");
+    let guard = BudgetGuard::for_tests(BudgetConfig {
+        run_cap: MicroUsd(run_cap),
+        monthly_cap: MicroUsd(100_000_000),
+        run_id: format!("arc-serve-test:{}", ledger_path.display()),
+        ledger_path,
+        lock_timeout: Duration::from_secs(5),
+    })
+    .unwrap();
+    let secret = secrecy::SecretString::from("not-a-real-key-0123456789".to_owned());
+    let client = LlmClient::fake_paid_recording(
+        RoleConfigs::defaults(),
+        Arc::clone(fake),
+        guard,
+        fixtures.path(),
+        secret,
+    );
+    Arc::new(client.unwrap())
+}
+
+/// E1 and M5/15b (D75 a): the recording and run-cap refusals judge the client the session
+/// will use, never an environment (`open` takes none, so a lookup saying `ARC_RECORD=0` or
+/// `ARC_BUDGET_USD=5` cannot lift them).
 #[tokio::test]
 async fn live_session_refuses_recording_and_a_run_cap_below_the_serve_cap() {
     let fake = Arc::new(FakeTransport::new());
     let dir = crate::tests::private_tempdir();
-    let paid = paid_client(&fake, &dir, 5_000_000);
+    let fixtures = crate::tests::private_tempdir();
     let cap = MaxServeCost::from_usd(0.5).unwrap();
-    let r = open_missing(
-        env(&paid, cap),
-        &[("ARC_RECORD", "1"), ("ARC_BUDGET_USD", "5")],
-    );
+    // A2: a client that records is refused, whatever anything else says.
+    let recording = recording_client(&fake, &dir, &fixtures, 5_000_000);
+    assert!(recording.records_fixtures());
+    let r = open_missing(env(&recording, cap));
     assert!(matches!(r.await, Err(OpenError::Recording)));
-    let r = open_missing(env(&paid, cap), &[("ARC_BUDGET_USD", "0.10")]);
-    match r.await {
+    // A3: a client whose own guard is capped below the per-serve cap is refused with its cap.
+    let low = paid_client(&fake, &dir, 10_000);
+    match open_missing(env(&low, cap)).await {
         Err(OpenError::RunCapBelowServeCap { run_cap, cap }) => {
-            assert_eq!((run_cap, cap), (MicroUsd(100_000), MicroUsd(500_000)));
+            assert_eq!((run_cap, cap), (MicroUsd(10_000), MicroUsd(500_000)));
         }
         other => panic!("expected RunCapBelowServeCap, got {other:?}"),
     }
-    // Within the run cap and not recording, the open goes on to the store (missing here).
-    let r = open_missing(
-        env(&paid, cap),
-        &[("ARC_RECORD", "0"), ("ARC_BUDGET_USD", "0.5")],
-    );
+    // A4: not recording and within its own cap (exactly the serve cap), the open goes on to
+    // the store (missing here), with no environment at all.
+    let paid = paid_client(&fake, &dir, 500_000);
+    let r = open_missing(env(&paid, cap));
     assert!(matches!(r.await, Err(OpenError::Store(_))));
     // M5/10b2 B7: the explicit setting (`arc serve --record-fixtures`) lifts E1's refusal, and
-    // only that one: the run cap is still checked.
-    let mut recording = env(&paid, cap);
-    recording.record_fixtures = true;
-    let r = open_missing(
-        recording.clone(),
-        &[("ARC_RECORD", "1"), ("ARC_BUDGET_USD", "5")],
-    );
+    // only that one: the client's run cap is still checked.
+    let mut lifted = env(&recording, cap);
+    lifted.record_fixtures = true;
+    let r = open_missing(lifted);
     assert!(matches!(r.await, Err(OpenError::Store(_))));
-    let r = open_missing(
-        recording,
-        &[("ARC_RECORD", "1"), ("ARC_BUDGET_USD", "0.10")],
-    );
-    assert!(matches!(
-        r.await,
-        Err(OpenError::RunCapBelowServeCap { .. })
-    ));
-    // A free client never records and has no guard: neither is read.
+    let low_recording = recording_client(&fake, &dir, &fixtures, 100_000);
+    let mut lifted = env(&low_recording, cap);
+    lifted.record_fixtures = true;
+    match open_missing(lifted).await {
+        Err(OpenError::RunCapBelowServeCap { run_cap, .. }) => {
+            assert_eq!(run_cap, MicroUsd(100_000));
+        }
+        other => panic!("expected RunCapBelowServeCap, got {other:?}"),
+    }
+    // A free client never records and has no guard.
     let free = free_client(&fake);
-    let r = open_missing(env(&free, cap), &[("ARC_RECORD", "1")]);
+    let r = open_missing(env(&free, cap));
     assert!(matches!(r.await, Err(OpenError::Store(_))));
     // A calibration of another profile is refused before the store is read.
     let mut other = env(&free, cap);
     other.embedder_identity = EmbedderIdentity::for_tests(32);
     assert!(matches!(
-        open_missing(other, &[]).await,
+        open_missing(other).await,
         Err(OpenError::CalibrationProfile)
+    ));
+    assert_eq!(fake.calls(), 0);
+}
+
+/// M5/15b A4 (fix r2, reviewer-tests m5): the refusal order is unchanged: a client that both
+/// records and is capped below the serve cap is refused for recording first.
+#[tokio::test]
+async fn recording_is_refused_before_the_run_cap() {
+    let fake = Arc::new(FakeTransport::new());
+    let dir = crate::tests::private_tempdir();
+    let fixtures = crate::tests::private_tempdir();
+    let cap = MaxServeCost::from_usd(0.5).unwrap();
+    let both = recording_client(&fake, &dir, &fixtures, 10_000);
+    assert!(matches!(
+        open_missing(env(&both, cap)).await,
+        Err(OpenError::Recording)
     ));
     assert_eq!(fake.calls(), 0);
 }
@@ -1006,7 +1048,7 @@ async fn live_session_refuses_recording_and_a_run_cap_below_the_serve_cap() {
 fn open_without_tokio_returns_runtime_error() {
     let fake = Arc::new(FakeTransport::new());
     let e = env(&free_client(&fake), roomy());
-    let mut fut = std::pin::pin!(open_missing(e, &[]));
+    let mut fut = std::pin::pin!(open_missing(e));
     let waker = std::task::Waker::noop();
     let mut cx = std::task::Context::from_waker(waker);
     match fut.as_mut().poll(&mut cx) {

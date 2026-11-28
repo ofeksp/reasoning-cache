@@ -31,7 +31,8 @@ from decimal import ROUND_CEILING, ROUND_HALF_EVEN, ROUND_HALF_UP, Decimal, Inva
 
 sys.dont_write_bytecode = True  # no __pycache__ next to the scripts
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from showcase_report import NUM_RE, Record, Refused, answer_of, open_owned, path_of, same_answer, write_new  # noqa: E402
+from showcase_report import (NUM_RE, Record, Refused, Unread, answer_of, bare, json_value, open_owned, path_of,  # noqa: E402
+                             printed_text, same_answer, write_new)
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 SEED_NAME_RE = re.compile(r"[a-z0-9-]{1,64}")
@@ -156,8 +157,10 @@ def read_ledger(path):
     lines.pop()  # "" after the last newline, or a partial line being appended: ignored
     entries = {}
     for i, raw in enumerate(lines, 1):
-        try:
-            rec = json.loads(raw.decode("utf-8"), object_pairs_hook=_no_dups)
+        try:  # fix r3: json_value (deep nesting is a ValueError too); a non-object is never decoded
+            if not raw.lstrip(b" \t\r").startswith(b"{"):
+                raise ValueError("not an object")
+            rec = json_value(raw.decode("utf-8"), object_pairs_hook=_no_dups)
         except ValueError:
             raise Unreadable(f"ledger line {i} is not one JSON object")
         if not isinstance(rec, dict) or set(rec) - LINE_KEYS or type(rec.get("v")) is not int or rec["v"] != 1:
@@ -291,7 +294,7 @@ def load_sweep(path):
     if size > SWEEP_JSON_CAP:
         raise Refused(f"{path}/sweep.json is larger than 256 KiB")
     try:
-        doc = json.loads(raw.decode("utf-8"))
+        doc = json_value(raw.decode("utf-8"))  # fix r3: deep nesting is a ValueError too
     except ValueError:
         raise Refused(f"{path}/sweep.json is not valid JSON")
     seeds = doc.get("seeds") if isinstance(doc, dict) else None
@@ -437,7 +440,7 @@ class Seed:
             if self.solve["status"] == 0 and out is not None:
                 a = answer_of(out)[1]
                 self.solve["answer"] = None if a == "none" else clean(a, self.subs)
-                self.solve_raw = None if a == "none" else a
+                self.solve_raw = None if a == "none" else printed_text(a)
             self.cost["solve"] = self.micro(f"run/steps/{solve}")
         build = self.step_of("build")
         if build:
@@ -494,10 +497,10 @@ class Seed:
                 cal["min_score"] = score(parts[1])
         if cal["min_score"] is None:  # replay copies calibration.json: no stdout
             try:
-                doc = json.loads(self.rec.text("calibration.json", 65536))
+                doc = json_value(self.rec.text("calibration.json", 65536))
                 v = doc.get("min_score") if isinstance(doc, dict) else None
                 cal["min_score"] = score(repr(v)) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
-            except (Refused, ValueError, RecursionError):  # RecursionError: deep nesting (fix r2, row 13)
+            except (Refused, ValueError):  # deep nesting is a ValueError (json_value; fix r2 row 13, r3)
                 pass
         m = REFUSED_RE.search(err)
         if self.status(step) != 0:
@@ -548,8 +551,11 @@ class Seed:
                 v["differences"], v["differences_omitted"] = self.differences(out)
         b = re.search(r"^scores best=(\S+) ", out or "", re.M)
         v["best"] = score(b.group(1)) if b else None
-        v["answer"] = None if answer == "none" else clean(answer, self.subs)
-        raw = None if answer == "none" else answer
+        # fix r2 (Codex B5): `none` is the no-answer sentinel of a fallback only; a hit's missing
+        # line is an Unread and a decoded `"none"` is the cache's answer
+        missing = outcome != "hit" and answer == "none"
+        v["answer"] = None if missing else clean(answer, self.subs)
+        raw = None if missing else answer
         c = self.micro(f"run/steps/{step}", re.search(r"^cost total=\S+", out or "", re.M) and
                        re.search(r"^cost total=\S+", out or "", re.M).group(0))
         v["cost"] = usd(c)
@@ -572,7 +578,7 @@ class Seed:
             if st is not None and st.strip() == "0" and so is not None:
                 a = answer_of(so)[1]
                 s_answer = None if a == "none" else clean(a, self.subs)
-                s_raw = None if a == "none" else a
+                s_raw = None if a == "none" else printed_text(a)
             if st is not None:
                 sc = self.micro(f"solve-{vid}")
                 v["solve_cost"] = usd(sc)
@@ -580,23 +586,6 @@ class Seed:
         v["s_answer"] = s_answer
         v["verdict"] = verdict(raw, s_raw)
         return v
-
-
-CURRENCY = "$€£¥"
-
-
-def bare(answer):
-    """M5/13 A5: `answer` without at most one trailing `%` and at most one leading currency
-    symbol (also after a leading `-`), then trimmed: `54%` is `54`, `-$5` is `-5`. Unit words are
-    kept (`54 kg` stays as it is). Report-only: the showcase's golden check
-    (`showcase_report.same_answer`) does not use it."""
-    if answer.endswith("%"):
-        answer = answer[:-1]
-    sign = "-" if answer.startswith("-") else ""
-    rest = answer[len(sign):]
-    if rest[:1] and rest[0] in CURRENCY:
-        answer = sign + rest[1:]
-    return answer.strip()
 
 
 def finite(text):
@@ -621,6 +610,11 @@ def verdict(answer, s_answer):
     finite numbers in any spelling (`1e-8` against `1e-8%`) are correct; otherwise both sides
     are compared through `bare` only when both bare forms are plain decimals, else as given (the
     bare symbols `$` against `€`, or `$a` against `€a`, are unparsed)."""
+    if isinstance(answer, Unread):  # M5/15b C2: a cut or unparsed hit line is never correct
+        return "unparsed"
+    if isinstance(s_answer, Unread):  # fix r2 (Codex B4): a cut S answer is not one to match;
+        # fix r3 (Codex r3 #2): S printed no answer line at all: S's answer is missing (unknown)
+        return "unknown" if s_answer.why == "missing" else "unparsed"
     if s_answer is None:
         return "unknown"
     if answer is not None and bare(answer) == bare(s_answer) and finite(bare(answer)):

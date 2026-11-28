@@ -21,6 +21,8 @@ def w(path, data):
 
 
 def hit(answer_json, best, cost="$0.000700"):
+    # arc serve escapes the answer line (escaped_cut, M5/15b C1): `\` doubled
+    answer_json = answer_json.replace("\\", "\\\\")
     b = f"scores best={best} (entry 0) runner-up=none margin=n/a\n" if best is not None else ""
     return (f"outcome hit\nentry the total\ntemplate t\n{b}values [1]\nanswer total = {answer_json}\n"
             f"coverage witnessed\ncost total={cost} target={cost}\n")
@@ -181,12 +183,35 @@ sweep_json(c, "live", [("alpha", "done", None)])
 
 d = os.path.join(OUT, "d")  # verdicts on raw answers: equal for 120 characters, then different
 make_run(d, "theta", "replay", "Lee has 2 cats and 3 dogs. How many pets?", [
-    (hit("2", "1", "$0.000500"), 0, None, None),
+    (hit(json.dumps("c\\d"), "1", "$0.000500"), 0, None, None),  # fix r2: the seed's own S answer decoded too
     (hit(json.dumps("t" * 130 + "a"), "0.9", "$0.000500"), 0, "v02", (0, "answer " + "t" * 130 + "b\n")),
-], solve=dict(stdout="answer 2\n", run_id="sw-theta-solve"),
+    # M5/15b fix r2 (Codex B4): S's answer is compared decoded (arc solve doubles `\`): one
+    # backslash on both sides is correct; two in the cache against S's one is not
+    (hit(json.dumps("a\\b"), "0.9", "$0.000500"), 0, "v03", (0, "answer a\\\\b\n")),
+    (hit(json.dumps("a\\\\b"), "0.9", "$0.000500"), 0, "v04", (0, "answer a\\\\b\n")),
+    # fix r2 (Codex B5): a decoded "none" is the cache's answer; a hit without its answer line is
+    # unread, never S's missing answer
+    (hit(json.dumps("none"), "0.9", "$0.000500"), 0, "v05", (0, "answer 5\n")),
+    ("outcome hit\nentry the total\ncoverage witnessed\ncost total=$0.000500 target=$0.000500\n", 0, "v06",
+     (0, "answer none\n")),
+    # fix r2: a cut S answer never matches, even the cache's text equal to how it is shown
+    (hit(json.dumps("[cut] abc…[cut]"), "0.9", "$0.000500"), 0, "v07", (0, "answer abc…[cut]\n")),
+], solve=dict(stdout="answer c\\\\d\n", run_id="sw-theta-solve"),
    build=dict(stdout=OUTCOME.format("$0.140000"), stderr=D66_SMALL, run_id="sw-theta-build"),
    calibrate=dict(stdout="pass 0.75 a\nmiss 0.25 b\nmin_score 0.5\n"))
-sweep_json(d, "replay", [("theta", "done", None)], budget=None)
+# fix r3 (Codex r2 M2): an S solve with no answer line (here hit-shaped) is unknown, never the
+# placeholder text; the seed's own solve (variant 01, the same query) and a variant solve (03).
+# fix r3 (Codex r2 minor 2): the cache's text equals S's printed cut line, so only cut detection
+# keeps variant 02 from `correct`.
+MISSING = json.dumps("[missing] (no answer line)")
+make_run(d, "kappa", "replay", "Kim has 4 hats and 1 cap. How many?", [
+    (hit(MISSING, "1", "$0.000500"), 0, None, None),
+    (hit(json.dumps("abc…[cut]"), "0.9", "$0.000500"), 0, "v02", (0, "answer abc…[cut]\n")),
+    (hit(MISSING, "0.9", "$0.000500"), 0, "v03", (0, "outcome hit\ncoverage witnessed\n")),
+], solve=dict(stdout="outcome hit\ncoverage witnessed\n", run_id="sw-kappa-solve"),
+   build=dict(stdout=OUTCOME.format("$0.140000"), stderr=D66_SMALL, run_id="sw-kappa-build"),
+   calibrate=dict(stdout="pass 0.75 a\nmiss 0.25 b\nmin_score 0.5\n"))
+sweep_json(d, "replay", [("theta", "done", None), ("kappa", "done", None)], budget=None)
 
 e = os.path.join(OUT, "e")  # M5/13c C2: T's differences on equivalence fallbacks
 # 9 differences of 80 characters (over arc's 8) and a count: the cell hits both its 512-character

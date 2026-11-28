@@ -730,6 +730,29 @@ impl LlmClient {
         matches!(self.mode, Mode::Paid { .. })
     }
 
+    /// Whether this client writes fixtures (D75 a): true exactly for a paid client built in
+    /// record mode (`ARC_RECORD=1` through [`Self::live_from_env`], or
+    /// `fake_paid_recording`); false for replay, fake and plain paid clients. Fixed when the
+    /// client is built, so a caller judges recording by the client it will use.
+    pub fn records_fixtures(&self) -> bool {
+        matches!(
+            self.mode,
+            Mode::Paid {
+                recorder: Some(_),
+                ..
+            }
+        )
+    }
+
+    /// The run cap this client's budget guard enforces (D75 a): `Some` for a paid client
+    /// (every paid client has a guard), `None` for a free one (replay, fake).
+    pub fn run_cap(&self) -> Option<MicroUsd> {
+        match &self.mode {
+            Mode::Paid { guard, .. } => Some(guard.config().run_cap),
+            Mode::Free(_) => None,
+        }
+    }
+
     /// Send `req` for `role`.
     ///
     /// Paid: reserve the maximum cost (refused → nothing is sent), send with retries on one

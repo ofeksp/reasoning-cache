@@ -28,6 +28,10 @@
 #                     this seed (B6a: solve, build, every serve and the variant solves, a dollar
 #                     amount); the run refuses (exit 2) before any paid step when its snapshot's
 #                     worst case is above it (M5/12 fix r3, row 1)
+#   ARC_SHOWCASE_ARC_REVISION, ARC_SHOWCASE_ARC_SHA256  live, fresh runs: the identity of the binary
+#                     --arc names, verified by the caller (scripts/seed-sweep): no build; the run
+#                     refuses (exit 2) a revision other than HEAD, a dirty tree, or a copy whose SHA-256
+#                     differs. Both or neither; never with --serves-only. Ignored in replay
 #   ARC_SHOWCASE_RUN_ID  live: the prefix of each step's own ARC_RUN_ID (B3c; default
 #                     `showcase-`; 1 to 64 of A-Z a-z 0-9 . _ -, not `live-lite-...`). The id is
 #                     saved as RUN_DIR/steps/<step>/run_id before the step starts; an inherited
@@ -37,15 +41,36 @@
 #                     crates/arc-cli/tests/fixtures/mvp); calibration copies DIR/calibration.json
 #   --live            paid; only with ARC_SHOWCASE_LIVE=1, ARC_LIVE=1, ANTHROPIC_API_KEY, a new
 #                     --out, and none of ANTHROPIC_BASE_URL, ARC_MODEL_*, ARC_EFFORT_*,
-#                     ARC_MAX_TOKENS_*, ARC_RECORD, ARC_FIXTURES_DIR in the environment
-#   --out RUN_DIR     a directory that does not exist yet (default runs/showcase-<time>)
-#   --arc PATH        the arc binary (default target/release/arc)
+#                     ARC_MAX_TOKENS_*, ARC_RECORD, ARC_FIXTURES_DIR in the environment; the binary
+#                     rules below (D75 b)
+#   --out RUN_DIR     a directory that does not exist yet (default runs/showcase-<time>). Live: outside
+#                     the repository or at a path git ignores (runs/ is), so the run never dirties the tree
+#   --arc PATH        the arc binary, replay only (default target/release/arc); live refuses it unless
+#                     a caller hands its verified copy (ARC_SHOWCASE_ARC_*, below)
 #   --transcript FILE the build's transcript instead of `arc solve` (replay only, unless
 #                     caps.env says SOLVE_STEP=transcript, where it is required in both modes)
 #   --serves-only DIR re-run calibration and the serves on DIR's saved store; the run's
 #                     earlier calibrate/serve steps (and any calibrate/show/serve step left
 #                     unlisted by an interrupted run) move to DIR/superseded/<n>/. Live: the
 #                     caps and variants are the recorded --demo-dir's, and DIR/inputs must match
+#
+# Live binary (D75 b). The tree must be clean (`git status --porcelain --untracked-files=all`
+# empty, ignored files not counting, and no tracked file marked assume-unchanged or skip-worktree),
+# checked before the binary is chosen and again right before the first paid step. A fresh live run
+# builds arc itself (`cargo build --release --locked -p arc-cli --target-dir <repo>/target
+# --message-format=json-render-diagnostics` with only PATH, HOME, RUSTUP_HOME, CARGO_HOME and TMPDIR
+# in its environment), copies the arc executable cargo reports, and refuses if HEAD moved or the tree
+# changed during the build or no single arc executable was reported. RUN_DIR's parent must be the
+# user's and not group or world writable before any arc of the run runs. The verified binary is
+# copied to RUN_DIR/arc (0700); every arc command of the run (the calibrate --help check included)
+# uses that copy, and before every live step HEAD must still be its revision and the
+# copy's SHA-256 the recorded one (else exit 2 before the step). run.json records the identity as
+# `arc: {"revision": <40 hex>, "sha256": <64 hex>}` with `head` that revision and `dirty` false
+# (replay records none; readers accept a run.json without it). A live --serves-only builds nothing:
+# it uses RUN_DIR/arc and refuses (exit 2, before anything moves) a run without the identity
+# (recorded before D75: not resumable live), a HEAD other than the recorded revision, a dirty tree,
+# or a copy that is not a regular file or whose SHA-256 differs. Every refusal names its reason and
+# never prints the environment.
 #
 # One scripts/showcase per run directory: RUN_DIR/lock is an atomic `mkdir`, taken right after
 # a new RUN_DIR is created, or (--serves-only) once DIR's owner and mode are checked, and
@@ -74,7 +99,7 @@ if [[ "${1:-}" == report ]]; then
   exit
 fi
 
-mode=replay replay="" out="" arc="$repo/target/release/arc" transcript="" serves_only="" demo_dir="" check=0
+mode=replay replay="" out="" arc="$repo/target/release/arc" arc_given=0 transcript="" serves_only="" demo_dir="" check=0
 while (($#)); do
   case "$1" in
     --live) mode=live; shift ;;
@@ -82,7 +107,7 @@ while (($#)); do
     --replay|--out|--arc|--transcript|--serves-only|--demo-dir)
       (($# >= 2)) || die 2 "$1 needs a value"
       case "$1" in
-        --replay) replay="$2" ;; --out) out="$2" ;; --arc) arc="$2" ;;
+        --replay) replay="$2" ;; --out) out="$2" ;; --arc) arc="$2" arc_given=1 ;;
         --transcript) transcript="$2" ;; --serves-only) serves_only="$2" ;; --demo-dir) demo_dir="$2" ;;
       esac
       shift 2 ;;
@@ -233,6 +258,105 @@ if ((check)); then # B2c: the inputs' sizes too; nothing is created and no arc c
   exit 0
 fi
 
+# --- the binary's identity (D75 b) -------------------------------------------------------------
+lock="" stage="" # set once this process holds RUN_DIR/lock / a staging dir; the EXIT trap removes only those
+trap '[[ -z "$lock" ]] || rmdir "$lock" 2>/dev/null || true; [[ -z "$stage" ]] || rm -rf "$stage"' EXIT
+trap 'exit 130' INT # run after the running step ends; the EXIT trap then releases the lock (M5/12 B4g)
+trap 'exit 143' TERM
+tree_clean() { # nothing modified, staged or untracked (ignored files do not count) anywhere in the repository
+  local s
+  s="$(git -C "$repo" status --porcelain --untracked-files=all 2>/dev/null)" && [[ -z "$s" ]] || return 1
+  # fix r2 (Codex M1): no tracked file marked assume-unchanged (lower-case tag) or skip-worktree
+  # (S, s): git status does not show an edit to one, so it could enter the build unseen
+  s="$(git -C "$repo" ls-files -v 2>/dev/null)" || return 1
+  ! LC_ALL=C grep -q '^[a-zS]' <<<"$s"
+}
+build_env=() # fix r2 (security m3): the live build sees only what cargo and rustup need, no
+# RUSTFLAGS, RUSTC_WRAPPER, CARGO_BUILD_*, CARGO_TARGET_*, CARGO_PROFILE_* (they change the binary
+# while the identity still names HEAD) and no key
+for v in PATH HOME RUSTUP_HOME CARGO_HOME TMPDIR; do [[ -z "${!v+x}" ]] || build_env+=("$v=${!v}"); done
+head_rev() { git -C "$repo" rev-parse --verify -q HEAD 2>/dev/null || true; }
+sha_of() { py sha256 "$1" 2>/dev/null; } # one read of the file; empty when it cannot be read
+out_allowed() { # PATH: outside the repository, or at a path git ignores (a live run's output never dirties the tree)
+  local d="$1" rest="" full
+  case "$d" in /*) ;; *) d="$repo/$d" ;; esac
+  while [[ "$d" == */ && "$d" != / ]]; do d="${d%/}"; done
+  while [[ ! -d "$d" ]]; do # the part that does not exist yet: plain names only
+    case "${d##*/}" in . | .. | "") return 1 ;; esac
+    rest="/${d##*/}$rest" d="$(dirname "$d")"
+  done
+  d="$(cd -P "$d" 2>/dev/null && pwd -P)" || return 1
+  # fix r3 (security m1): pwd -P keeps the case as typed, so on a case-insensitive filesystem a path
+  # inside the repository can fail the prefix test below; git, run from the existing part, names
+  # the work tree it is in, compared by file identity (as scripts/lib/seed_sweep.py out_allowed).
+  # Each path starts with ./ (Codex r2 M2): a first name such as `:(top)runs` is a name, not git magic.
+  local top
+  top="$(git -C "$d" rev-parse --show-toplevel 2>/dev/null)" || top=""
+  if [[ -n "$top" && "$top" -ef "$repo" ]]; then
+    if [[ -z "$rest" ]]; then
+      [[ "$d" -ef "$repo" ]] && return 1
+      git -C "$d" check-ignore -q -- .
+    else
+      git -C "$d" check-ignore -q -- "./${rest#/}"
+    fi
+    return
+  fi
+  full="${d%/}$rest"
+  case "$full" in
+    "$repo") return 1 ;;
+    "$repo"/*) git -C "$repo" check-ignore -q -- "./${full#"$repo"/}" ;;
+    *) return 0 ;;
+  esac
+}
+arc_rev="" arc_sha="" first_paid=1
+verify_arc() { # STEP PAID: before every live step, the run's copy is the verified binary (B2)
+  [[ "$(head_rev)" == "$arc_rev" ]] ||
+    die 2 "live mode: HEAD moved from $arc_rev, the revision the run's arc was built from (stopped before step $1)"
+  if ((first_paid && $2)); then # B1: the tree again, right before the first paid step (one with a cap)
+    tree_clean || die 2 "live mode: the repository has modified, staged or untracked files, or files marked assume-unchanged or skip-worktree, before the first paid step (commit them first)"
+    first_paid=0
+  fi
+  [[ "$(sha_of "$arc")" == "$arc_sha" ]] ||
+    die 2 "live mode: the run's arc copy no longer matches its recorded SHA-256 (stopped before step $1)"
+}
+
+parent_safe() { # DIR (default: the run directory's parent) is the user's and not group or world writable
+  perl -e '@s = stat shift; exit(@s && $s[4] == $< && !($s[2] & 022) ? 0 : 1)' "${1:-$(dirname "$run")}"
+}
+file_id() { perl -e '@s = lstat shift; print "$s[0]:$s[1]" if @s' "$1"; } # device:inode, empty if absent
+run_id="" # a fresh run's directory as created (file_id), for discard_run
+discard_run() { # fix r3 (Codex r2 B1): a fresh run's directory, holding only its arc copy and its
+  # lock, removed entry by entry from inside it and only while it is the directory this run made
+  # (same device and inode): never a recursive removal by a pathname whose parent may have been
+  # renamed meanwhile. chdir("..") is the directory's real parent, wherever it now is.
+  [[ -n "$run_id" ]] && perl -e '
+    my ($run, $id) = @ARGV;
+    chdir $run or exit 1;
+    my @s = stat "."; exit 1 unless @s && "$s[0]:$s[1]" eq $id;
+    opendir(my $dh, ".") or exit 1;
+    my @e = sort grep { $_ ne "." && $_ ne ".." } readdir $dh;
+    exit 1 unless "@e" eq "arc lock";
+    # Codex r3 #3: nothing is removed unless all of it can be (arc a plain file, lock an empty directory)
+    exit 1 unless -f "arc" && !-l "arc" && -d "lock" && !-l "lock";
+    opendir(my $lh, "lock") or exit 1;
+    exit 1 if grep { $_ ne "." && $_ ne ".." } readdir $lh;
+    unlink "arc" or exit 1;
+    rmdir "lock" or exit 1;
+    chdir ".." or exit 1;
+    (my $base = $run) =~ s{.*/}{};
+    my @t = lstat $base; exit 1 unless @t && "$t[0]:$t[1]" eq $id;
+    rmdir $base or exit 1;' "$run" "$run_id"
+}
+need_calibrate() { # live: the run's arc has `arc calibrate` (10b2); a fresh run's own new directory goes
+  env -u ANTHROPIC_API_KEY "$arc" calibrate --help >/dev/null 2>&1 && return 0
+  if [[ -z "$serves_only" ]]; then
+    lock="" # discard_run removes it, or it stays with the directory: the EXIT trap never follows $run
+    discard_run ||
+      die 2 "live mode needs \`arc calibrate\` (10b2); $run was left in place (it is no longer the directory this run created, or holds more than its arc copy and lock): check and remove it"
+  fi
+  die 2 "live mode needs \`arc calibrate\` (10b2)"
+}
+
 # --- live refusals (exit 2, nothing run) ------------------------------------------------------
 if [[ "$mode" == live ]]; then
   for v in $(compgen -e); do
@@ -247,17 +371,68 @@ if [[ "$mode" == live ]]; then
     [[ -n "$out" ]] || die 2 "live mode needs --out naming a new directory"
     [[ -e "$out" || -L "$out" ]] && die 2 "--out exists: $out"
   fi
-  env -u ANTHROPIC_API_KEY "$arc" calibrate --help >/dev/null 2>&1 || die 2 "live mode needs \`arc calibrate\` (10b2)"
+  # D75 b: the tree first, then the binary (built here, handed by scripts/seed-sweep, or the run's own copy)
+  handed=0
+  if [[ -n "${ARC_SHOWCASE_ARC_REVISION+x}${ARC_SHOWCASE_ARC_SHA256+x}" ]]; then
+    [[ -z "$serves_only" ]] || die 2 "--serves-only takes no handed arc (ARC_SHOWCASE_ARC_*): a live resume uses the run's own copy"
+    [[ "${ARC_SHOWCASE_ARC_REVISION-}" =~ ^[0-9a-f]{40}$ && "${ARC_SHOWCASE_ARC_SHA256-}" =~ ^[0-9a-f]{64}$ ]] ||
+      die 2 "ARC_SHOWCASE_ARC_REVISION and ARC_SHOWCASE_ARC_SHA256 must both be set (40 and 64 lowercase hex)"
+    ((arc_given)) || die 2 "a handed arc identity (ARC_SHOWCASE_ARC_*) needs --arc naming that binary"
+    handed=1
+  elif ((arc_given)); then
+    die 2 "live mode builds and verifies its own arc: --arc is replay-only (scripts/seed-sweep hands its verified copy with ARC_SHOWCASE_ARC_*)"
+  fi
+  tree_clean || die 2 "live mode: the repository has modified, staged or untracked files, or files marked assume-unchanged or skip-worktree (commit them first: a live run records a clean revision)"
+  out_allowed "${serves_only:-$out}" ||
+    die 2 "live mode: the run directory is inside the tracked tree (put it outside the repository or under an ignored path such as runs/)"
+  rev="$(head_rev)"
+  [[ "$rev" =~ ^[0-9a-f]{40}$ ]] || die 2 "live mode: cannot read HEAD"
+  if [[ -n "$serves_only" ]]; then # B4: the run's own copy, nothing built
+    [[ "${old%% *}" == live ]] || die 2 "--serves-only: $run is a ${old%% *} run; resume it in that mode"
+    ident="$(py identity "$run" 2>/dev/null)" ||
+      die 2 "--serves-only: $run records no arc identity (recorded before D75): it cannot be resumed live"
+    read -r arc_rev arc_sha <<<"$ident"
+    [[ "$arc_rev" == "$rev" ]] ||
+      die 2 "--serves-only: the run's arc was built from $arc_rev, not HEAD $rev (binary of another revision)"
+    [[ -f "$run/arc" && ! -L "$run/arc" ]] || die 2 "--serves-only: the run's arc copy is not a regular file"
+    [[ "$(sha_of "$run/arc")" == "$arc_sha" ]] ||
+      die 2 "--serves-only: the run's arc copy differs from its recorded SHA-256"
+    arc="$run/arc"
+  else
+    stage="$(mktemp -d)" || die 2 "cannot create a staging directory"
+    if ((handed)); then # B5: verified once by the sweep; here the revision, the tree and the hash
+      arc_rev="$ARC_SHOWCASE_ARC_REVISION" arc_sha="$ARC_SHOWCASE_ARC_SHA256"
+      [[ "$arc_rev" == "$rev" ]] ||
+        die 2 "the handed arc was built from $arc_rev, not HEAD $rev (binary of another revision)"
+      [[ -f "$arc" ]] && cp -- "$arc" "$stage/arc" || die 2 "cannot copy the handed arc"
+    else # B1: built here, from HEAD of a clean tree
+      # fix r2 (Codex B2): the binary copied is the one cargo reports it built (a `build.target` in
+      # a cargo config puts it under target/<triple>/, leaving an older target/release/arc behind)
+      env -i ${build_env[@]+"${build_env[@]}"} cargo build --release --locked -p arc-cli --target-dir "$repo/target" \
+        --message-format=json-render-diagnostics >"$stage/cargo.json" ||
+        die 2 "live mode: the release build failed"
+      [[ "$(head_rev)" == "$rev" ]] && tree_clean ||
+        die 2 "live mode: HEAD moved or the tree changed during the build (binary of unknown revision)"
+      built="$(py cargo-exe "$stage/cargo.json")" ||
+        die 2 "live mode: the build reported no single arc executable (binary of unknown location)"
+      cp -- "$built" "$stage/arc" || die 2 "cannot copy the built arc"
+      arc_rev="$rev" arc_sha="$(sha_of "$stage/arc")"
+    fi
+    chmod 700 "$stage/arc"
+    [[ -n "$arc_sha" && "$(sha_of "$stage/arc")" == "$arc_sha" ]] ||
+      die 2 "the arc copy's SHA-256 differs from the identity it was handed with"
+    arc="$stage/arc"
+  fi
+  # fix r2 (Codex B1 ordering): the run's own directory checks come before any arc of the run runs
+  # (a fresh run's: below, once the directory exists)
+  [[ -z "$serves_only" ]] || parent_safe || die 1 "preflight: $(dirname "$run") is not yours or is group or world writable"
+  [[ -z "$serves_only" ]] || need_calibrate
 else
   replay="$(abspath "${replay:-crates/arc-cli/tests/fixtures/mvp}")"
   [[ -d "$replay" ]] || die 2 "no replay directory: $replay"
 fi
 
 # --- the run directory ------------------------------------------------------------------------
-lock="" # set once this process holds RUN_DIR/lock; the EXIT trap removes only that one
-trap '[[ -z "$lock" ]] || rmdir "$lock" 2>/dev/null || true' EXIT
-trap 'exit 130' INT # run after the running step ends; the EXIT trap then releases the lock (M5/12 B4g)
-trap 'exit 143' TERM
 lock_run() { # one script per run directory. mkdir is atomic and fails on any existing name,
   # a symlink included (never followed), so two scripts cannot both pass
   if ! mkdir "$run/lock" 2>/dev/null; then
@@ -279,8 +454,21 @@ if [[ -n "$serves_only" ]]; then # $run, its owner check and $old: above (B2d)
 else
   out="$(abspath "${out:-runs/showcase-$(date -u +%Y%m%dT%H%M%SZ)}")"
   [[ -e "$out" || -L "$out" ]] && die 2 "--out exists: $out"
-  mkdir -p "$(dirname "$out")" && mkdir "$out" && run="$(cd "$out" && pwd -P)"
+  mkdir -p "$(dirname "$out")" || die 1 "cannot create $(dirname "$out")"
+  # fix r2 (Codex B1 ordering; Codex r2 #2): a live run's parent is checked before the run exists
+  # (nothing to clean up through a parent someone else can change) and before any arc runs
+  [[ -z "$stage" ]] || parent_safe "$(dirname "$out")" || die 1 "preflight: $(dirname "$out") is not yours or is group or world writable"
+  mkdir "$out" && run="$(cd "$out" && pwd -P)"
+  run_id="$(file_id "$run")" # fix r3: what discard_run may remove
   lock_run # a fresh directory of ours (umask 077)
+  if [[ -n "$stage" ]]; then # B2: the run's private copy; every arc command of the run uses it
+    # (fix r2, Codex minor 1: the capability check runs the installed copy, not the staging one)
+    cp -- "$stage/arc" "$run/arc" && chmod 700 "$run/arc" || die 2 "cannot copy arc into $run"
+    [[ "$(sha_of "$run/arc")" == "$arc_sha" ]] || die 2 "the run's arc copy differs from the verified binary"
+    arc="$run/arc"
+    rm -rf "$stage" && stage=""
+    need_calibrate
+  fi
   mkdir "$run/steps" "$run/home"
   mkdir -p "$run/inputs/variants" # the snapshot: the named inputs only, never the whole folder
   for f in caps.env query.txt golden.txt variants.tsv dev.tsv; do
@@ -320,13 +508,17 @@ if [[ "$mode" == live ]]; then # M5/12 fix r3, row 1: what the run uses is what 
 fi
 if [[ -n "$serves_only" ]]; then # the record keeps the build's provenance
   read -r _ head dirty _ <<<"$old"
+elif [[ "$mode" == live ]]; then # D75 b: the binary's revision, of a clean tree
+  head="$arc_rev" dirty=false
 else
   head="$(git -C "$repo" rev-parse HEAD 2>/dev/null || echo unknown)"
   dirty=false
   [[ -n "$(git -C "$repo" status --porcelain 2>/dev/null)" ]] && dirty=true
 fi
 golden_refused=- # B3a: why S's answer could not be the golden (run.json `golden_refused`), else -
-record() { py record "$run" "$mode" "$head" "$dirty" "${replay:--}" "$demo_rel" "$golden_refused" ${steps[@]+"${steps[@]}"}; }
+arc_ident=-
+[[ "$mode" == replay ]] || arc_ident="$arc_rev:$arc_sha" # D75 b: run.json's `arc`
+record() { py record "$run" "$mode" "$head" "$dirty" "${replay:--}" "$demo_rel" "$golden_refused" "$arc_ident" ${steps[@]+"${steps[@]}"}; }
 
 # --- live preflight (exit 1, nothing sent) ----------------------------------------------------
 preflight() { # no preflight command sees the key
@@ -376,6 +568,9 @@ run_step() {
   while [[ "$1" != -- ]]; do envs+=("$1"); shift; done
   shift
   dir="$run/steps/$(printf '%02d' $((${#steps[@]} + 1)))-$name"
+  local e paid=0
+  for e in ${envs[@]+"${envs[@]}"}; do [[ "$e" == ARC_BUDGET_USD=* ]] && paid=1; done
+  [[ "$mode" == replay ]] || verify_arc "${dir##*/}" "$paid" # D75 b: before every live step, before its record
   mkdir "$dir" && printf '%s\n' "$@" >"$dir/argv" || die 1 "cannot write the step record $dir"
   if [[ "$mode" == live ]]; then # B3c: the step's own ledger id, saved before it starts
     envs+=("ARC_RUN_ID=$run_prefix$run_tag-${dir##*/}")
