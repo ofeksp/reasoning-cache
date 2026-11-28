@@ -61,7 +61,7 @@ n/a (tooling, recording and money rules; no paper concept changes). §2.2.2's se
 unchanged.
 
 ## Acceptance criteria
-State behaviour, not mechanism; the notes under each item list acceptable mechanisms only as hints.
+State behaviour, not mechanism; where a mechanism is named it is one acceptable option.
 
 ### (a) The session judges the client it uses (item 1)
 - [ ] A1. `arc-llm` exposes, on `LlmClient`, whether the client writes fixtures (true exactly for a
@@ -74,53 +74,71 @@ State behaviour, not mechanism; the notes under each item list acceptable mechan
 - [ ] A3. `open` refuses (`OpenError::RunCapBelowServeCap`) a paid client whose own guard run cap is
   below `max_serve_cost`, whatever the lookup says (a client capped at $0.01 with a lookup saying
   `ARC_BUDGET_USD=5` is refused; the error carries the client's cap).
-- [ ] A4. The lookup can no longer make `open` accept what the client says must be refused. If the
-  lookup parameter is kept, a lookup that says recording on or a lower cap may still refuse (more
-  refusals only); if it is removed, `arc serve` and every caller in the workspace are updated and
-  the doc comment says what `open` reads. Every existing refusal, its order relative to the other
-  E1 refusals, and `arc serve`'s behaviour (including `--record-fixtures` on a committed showcase
+- [ ] A4. The recording and run-cap decisions come only from the client: a paid client that does
+  not record and whose guard cap covers `max_serve_cost` opens with an empty lookup (`|_| None`),
+  so the lookup's `OpenError::Guard` refusal for a missing `ARC_BUDGET_USD` no longer applies (a
+  paid client cannot exist without a guard). Whether the lookup parameter is removed or kept for
+  something else is the implementer's choice; if removed, `arc serve` and every workspace caller
+  are updated, and in either case the doc comment says what `open` reads. Tests that put the cap
+  only in the lookup are moved to the client's guard. Every other E1 refusal, the order of the
+  refusals, and `arc serve`'s behaviour (including `--record-fixtures` on a committed showcase
   variant) are unchanged.
 - [ ] A5. The PLAN Follow-ups row for this defect is named in the PR as closed (the manager removes
   it).
 
 ### (b) A live recording names and verifies its binary (item 2)
-- [ ] B1. `scripts/showcase --live` runs no paid step (nor any `arc` command that could spend) with an
-  `arc` binary that is not built from the repository's current `HEAD` with a clean working tree.
-  "Clean": no modified, staged or untracked (non-ignored) file anywhere in the repository, checked
-  before the binary is chosen and again right before the first paid step. A refusal exits 2 before
-  any paid step, with a message naming the reason (dirty tree, binary of another revision, binary
-  of unknown revision) and never printing the environment.
-- [ ] B2. The run cannot switch binaries partway: every `arc` command of a live run (first run and
-  `--serves-only` resume alike) uses the one verified binary, and a binary replaced on disk after
-  verification is either not used or detected and refused before the next paid step.
-- [ ] B3. `run.json` of a live run records the binary's identity: the revision it was built from
-  and the SHA-256 of the file that ran (field name and shape: the implementer's, documented in the
-  `scripts/showcase` header). A replay run may record it too or record none; readers
-  (`showcase_report.py`, `sweep_report.py`, `e2e_mvp`) accept a `run.json` without it, so the
-  committed recording still loads unchanged.
-- [ ] B4. A live `--serves-only` resume refuses (exit 2, before any paid step) when the current
-  `HEAD` or the binary's identity differs from what the run's `run.json` records, so one run never
-  mixes two binaries; a run recorded before this slice (no identity) cannot be resumed live.
-- [ ] B5. `scripts/seed-sweep --live` applies the same rule once for the whole sweep: every seed's
-  showcase and every variant solve it runs uses the same verified binary, `sweep.json` records its
-  identity, and a binary that changes during the sweep stops the sweep before the next paid step
-  (as a refused input, exit 2, or the sweep's failed-step stop: the implementer's choice, in the
-  header).
+Definitions for (b). **Identity**: the pair (git revision the binary was built from, SHA-256 of
+the binary file). **Clean tree**: `git status` shows no modified, staged or untracked non-ignored
+file anywhere in the repository. **Verified**: the binary is shown to be built from the current
+`HEAD` of a clean tree, either because the live path builds it itself (`cargo build --release
+--locked -p arc-cli` on a clean tree at `HEAD`) or because `arc` embeds, at build time, both its
+revision and whether its tree was clean, in a way cargo rebuilds when either changes (a build
+script that reads `git` but whose rerun triggers miss a commit or an edit is not acceptable: it can
+report a stale state). Reading an embedded revision runs the binary: that call gets an environment
+without the API key and is not a paid step. The implementer picks one mechanism and records it in
+D75 b.
+- [ ] B1. `scripts/showcase --live` runs no paid step (nor any `arc` command that could spend) unless
+  the tree is clean and the binary is verified; the tree is checked before the binary is chosen and
+  again right before the first paid step. A live run's directory (`--out`) must be outside the
+  repository or under an ignored path (today `/runs/`), else the run refuses, so the run's own
+  output never makes the tree dirty. A refusal exits 2 before any paid step, with a message naming
+  the reason (dirty tree, binary of another revision, binary of unknown revision or built from a
+  dirty tree, run directory inside the tracked tree) and never printing the environment.
+- [ ] B2. Once verified, the binary is fixed for the run: the run keeps a private copy of it in the
+  run directory (owner-only) and every `arc` command of the run uses that copy; its SHA-256 is
+  checked against the recorded identity before every paid step, and a mismatch stops the run
+  before that step.
+- [ ] B3. `run.json` of a live run records the identity (field name and shape: the implementer's,
+  documented in the `scripts/showcase` header). A replay run may record it too or record none;
+  readers (`showcase_report.py`, `sweep_report.py`, `e2e_mvp`) accept a `run.json` without it, so
+  the committed recording still loads unchanged.
+- [ ] B4. A live `--serves-only` resume uses the run's own private copy (it builds nothing) and
+  refuses (exit 2, before any paid step) when the current `HEAD` differs from the recorded
+  revision, the tree is not clean, or the copy's SHA-256 differs from the recorded one. A run
+  recorded before this slice (no identity) cannot be resumed live.
+- [ ] B5. `scripts/seed-sweep --live` checks the tree and verifies the binary once for the whole
+  sweep, keeps its own private copy in the sweep directory, and records the identity in
+  `sweep.json`. Every seed's showcase is handed that copy and its identity: the showcase checks the
+  hash (and the tree and `HEAD`) and does not build or re-verify the revision itself, and records
+  the same identity in its `run.json`. Every variant solve the sweep runs uses the same copy. A
+  hash mismatch or a moved `HEAD` before a seed or a variant solve stops the sweep before that
+  paid step (exit 2 as a refused input, or the sweep's failed-step stop: the implementer's choice,
+  in the header). The sweep's `--out` follows B1's rule for the run directory.
 - [ ] B6. Replay mode (`scripts/showcase` and `scripts/seed-sweep` without `--live`, and `e2e_mvp`)
   is unchanged: `--arc PATH` still runs any binary, no build is forced, no clean tree is required.
 - [ ] B7. The live path stays testable without a real build or the API: `scripts/tests/showcase.test.sh`
-  and `scripts/tests/seed-sweep.test.sh` cover B1, B2, B4 and B5 with stubs.
-  *Acceptable mechanisms (hints):* the live path builds the binary itself
-  (`cargo build --release --locked -p arc-cli` at `HEAD`, then a private copy whose hash is
-  recorded), or `arc` embeds its build revision (for example a build-time variable cargo tracks)
-  and the script verifies it against `HEAD`. A `git`-reading `build.rs` whose rerun triggers miss a
-  commit is not acceptable (it can report a stale revision).
+  and `scripts/tests/seed-sweep.test.sh` cover B1, B2, B4 and B5 with stubs (a stub `cargo` or a
+  stub `arc` that reports a revision, as the mechanism requires).
 
 ### (c) The report reads a hit's answer exactly (item 3)
 - [ ] C1. On a hit, the reports recover exactly the JSON value `arc serve` printed, for any output
-  description and any value: a ` = ` inside the description, inside a text value, or both; a text
+  description and any value that fits an uncut line (`MAX_LINE_BYTES`, 1024 escaped bytes; a longer
+  value is a cut line, C2): a ` = ` inside the description, inside a text value, or both; a text
   value with `"`, `\` or a control character (reversing `escaped_cut`'s escaping); a number; a list
-  or record. A text value is compared as its decoded string; any other value as before.
+  or record. The value is the text after the leftmost ` = ` whose remainder, unescaped, is one
+  complete JSON value (an unescaped `"` cannot sit inside a JSON string, so at most one split can
+  qualify in a line `arc serve` prints; the tests include a line where an earlier split fails). A
+  text value is compared as its decoded string; any other value as before.
 - [ ] C2. A hit line cut by `CUT_MARKER`, or one whose value cannot be recovered as complete JSON, is
   never scored as correct or as matching an expected answer: the summary shows it as cut or
   unparsed.
@@ -131,13 +149,19 @@ State behaviour, not mechanism; the notes under each item list acceptable mechan
   with the recording stays as it is).
 
 ### (d) A correct fallback is not a mismatch (item 4)
-- [ ] D1. The showcase summary reports variant 07 of the committed recording (expected `90`, S
-  answered `90 km/h`) as matching, and still reports a mismatch when S's fallback answer is a
-  different number (`95 km/h` against `90`) or not a number. The rule is written in the
-  `showcase_report.py` docstring and in D75 d; it applies to fallback answers (S's free text) and
-  does not loosen the hit comparison or the golden checks. Fixing the expectation in
-  `demo/showcase/variants.tsv` instead is acceptable only together with a comparison that would
-  not flag the next recording's equally correct wording (`90`, `90 km/h`, `90 km per hour`).
+- [ ] D1. A fallback's answer (S's free text, on the `answer` line after reversing `escaped_cut`)
+  matches an expected number when, after removing at most one leading currency symbol (also after
+  a leading `-`) and at most one trailing `%` (the sweep's `bare`), it is exactly a plain decimal
+  (`-?[0-9]+(\.[0-9]+)?`) equal to the expectation by decimal compare, optionally followed by one
+  space and a unit of one to three words made only of letters and `/` (`km/h`, `km per hour`,
+  `dollars`). Anything else is a mismatch: a line ending in `CUT_MARKER`, a different number, a
+  leading word, a second number. Required cases: `90 km/h`, `90`, `90.0 km/h`, `$90`,
+  `90 km per hour` match `90`; `900 km/h`, `90.5 km/h`, `-90`, `95 km/h`, `about 90 km/h`,
+  `90 km/h or 95 km/h`, `90 km/h` cut with `CUT_MARKER`, and a non-number mismatch. The rule is a
+  separate function used only for fallback answers, written in its docstring and in D75 d;
+  `same_answer` (the hit comparison, the golden checks and the sweep's verdicts, pinned by
+  `scripts/tests/sweep-report.test.sh`) is unchanged. With the rule, variant 07 of the committed
+  recording (expected `90`, S answered `90 km/h`) is reported as matching.
 - [ ] D2. `e2e_mvp` asserts the showcase report's verdicts on the replayed run: every variant of the
   recording is reported as matching (no `mismatch` in the summary), using the script's own summary
   (not a re-implementation). The test fails at `f8eeb84`'s `showcase_report.py` (shown in the PR).
@@ -153,9 +177,10 @@ State behaviour, not mechanism; the notes under each item list acceptable mechan
 ## Bounds
 - The binary hash (B3): bounded by the binary's size (one read of one file per verification); no
   network.
-- The hit-answer parser (C1): bounded by the line, which `arc serve` caps at `MAX_LINE_BYTES` and the
-  report reads with its existing 1 MiB stdout cap; any split search over ` = ` positions is at most
-  quadratic in that line and must be shown not to time out on a 1 MiB line of ` = ` (test).
+- The hit-answer parser (C1): `arc serve` caps a line at `MAX_LINE_BYTES` (1024 escaped bytes); the
+  report reads stdout with its existing 1 MiB cap, so a hostile or foreign recording can hold a
+  1 MiB line. The split search must finish quickly on a 1 MiB line made of ` = ` (test; for
+  example by trying splits only up to a bound, or by a linear scan).
 - The live build (if the mechanism builds): not under the API budget (no API call); bounded by
   cargo, run before any paid step.
 
@@ -191,6 +216,10 @@ Binding tests are mutation-confirmed (the PR shows each fails on the code it gua
 none (bash, Python and portable Rust; macOS `shasum`/Linux `sha256sum` differences, if a shell
 hash is used, are covered by `gate test` on macOS and noted for the approval-time CI run).
 
+## Notes for the manager
+- After this merges, a live showcase run recorded before it (no identity) cannot be resumed live
+  (B4), so merge it between live runs.
+
 ## Out of scope
 - The public `Checked::answer` provenance (an M6 harness design question).
 - The showcase control-file bounds, the nested-ledger `RecursionError`, the per-step cap race
@@ -201,8 +230,17 @@ hash is used, are covered by `gate test` on macOS and noted for the approval-tim
 - Any live run or re-record (manager only).
 
 ## Alternatives considered
-n/a (not a one-way door). For (b), building in the script versus an embedded revision is left to
-the implementer under B1-B7.
+n/a (not a one-way door). For (b), building in the script versus an embedded revision and
+clean flag is left to the implementer under the definitions and B1-B7.
 
 ## Spec review
-Pending.
+`reviewer-spec` on `5e43e6df39a664e22d64ab7c6b8e3cd65d8df4dd`
+(https://github.com/ofeksp/reasoning-cache/pull/268#issuecomment-7241758383): 0 blockers, 4 major,
+6 minor; all four evidence items confirmed in the code, no re-record forced. All fixed in this
+revision: M1 (the run directory must be outside the tracked tree; the sweep hands its verified copy
+and identity to each showcase, B1, B5), M2 (identity defined; the private copy lives in the run
+directory and a resume reuses it, B2, B4), M3 (an embedded revision must carry a clean flag too;
+reading it is an unpaid call without the key, definitions for (b)), M4 (the fallback rule and its
+cases stated, D1), m1 (A4: an empty lookup opens a compliant paid client), m2 (cut fallback lines
+never match, D1), m3 (leftmost complete-JSON split, C1), m4 (`MAX_LINE_BYTES` is 1024; the 1 MiB case
+is a foreign recording, Bounds), m5 (`same_answer` unchanged, D1), m6 (Notes for the manager).
