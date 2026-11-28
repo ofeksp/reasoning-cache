@@ -57,7 +57,12 @@ final answer alone.";
 ///   the same person or role, and the word does not enter the computation (its length or
 ///   spelling; review r1, Codex B4); a pronoun against a name or a value is compared by check
 ///   (2) as before; a pronoun in the question or the rendering that refers to a different
-///   person than the other's word, or could refer to more than one, is a difference;
+///   person than the other's word, or could refer to more than one, is a difference; when the
+///   template and the slot descriptions alone do not settle which person a fixed pronoun or
+///   gendered word of the template refers to (two named people in slots, either of whom it could
+///   stand for), that word gets no gender-mismatch allowance: any difference in it is a
+///   difference and the rendering's word is read as it stands (review r2, Codex r2 #1: otherwise
+///   T must guess the slot, and two caches with the same template could be guessed differently);
 /// - the person-answer rule: when the question's unknown is a person or a name, or the answer
 ///   may contain a name (in a sentence, a value, a key or a label), any change of a name is a
 ///   difference (a cached root may return the seed's literal name); M5/13c C3: in those cases,
@@ -93,7 +98,13 @@ the same person or role; and the word itself does not enter the computation (its
 spelling). A pronoun in one where the other has a name or a value, or the reverse, is \
 compared by check (2) as before. Who a pronoun refers to is part of the question: when a \
 pronoun in the question or the rendering refers to a different person than the corresponding \
-word in the other, or could refer to more than one person, that is a difference. When the question's unknown is a person \
+word in the other, or could refer to more than one person, that is a difference. When the \
+person that a pronoun or gendered word among the template's fixed words refers to cannot be \
+determined from the template and the slot descriptions alone (for example two named people in \
+slots, either of whom the word could stand for), the allowance above for a word that does not \
+match the gender of a name in a slot does not apply to that word: any difference in it between \
+the question and the rendering is a difference, and the rendering's word is read as it stands. \
+When the question's unknown is a person \
 or a name, or the answer may contain a name (in a sentence, a value, a key or a label), any \
 change of a name is a difference; in those cases, and whenever the answer may be a sentence \
 or text that names or refers to a person, any change of a name, a pronoun or a gendered word \

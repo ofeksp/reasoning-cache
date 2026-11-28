@@ -541,6 +541,15 @@ async fn the_equivalence_request_carries_the_pronoun_rules() {
         "Who a pronoun refers to is part of the question: when a pronoun in the question or the \
          rendering refers to a different person than the corresponding word in the other, or \
          could refer to more than one person, that is a difference.",
+        // C3 point 5: a template word whose referent the template and the descriptions do not
+        // settle gets no gender-mismatch allowance; the rendering is read as it stands (review
+        // r2, Codex r2 #1).
+        "When the person that a pronoun or gendered word among the template's fixed words \
+         refers to cannot be determined from the template and the slot descriptions alone (for \
+         example two named people in slots, either of whom the word could stand for), the \
+         allowance above for a word that does not match the gender of a name in a slot does \
+         not apply to that word: any difference in it between the question and the rendering \
+         is a difference, and the rendering's word is read as it stands.",
         // C3 point 4: the person-answer rule widened to pronouns (the 13b needle precedes it).
         "any change of a name is a difference; in those cases, and whenever the answer may be \
          a sentence or text that names or refers to a person, any change of a name, a \
@@ -561,6 +570,10 @@ async fn the_equivalence_request_carries_the_pronoun_rules() {
     let person = system
         .find("When the question's unknown is a person")
         .unwrap();
+    let undetermined = system
+        .find("cannot be determined from the template")
+        .unwrap();
+    assert!(pronoun < undetermined && undetermined < person, "{system}");
     let reply = system.find("Reply with").unwrap();
     assert!(pronoun < person && person < reply, "{system}");
     let user = serde_json::to_string(&req.messages).unwrap();
