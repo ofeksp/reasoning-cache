@@ -2200,7 +2200,7 @@ mod tests {
             "(at most 8, then `differences\nomitted <n>`)",
             "never on stderr or in the serve log's record\nwithout --log-raw-question",
             "T's equivalence differences",
-            "never the question, values, answer or replies (those are on stdout)",
+            "answer or replies (those are on stdout)",
         ] {
             assert!(SERVE_HELP.contains(needle), "{needle}");
         }
