@@ -168,11 +168,20 @@ for name in names:
             bad(f"{name}: both does not change every number and the wording")
         if skeleton(texts["reworded"]) == skeleton(query):
             bad(f"{name}: reworded keeps the wording")
-        # M5/13c C5 (Codex r1 m2): lunch-payment's near miss keeps the unknown (the payer's final
-        # balance) and reverses the payment through a pronoun, so only C3's guards can refuse it
-        if name == "lunch-payment" and not (" She gives Omar " in texts["near miss"]
-                                            and texts["near miss"].endswith("How many dollars does Rosa have now?")):
-            bad(f"{name}: the near miss no longer reverses the payment through a pronoun with the same unknown")
+        # M5/13c C5 (review r1): in lunch-payment only the pronouns say who gives. The subject
+        # variant renames both people with their genders swapped and keeps who gives (the man
+        # gives the woman asked about); the near miss keeps the names and swaps the pronouns, so
+        # the gift is reversed; both ask the seed's unknown (the payee's balance). One check per
+        # condition, each with its own negative case below.
+        if name == "lunch-payment":
+            if not texts["subject"].startswith("Rosa has 30 dollars and Omar has 20 dollars. He gives her "):
+                bad(f"{name}: the subject variant no longer keeps who gives")
+            if not texts["subject"].endswith("How many dollars does Rosa have now?"):
+                bad(f"{name}: the subject variant asks another unknown")
+            if not texts["near miss"].startswith("Leo has 30 dollars and Mia has 20 dollars. He gives her "):
+                bad(f"{name}: the near miss no longer reverses who gives through the pronouns alone")
+            if not texts["near miss"].endswith("How many dollars does Leo have now?"):
+                bad(f"{name}: the near miss asks another unknown")
     dev = tsv(f"{name}/dev.tsv", os.path.join(d, "dev.tsv"), ["label", "question"])
     labels = [r[0] for r in dev]
     if len(dev) != 10 or labels.count("pass") != 6 or labels.count("miss") != 4:
@@ -252,8 +261,16 @@ refuses "a seed without its README row" "no row in README.md" eval \
 refuses "a seed name outside [a-z0-9-]" "not a directory named" eval 'mv "$s" "$c/Bad_Name"'
 refuses "the end-of-file-fixer without demo/seeds/" "does not exclude demo/seeds/" eval \
   'perl -i -pe "s#demo/seeds/\|##" "$t/pc.yaml"'
-refuses "a lunch-payment near miss that asks another unknown" "no longer reverses the payment" eval \
-  'printf "Leo has 30 dollars. Mia gives him 8 dollars for lunch and 5 dollars for a drink. How many dollars did Leo start with?" >"$c/lunch-payment/variants/06-near-miss.txt"'
+lp="$root/demo/seeds/lunch-payment/variants"
+# each case breaks one condition and keeps the other (Codex 13c r1 m7)
+refuses "a lunch-payment subject variant that reverses who gives" "subject variant no longer keeps who gives" eval \
+  'perl -pe "s/He gives her/She gives him/" "$lp/05-subject.txt" >"$c/lunch-payment/variants/05-subject.txt"'
+refuses "a lunch-payment subject variant that asks another unknown" "subject variant asks another unknown" eval \
+  'perl -pe "s/does Rosa have now/does Omar have now/" "$lp/05-subject.txt" >"$c/lunch-payment/variants/05-subject.txt"'
+refuses "a lunch-payment near miss that keeps who gives" "near miss no longer reverses who gives" eval \
+  'perl -pe "s/He gives her/She gives him/" "$lp/06-near-miss.txt" >"$c/lunch-payment/variants/06-near-miss.txt"'
+refuses "a lunch-payment near miss that asks another unknown" "near miss asks another unknown" eval \
+  'perl -pe "s/does Leo have now/does Mia have now/" "$lp/06-near-miss.txt" >"$c/lunch-payment/variants/06-near-miss.txt"'
 refuses "too few seeds" "1 seeds; B1a wants 12 to 17" eval \
   'for d in "$c"/*/; do [[ "$d" == "$s/" ]] || rm -rf "$d"; done'
 refuses "too many seeds" "18 seeds; B1a wants 12 to 17" eval \
