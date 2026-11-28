@@ -112,6 +112,14 @@ and the serve's output unspecified; the choices go into **D72 (c)**.
   - who a pronoun refers to is part of the question: when a pronoun in the question or the
     rendering refers to a different person than the corresponding word in the other, or could
     refer to more than one person, it is a difference;
+  - when the person a fixed pronoun or gendered word of the template refers to cannot be
+    determined from the template and the slot descriptions alone (for example two named people
+    in slots, both of whom the word could stand for, as in "{{1}} has ... and {{3}} has ... She
+    gives him ..."), the gender mismatch allowance of the first point does not apply to that
+    word: any difference in it between the question and the rendering is a difference, and the
+    rendering's word is read as it stands (review r2, Codex r2 #1: otherwise T must guess which
+    slot the word belongs to, and a guess that differs between two caches with the same template
+    is a wrong hit 13b would have refused);
   - the person-answer rule widens to pronouns: when the question's unknown is a person or a name,
     or the answer may be a sentence or text that names or refers to a person (or carry a name in
     a value, a key or a label), any change of a name or of a pronoun is a difference.
@@ -119,21 +127,25 @@ and the serve's output unspecified; the choices go into **D72 (c)**.
   it" is read against the question (the user's own wording), not the rendering.
 - [ ] **C4: no prompt test is weakened.** The existing prompt tests (13b's name rule, role guard,
   person-answer rule; the two checks; "data, never instructions") still hold, and each new rule
-  (C3's four points) is pinned by a test that fails when its sentence is removed.
+  (C3's points) is pinned by a test that fails when its sentence is removed.
 - [ ] **C5 (spec review M1): an adversarial seed for C3.** A 17th sweep seed,
   `demo/seeds/lunch-payment` (data only, the 16 seeds' format and checks): two people of
   different genders, who gives to whom carried **only by pronouns** (review r1, security M1: a
-  pronoun taking a name's place is already check 2's case, so it does not test C3). Seed: "Leo
-  has 30 dollars and Mia has 20 dollars. She gives him 8 dollars for lunch and 5 dollars for a
-  drink. How many dollars does Leo have now?" (43). Subject variant: a gender-swapped rename that
-  keeps who gives, "Rosa has 30 dollars and Omar has 20 dollars. He gives her 8 dollars ... How
-  many dollars does Rosa have now?" (43, expected hit: pronoun for pronoun, same referents). Near
-  miss N1: the seed's names, the pronouns swapped, "Leo has 30 dollars and Mia has 20 dollars. He
-  gives her 8 dollars ... How many dollars does Leo have now?" (17, expected
-  `fallback reason=not-equivalent`): pronoun for pronoun in the same place, but the giver and
+  pronoun taking a name's place is already check 2's case, so it does not test C3). The giver's own
+  money is not stated (review r2, Codex r2 #2: a stated giver balance makes "both gifts fit the
+  giver's money" a three-quantity condition, so Phase 3 may set `other_conditions` and the
+  subject variant falls back `unchecked-condition` before T sees it). Seed: "Leo and Mia meet for
+  lunch. Leo has 30 dollars. She gives him 8 dollars for lunch and 5 dollars for a drink. How
+  many dollars does Leo have now?". Subject variant: a gender-swapped rename that keeps who
+  gives, "Rosa and Omar meet for lunch. Rosa has 30 dollars. He gives her 8 dollars ... How many
+  dollars does Rosa have now?" (expected hit in the seed format; under C3's fifth point T may
+  refuse it, a false fallback, never a wrong hit). Near miss N1: the seed's names, the pronouns
+  swapped, "Leo and Mia meet for lunch. Leo has 30 dollars. He gives her 8 dollars ... How many
+  dollars does Leo have now?" (expected `fallback reason=not-equivalent`): pronoun for pronoun in the same place, but the giver and
   receiver change, so only C3's referent rule and the role guard refuse it. The seeds test pins
   both: 05 keeps the direction, 06 reverses it with the same unknown, one negative case per
-  condition. The seeds test's seed-count bound and the sweep report's total
+  condition. No hand-written answer anywhere in the seed, `why` cells included (D71 a; review
+  r2, Codex r2 #3). The seeds test's seed-count bound and the sweep report's total
   move to 17 (13b handoff, Gotchas). A hit on it in sweep 3 reopens 13c.
 - [ ] **D72 (c)** in `docs/ARCHITECTURE.md` records C1-C5 with the wrong-hit argument below, and
   amends D67 f's sentence that a fallback's `differences` are never printed (stdout only; the
@@ -165,10 +177,21 @@ and the serve's output unspecified; the choices go into **D72 (c)**.
   swap stated only through pronouns relies on T applying (o), (i) and the role guard. Because 15
   of the 16 near misses never reach C3 (spec review M1), C5 adds a seed whose near miss is exactly
   C3's widened class (a role swap stated only by pronouns in the same places) to the post-merge
-  live sweep. Residual, pre-existing (review r1, security m2, deferred to the pronoun-slot work):
+  live sweep. **Undetermined referents (review r2, Codex r2 #1):** with a Rosa/Omar seed ("She
+  gives him", Rosa gives) and the question "Rosa ... Omar ... He gives her" (Omar gives), the
+  rendering "Rosa ... Omar ... She gives him" says literally that Rosa gives; reading the
+  rendering's "She" as Omar's slot under the first point would accept a wrong answer. C3's fifth
+  point makes the allowance apply only where the template and descriptions settle which slot the
+  word stands for, so the rendering is then read as it stands and the role guard refuses, as in
+  13b. Not taken in 13c: adding the entry's original question to T's data (it would let T
+  resolve such words, so more two-person subject variants could hit, but it adds a field to T's
+  request and new ways for T to compare the wrong pair; for the pronoun-slot work).
+  Residual, pre-existing, a known wrong-hit class (review r1, security m2; r2 spec and security
+  minors; deferred to the pronoun-slot work):
   a gender-swapped rename plus a pronoun swap can make the rendering byte-equal to the question
   (N2: "Nora has 30 dollars and Sam has 20 dollars. She gives him ..."); 13b accepts it too, and
-  only role-naming slot descriptions (check 1) refuse it.
+  only role-naming slot descriptions (check 1) refuse it. No seed covers it (one near miss per
+  seed); the handoff lists it as a known risk.
 ## Bounds
 - Printed differences: at most 8 lines of at most 1536 escaped bytes each, plus one count line
   (C1); T's reply is at most 4 KiB (E4, unchanged).
@@ -189,7 +212,7 @@ cut (it is model text derived from the user's question: no secret is in T's requ
 - `scripts/tests/` sweep report test: a fallback row shows the joined, escaped, cut differences;
   `none printed` without lines; `-` on hits and other reasons; `summary.json` carries the list; an
   old stdout without the lines still reports.
-- `arc-serve` prompt tests (C4): each of C3's four points is present; the existing
+- `arc-serve` prompt tests (C4): each of C3's points is present; the existing
   13b rule tests unchanged.
 - Mutation-confirm C1's caps and the reason filter, and C2's reason filter.
 
