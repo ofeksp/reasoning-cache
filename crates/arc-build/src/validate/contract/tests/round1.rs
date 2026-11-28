@@ -93,6 +93,7 @@ fn integral_conditions_are_exact_decimals() {
     // More than 18 significant digits breaks the condition.
     let nineteen = json!(1_234_567_890_123_456_789_u64);
     assert_eq!(kinds(&product, &[nineteen, json!(1)]), broke);
+    let decimal = |n: &Number| Decimal::parse(n).and_then(|d| d.bounded());
     assert_eq!(decimal(&Number::from(1_000_u64)), Some((1, 3)));
     assert_eq!(decimal(&Number::from_f64(0.33).unwrap()), Some((33, -2)));
     assert_eq!(

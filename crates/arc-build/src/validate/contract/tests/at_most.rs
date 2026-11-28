@@ -1,0 +1,137 @@
+//! D74 c (M5/15a C1, C2): `at_most` decided exactly on the decimals JSON writes, a percent read
+//! as value / 100, through the one shared contract check.
+
+use super::*;
+
+fn percent() -> Contract {
+    c(Kind::Percent, Shape::Scalar, None, None)
+}
+
+/// Whether `at_most({{1}}, {{2}})` holds for `a` (of contract `ka`) and `b` (of `kb`), through
+/// the shared contract check (C2); both values must pass their slots, so only the condition
+/// decides.
+#[track_caller]
+fn at_most_holds(ka: Contract, a: Value, kb: Contract, b: Value) -> bool {
+    let cs = contracts(vec![ka, kb], vec![cond(Relation::AtMost, 1, 2)]);
+    let values = [a, b];
+    let found = kinds(&cs, &values);
+    assert!(
+        found.iter().all(|k| *k == ViolationKind::Condition),
+        "{values:?}: a value failed its slot: {found:?}"
+    );
+    found.is_empty()
+}
+
+fn n(a: Value, b: Value) -> bool {
+    at_most_holds(number(), a, number(), b)
+}
+
+#[test]
+fn at_most_is_exact_at_a_percent_boundary() {
+    // 29 % is 0.29: equal, so both directions hold (f64 reads 0.29 × 100 as 28.999…).
+    assert!(at_most_holds(percent(), json!(29), number(), json!(0.29)));
+    assert!(at_most_holds(number(), json!(0.29), percent(), json!(29)));
+    assert!(!at_most_holds(percent(), json!(30), number(), json!(0.29)));
+    assert!(!at_most_holds(number(), json!(0.3), percent(), json!(29)));
+    assert!(at_most_holds(
+        percent(),
+        json!(28.5),
+        number(),
+        json!(0.285)
+    ));
+    assert!(at_most_holds(
+        number(),
+        json!(0.285),
+        percent(),
+        json!(28.5)
+    ));
+}
+
+#[test]
+fn at_most_reads_floats_as_json_writes_them() {
+    assert!(!n(json!(0.300_000_000_000_000_04), json!(0.3)));
+    assert!(n(json!(0.3), json!(0.300_000_000_000_000_04)));
+    assert!(n(json!(0.1), json!(0.1)));
+    assert!(n(json!(3), json!(3.0)));
+    assert!(n(json!(3.0), json!(3)));
+}
+
+#[test]
+fn at_most_never_decides_equal_by_overflow() {
+    // Both × 100 products are +inf in f64.
+    let p = |a: Value, b: Value| at_most_holds(percent(), a, percent(), b);
+    assert!(!p(json!(2e307), json!(1e307)));
+    assert!(p(json!(1e307), json!(2e307)));
+    assert!(!at_most_holds(
+        percent(),
+        json!(1.7e308),
+        number(),
+        json!(1e306)
+    ));
+    assert!(at_most_holds(
+        percent(),
+        json!(1.7e308),
+        number(),
+        json!(1.7e306)
+    ));
+    assert!(!at_most_holds(
+        number(),
+        json!(1.7e306),
+        percent(),
+        json!(1.6e308)
+    ));
+}
+
+#[test]
+fn at_most_is_exact_for_full_width_integers() {
+    assert!(n(json!(u64::MAX), json!(u64::MAX)));
+    assert!(n(json!(i64::MIN), json!(i64::MIN)));
+    assert!(!n(json!(u64::MAX), json!(u64::MAX - 1)));
+    assert!(n(json!(u64::MAX - 1), json!(u64::MAX)));
+    assert!(!n(json!(i64::MIN + 1), json!(i64::MIN)));
+    // Past 2^53 an f64 cannot tell these apart.
+    assert!(!n(
+        json!(9_007_199_254_740_993_u64),
+        json!(9_007_199_254_740_992_u64)
+    ));
+    // A full-width integer percent (i64::MAX % is 92233720368547758.07) against the integers
+    // just above and below it.
+    let pct = |a: Value, b: Value| at_most_holds(percent(), a, number(), b);
+    assert!(pct(json!(i64::MAX), json!(92_233_720_368_547_759_i64)));
+    assert!(!pct(json!(i64::MAX), json!(92_233_720_368_547_758_i64)));
+    let back = |a: Value, b: Value| at_most_holds(number(), a, percent(), b);
+    assert!(back(json!(92_233_720_368_547_758_i64), json!(i64::MAX)));
+    assert!(!back(json!(92_233_720_368_547_759_i64), json!(i64::MAX)));
+}
+
+#[test]
+fn at_most_orders_across_a_huge_exponent_gap() {
+    assert!(n(json!(1e-300), json!(1e300)));
+    assert!(!n(json!(1e300), json!(1e-300)));
+    assert!(n(json!(-1e300), json!(-1e-300)));
+    assert!(!n(json!(-1e-300), json!(-1e300)));
+    let pct = |a: Value, b: Value| at_most_holds(percent(), a, number(), b);
+    assert!(pct(json!(1e-300), json!(1e-302)));
+    assert!(!pct(json!(1e-300), json!(9e-303)));
+}
+
+#[test]
+fn at_most_signs_and_zero() {
+    assert!(n(json!(-1), json!(0)));
+    assert!(!n(json!(0), json!(-1e-300)));
+    assert!(n(json!(-1e-300), json!(0)));
+    assert!(n(json!(-0.0), json!(0)));
+    assert!(n(json!(0), json!(-0.0)));
+    assert!(n(json!(0.0), json!(0)));
+    assert!(n(json!(-2.5), json!(-2.5)));
+    assert!(!n(json!(-2.4), json!(-2.5)));
+    assert!(n(json!(-2.5), json!(-2.4)));
+    assert!(!n(json!(-25), json!(-250)));
+    assert!(n(json!(-250), json!(-25)));
+    assert!(n(json!(i64::MIN), json!(u64::MAX)));
+    assert!(!n(json!(u64::MAX), json!(i64::MIN)));
+    let pct = |a: Value, b: Value| at_most_holds(percent(), a, number(), b);
+    assert!(pct(json!(-250), json!(-2.5)));
+    assert!(!pct(json!(-249), json!(-2.5)));
+    assert!(pct(json!(-251), json!(-2.5)));
+}
