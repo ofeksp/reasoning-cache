@@ -203,6 +203,9 @@ fn b_a_scale_down_is_not_flagged() {
         "(x * 10f64.powi(0)).floor()",
         "(x * 10f64.powf(-2.5 as f64)).floor()",
         "(x * 10f64.powi(-2i8 as i32)).floor()",
+        // r3 mutants: a parenthesized operand and a float literal cast to an integer keep the sign.
+        "(x * 10f64.powi((-2) as i32)).floor()",
+        "(x * 10f64.powi(-2.0 as i32)).floor()",
     ] {
         clean(body);
     }
