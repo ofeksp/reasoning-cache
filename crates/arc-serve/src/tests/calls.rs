@@ -473,8 +473,9 @@ async fn the_equivalence_request_carries_the_name_rule_and_its_role_guard() {
          or owns what) changes the question",
         // A person as the answer (Codex pre-ready r1; review r1 spec m2): a cached root may
         // return the seed's name, so a rename is a difference there.
-        "When the question's unknown is a person or a name, any change of a name is a \
-         difference",
+        "When the question's unknown is a person or a name, or the answer must state a name",
+        // Codex r2 #1: a name as a record key or label in the answer counts too.
+        "(as a value, a key or a label), any change of a name is a difference",
         // The two checks are still there.
         "Each value is exactly the quantity or name its description names",
         "ask for the same unknown",
