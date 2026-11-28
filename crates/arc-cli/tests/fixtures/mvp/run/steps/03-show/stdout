@@ -2,227 +2,202 @@ cache store: <run>/store
 functions: 4
 entry points: 1
 function 1:
-  description: Compute the revenue from one item by multiplying the quantity sold per day by the price per unit
-  input 1: quantity of the item sold per day
-  input 2: price per unit of the item in dollars
-  output 1: daily revenue from the item in dollars
-  component digest (recorded, not read): 2a4c7ab6b4fa95f92be8938440585baa29429a23d37ba421c8031119b130cd9a
-  source: 43 lines
+  description: Multiply a quantity sold per day by its unit price to get the daily revenue for that product
+  input 1: quantity sold per day
+  input 2: price per unit in dollars
+  output 1: daily revenue for the product in dollars
+  component digest (recorded, not read): 3bb9664c6a508a2a23594f465e52af23e6c7aaf615133704081a85156e6fdcd7
+  source: 38 lines
     1 | use arc_guest::{load, narrate, store, Value};
     2 | use serde_json::json;
     3 | 
-    4 | fn as_number(v: &Value, name: &str) -> Result<f64, String> {
+    4 | fn to_number(v: &Value, what: &str) -> Result<f64, String> {
     5 |     match v {
-    6 |         Value::Number(n) => n
-    7 |             .as_f64()
-    8 |             .ok_or(format!("input \\"{name}\\" is not a representable number: {n}")),
-    9 |         Value::String(s) => s
-    10 |             .trim()
-    11 |             .trim_start_matches('$')
-    12 |             .trim()
-    13 |             .parse::<f64>()
-    14 |             .map_err(|e| format!("input \\"{name}\\" could not be parsed as a number from {s:?}: {e}")),
-    15 |         _ => Err(format!("input \\"{name}\\" is not a number: {v}")),
-    16 |     }
-    17 | }
-    18 | 
-    19 | pub fn run() -> Result<(), String> {
-    20 |     let qty_desc = "quantity of the item sold per day";
-    21 |     let price_desc = "price per unit of the item in dollars";
-    22 |     let qty_val = load(qty_desc)?
-    23 |         .ok_or(format!("no input matches \\"{qty_desc}\\""))?
-    24 |         .value;
-    25 |     let price_val = load(price_desc)?
-    26 |         .ok_or(format!("no input matches \\"{price_desc}\\""))?
-    27 |         .value;
-    28 |     let qty = as_number(&qty_val, qty_desc)?;
-    29 |     let price = as_number(&price_val, price_desc)?;
-    30 |     narrate(&format!("Quantity sold per day: {qty}; price per unit: ${price}"))?;
-    31 |     let raw = qty * price;
-    32 |     let revenue = (raw * 1e10).round() / 1e10;
-    33 |     narrate(&format!("Daily revenue = {qty} × ${price} = ${revenue}"))?;
-    34 |     let out: Value = if revenue.fract() == 0.0 && revenue.abs() < 9.0e15 {
-    35 |         narrate(&format!("The revenue {revenue} is a whole number, stored as an integer"))?;
-    36 |         json!(revenue as i64)
-    37 |     } else {
-    38 |         json!(revenue)
-    39 |     };
-    40 |     narrate(&format!("Storing daily revenue from the item: {out} dollars"))?;
-    41 |     store("daily revenue from the item in dollars", &out)?;
-    42 |     Ok(())
-    43 | }
-  narration sites: 4
-    line 30 |     narrate(&format!("Quantity sold per day: {qty}; price per unit: ${price}"))?;
-    line 33 |     narrate(&format!("Daily revenue = {qty} × ${price} = ${revenue}"))?;
-    line 35 |         narrate(&format!("The revenue {revenue} is a whole number, stored as an integer"))?;
-    line 40 |     narrate(&format!("Storing daily revenue from the item: {out} dollars"))?;
+    6 |         Value::Number(n) => n.as_f64().ok_or(format!("{what} is not a finite number")),
+    7 |         Value::String(s) => s
+    8 |             .trim()
+    9 |             .trim_start_matches('$')
+    10 |             .replace(',', "")
+    11 |             .parse::<f64>()
+    12 |             .map_err(|e| format!("cannot parse {what} from {s:?}: {e}")),
+    13 |         _ => Err(format!("{what} has unexpected value {v}")),
+    14 |     }
+    15 | }
+    16 | 
+    17 | pub fn run() -> Result<(), String> {
+    18 |     let qty_v = load("quantity sold per day")?
+    19 |         .ok_or("no input matches \\"quantity sold per day\\"")?
+    20 |         .value;
+    21 |     let price_v = load("price per unit in dollars")?
+    22 |         .ok_or("no input matches \\"price per unit in dollars\\"")?
+    23 |         .value;
+    24 |     let qty = to_number(&qty_v, "quantity sold per day")?;
+    25 |     let price = to_number(&price_v, "price per unit in dollars")?;
+    26 |     narrate(&format!("Quantity sold per day: {qty}; price per unit: ${price}"))?;
+    27 |     let revenue = qty * price;
+    28 |     let rounded = (revenue * 100.0).round() / 100.0;
+    29 |     let out = if rounded.fract() == 0.0 && rounded.abs() < 9.0e15 {
+    30 |         json!(rounded as i64)
+    31 |     } else {
+    32 |         json!(rounded)
+    33 |     };
+    34 |     narrate(&format!("Daily revenue = {qty} × ${price} = ${out}"))?;
+    35 |     store("daily revenue for the product in dollars", &out)?;
+    36 |     narrate(&format!("Stored daily revenue for the product: ${out}"))?;
+    37 |     Ok(())
+    38 | }
+  narration sites: 3
+    line 26 |     narrate(&format!("Quantity sold per day: {qty}; price per unit: ${price}"))?;
+    line 34 |     narrate(&format!("Daily revenue = {qty} × ${price} = ${out}"))?;
+    line 36 |     narrate(&format!("Stored daily revenue for the product: ${out}"))?;
 function 2:
-  description: Compute the total daily revenue by adding the daily lemonade revenue and the daily cookie revenue
+  description: Compute total daily revenue by summing lemonade revenue and cookie revenue
   input 1: cups of lemonade sold per day
   input 2: price per cup of lemonade in dollars
   input 3: cookies sold per day
   input 4: price per cookie in dollars
   output 1: total daily revenue in dollars
-  component digest (recorded, not read): bf25cef57e7d2e321ffef6a171366cf113df467af4d38424b514b38f29433e62
-  source: 66 lines
+  component digest (recorded, not read): c9bae9f64010073e4c475e5e37305f41068d4931f93459519b408d351024532f
+  source: 59 lines
     1 | use arc_guest::{call, load, narrate, store, Error, Value};
     2 | use serde_json::json;
     3 | 
-    4 | const CALLEE: &str = "Compute the revenue from one item by multiplying the quantity sold per day by the price per unit";
-    5 | const CALLEE_QTY: &str = "quantity of the item sold per day";
-    6 | const CALLEE_PRICE: &str = "price per unit of the item in dollars";
-    7 | const CALLEE_OUT: &str = "daily revenue from the item in dollars";
-    8 | 
-    9 | fn as_number(v: &Value, name: &str) -> Result<f64, String> {
-    10 |     match v {
-    11 |         Value::Number(n) => n
-    12 |             .as_f64()
-    13 |             .ok_or(format!("value \\"{name}\\" is not a representable number: {n}")),
-    14 |         Value::String(s) => s
-    15 |             .trim()
-    16 |             .trim_start_matches('$')
-    17 |             .trim()
-    18 |             .parse::<f64>()
-    19 |             .map_err(|e| format!("value \\"{name}\\" could not be parsed as a number from {s:?}: {e}")),
-    20 |         _ => Err(format!("value \\"{name}\\" is not a number: {v}")),
-    21 |     }
-    22 | }
-    23 | 
-    24 | fn load_input(desc: &str) -> Result<Value, String> {
-    25 |     let v = load(desc)?
-    26 |         .ok_or(format!("no input matches \\"{desc}\\""))?
-    27 |         .value;
-    28 |     Ok(v)
-    29 | }
-    30 | 
-    31 | fn item_revenue(qty: &Value, price: &Value, label: &str) -> Result<f64, String> {
-    32 |     narrate(&format!("Computing daily {label} revenue from quantity {qty} and price ${price}"))?;
-    33 |     let outputs = call(CALLEE, &json!({CALLEE_QTY: qty, CALLEE_PRICE: price}))?;
-    34 |     let text = outputs
-    35 |         .get(CALLEE_OUT)
-    36 |         .map_err(Error::from)?
-    37 |         .ok_or(format!("the callee stored no \\"{CALLEE_OUT}\\""))?;
-    38 |     let v: Value = serde_json::from_str(&text).map_err(Error::from)?;
-    39 |     let r = as_number(&v, CALLEE_OUT)?;
-    40 |     narrate(&format!("Daily {label} revenue = {qty} × ${price} = ${r}"))?;
-    41 |     Ok(r)
-    42 | }
+    4 | fn to_number(v: &Value, what: &str) -> Result<f64, String> {
+    5 |     match v {
+    6 |         Value::Number(n) => n.as_f64().ok_or(format!("{what} is not a finite number")),
+    7 |         Value::String(s) => s
+    8 |             .trim()
+    9 |             .trim_start_matches('$')
+    10 |             .replace(',', "")
+    11 |             .parse::<f64>()
+    12 |             .map_err(|e| format!("cannot parse {what} from {s:?}: {e}")),
+    13 |         _ => Err(format!("{what} has unexpected value {v}")),
+    14 |     }
+    15 | }
+    16 | 
+    17 | fn load_input(desc: &str) -> Result<Value, String> {
+    18 |     let entry = load(desc)?.ok_or(format!("no input matches \\"{desc}\\""))?;
+    19 |     Ok(entry.value)
+    20 | }
+    21 | 
+    22 | fn product_revenue(qty: &Value, price: &Value, label: &str) -> Result<f64, String> {
+    23 |     let outputs = call(
+    24 |         "Multiply a quantity sold per day by its unit price to get the daily revenue for that product",
+    25 |         &json!({"quantity sold per day": qty, "price per unit in dollars": price}),
+    26 |     )?;
+    27 |     let text = outputs
+    28 |         .get("daily revenue for the product in dollars")
+    29 |         .map_err(Error::from)?
+    30 |         .ok_or(format!("the callee stored no daily revenue for {label}"))?;
+    31 |     let val: Value = serde_json::from_str(&text).map_err(Error::from)?;
+    32 |     to_number(&val, &format!("daily revenue for {label}"))
+    33 | }
+    34 | 
+    35 | pub fn run() -> Result<(), String> {
+    36 |     let cups = load_input("cups of lemonade sold per day")?;
+    37 |     let cup_price = load_input("price per cup of lemonade in dollars")?;
+    38 |     let cookies = load_input("cookies sold per day")?;
+    39 |     let cookie_price = load_input("price per cookie in dollars")?;
+    40 |     narrate(&format!(
+    41 |         "Lemonade: {cups} cups per day at ${cup_price} each; cookies: {cookies} per day at ${cookie_price} each"
+    42 |     ))?;
     43 | 
-    44 | pub fn run() -> Result<(), String> {
-    45 |     let cups = load_input("cups of lemonade sold per day")?;
-    46 |     let cup_price = load_input("price per cup of lemonade in dollars")?;
-    47 |     let cookies = load_input("cookies sold per day")?;
-    48 |     let cookie_price = load_input("price per cookie in dollars")?;
-    49 |     narrate(&format!(
-    50 |         "Inputs: {cups} cups of lemonade at ${cup_price} each, {cookies} cookies at ${cookie_price} each"
-    51 |     ))?;
-    52 |     let lemonade = item_revenue(&cups, &cup_price, "lemonade")?;
-    53 |     let cookie = item_revenue(&cookies, &cookie_price, "cookie")?;
-    54 |     let raw = lemonade + cookie;
-    55 |     let total = (raw * 1e10).round() / 1e10;
-    56 |     narrate(&format!("Total daily revenue = ${lemonade} + ${cookie} = ${total}"))?;
-    57 |     let out: Value = if total.fract() == 0.0 && total.abs() < 9.0e15 {
-    58 |         narrate(&format!("The total {total} is a whole number, stored as an integer"))?;
-    59 |         json!(total as i64)
-    60 |     } else {
-    61 |         json!(total)
-    62 |     };
-    63 |     narrate(&format!("Storing total daily revenue: {out} dollars"))?;
-    64 |     store("total daily revenue in dollars", &out)?;
-    65 |     Ok(())
-    66 | }
-  narration sites: 6
-    line 32 |     narrate(&format!("Computing daily {label} revenue from quantity {qty} and price ${price}"))?;
-    line 40 |     narrate(&format!("Daily {label} revenue = {qty} × ${price} = ${r}"))?;
-    line 49 |     narrate(&format!(
-    line 56 |     narrate(&format!("Total daily revenue = ${lemonade} + ${cookie} = ${total}"))?;
-    line 58 |         narrate(&format!("The total {total} is a whole number, stored as an integer"))?;
-    line 63 |     narrate(&format!("Storing total daily revenue: {out} dollars"))?;
+    44 |     let lemonade = product_revenue(&cups, &cup_price, "lemonade")?;
+    45 |     narrate(&format!("Daily lemonade revenue = {cups} × ${cup_price} = ${lemonade}"))?;
+    46 | 
+    47 |     let cookie_rev = product_revenue(&cookies, &cookie_price, "cookies")?;
+    48 |     narrate(&format!("Daily cookie revenue = {cookies} × ${cookie_price} = ${cookie_rev}"))?;
+    49 | 
+    50 |     let total = ((lemonade + cookie_rev) * 100.0).round() / 100.0;
+    51 |     let out = if total.fract() == 0.0 && total.abs() < 9.0e15 {
+    52 |         json!(total as i64)
+    53 |     } else {
+    54 |         json!(total)
+    55 |     };
+    56 |     narrate(&format!("Total daily revenue = ${lemonade} + ${cookie_rev} = ${out}"))?;
+    57 |     store("total daily revenue in dollars", &out)?;
+    58 |     Ok(())
+    59 | }
+  narration sites: 4
+    line 40 |     narrate(&format!(
+    line 45 |     narrate(&format!("Daily lemonade revenue = {cups} × ${cup_price} = ${lemonade}"))?;
+    line 48 |     narrate(&format!("Daily cookie revenue = {cookies} × ${cookie_price} = ${cookie_rev}"))?;
+    line 56 |     narrate(&format!("Total daily revenue = ${lemonade} + ${cookie_rev} = ${out}"))?;
 function 3:
-  description: Compute the daily profit by subtracting the daily supply cost from the total daily revenue
+  description: Compute daily profit as total daily revenue minus daily supply cost
   input 1: cups of lemonade sold per day
   input 2: price per cup of lemonade in dollars
   input 3: cookies sold per day
   input 4: price per cookie in dollars
   input 5: daily supply cost in dollars
   output 1: daily profit in dollars
-  component digest (recorded, not read): 99a6919c987332dbd29fc648b7f525f10041f4d1993670fc1189171032179656
-  source: 67 lines
+  component digest (recorded, not read): 8f65cb77f482e52349b148cde0c71c39188c7cd5ad14965343fce951be3186c6
+  source: 59 lines
     1 | use arc_guest::{call, load, narrate, store, Error, Value};
     2 | use serde_json::json;
     3 | 
-    4 | const CALLEE: &str = "Compute the total daily revenue by adding the daily lemonade revenue and the daily cookie revenue";
-    5 | const CALLEE_OUT: &str = "total daily revenue in dollars";
-    6 | 
-    7 | fn as_number(v: &Value, name: &str) -> Result<f64, String> {
-    8 |     match v {
-    9 |         Value::Number(n) => n
-    10 |             .as_f64()
-    11 |             .ok_or(format!("value \\"{name}\\" is not a representable number: {n}")),
-    12 |         Value::String(s) => s
-    13 |             .trim()
-    14 |             .trim_start_matches('$')
-    15 |             .trim()
-    16 |             .parse::<f64>()
-    17 |             .map_err(|e| format!("value \\"{name}\\" could not be parsed as a number from {s:?}: {e}")),
-    18 |         _ => Err(format!("value \\"{name}\\" is not a number: {v}")),
-    19 |     }
+    4 | fn to_number(v: &Value, what: &str) -> Result<f64, String> {
+    5 |     match v {
+    6 |         Value::Number(n) => n.as_f64().ok_or(format!("{what} is not a finite number")),
+    7 |         Value::String(s) => s
+    8 |             .trim()
+    9 |             .trim_start_matches('$')
+    10 |             .replace(',', "")
+    11 |             .parse::<f64>()
+    12 |             .map_err(|e| format!("cannot parse {what} from {s:?}: {e}")),
+    13 |         _ => Err(format!("{what} has unexpected value {v}")),
+    14 |     }
+    15 | }
+    16 | 
+    17 | fn load_input(desc: &str) -> Result<Value, String> {
+    18 |     let entry = load(desc)?.ok_or(format!("no input matches \\"{desc}\\""))?;
+    19 |     Ok(entry.value)
     20 | }
     21 | 
-    22 | fn load_input(desc: &str) -> Result<Value, String> {
-    23 |     let v = load(desc)?
-    24 |         .ok_or(format!("no input matches \\"{desc}\\""))?
-    25 |         .value;
-    26 |     Ok(v)
-    27 | }
-    28 | 
-    29 | pub fn run() -> Result<(), String> {
-    30 |     let cups = load_input("cups of lemonade sold per day")?;
-    31 |     let cup_price = load_input("price per cup of lemonade in dollars")?;
-    32 |     let cookies = load_input("cookies sold per day")?;
-    33 |     let cookie_price = load_input("price per cookie in dollars")?;
-    34 |     let cost_val = load_input("daily supply cost in dollars")?;
-    35 |     let cost = as_number(&cost_val, "daily supply cost in dollars")?;
-    36 |     narrate(&format!(
-    37 |         "Inputs: {cups} cups of lemonade at ${cup_price} each, {cookies} cookies at ${cookie_price} each, daily supply cost ${cost}"
-    38 |     ))?;
-    39 |     let outputs = call(
-    40 |         CALLEE,
-    41 |         &json!({
-    42 |             "cups of lemonade sold per day": cups,
-    43 |             "price per cup of lemonade in dollars": cup_price,
-    44 |             "cookies sold per day": cookies,
-    45 |             "price per cookie in dollars": cookie_price
-    46 |         }),
-    47 |     )?;
-    48 |     let text = outputs
-    49 |         .get(CALLEE_OUT)
-    50 |         .map_err(Error::from)?
-    51 |         .ok_or(format!("the callee stored no \\"{CALLEE_OUT}\\""))?;
-    52 |     let rv: Value = serde_json::from_str(&text).map_err(Error::from)?;
-    53 |     let revenue = as_number(&rv, CALLEE_OUT)?;
-    54 |     narrate(&format!("Total daily revenue from the callee: ${revenue}"))?;
-    55 |     let raw = revenue - cost;
-    56 |     let profit = (raw * 1e10).round() / 1e10;
-    57 |     narrate(&format!("Daily profit = ${revenue} - ${cost} = ${profit}"))?;
-    58 |     let out: Value = if profit.fract() == 0.0 && profit.abs() < 9.0e15 {
-    59 |         narrate(&format!("The profit {profit} is a whole number, stored as an integer"))?;
-    60 |         json!(profit as i64)
-    61 |     } else {
-    62 |         json!(profit)
-    63 |     };
-    64 |     narrate(&format!("Storing daily profit: {out} dollars"))?;
-    65 |     store("daily profit in dollars", &out)?;
-    66 |     Ok(())
-    67 | }
-  narration sites: 5
-    line 36 |     narrate(&format!(
-    line 54 |     narrate(&format!("Total daily revenue from the callee: ${revenue}"))?;
-    line 57 |     narrate(&format!("Daily profit = ${revenue} - ${cost} = ${profit}"))?;
-    line 59 |         narrate(&format!("The profit {profit} is a whole number, stored as an integer"))?;
-    line 64 |     narrate(&format!("Storing daily profit: {out} dollars"))?;
+    22 | pub fn run() -> Result<(), String> {
+    23 |     let cups = load_input("cups of lemonade sold per day")?;
+    24 |     let cup_price = load_input("price per cup of lemonade in dollars")?;
+    25 |     let cookies = load_input("cookies sold per day")?;
+    26 |     let cookie_price = load_input("price per cookie in dollars")?;
+    27 |     let cost_v = load_input("daily supply cost in dollars")?;
+    28 |     let cost = to_number(&cost_v, "daily supply cost in dollars")?;
+    29 |     narrate(&format!(
+    30 |         "Lemonade: {cups} cups per day at ${cup_price}; cookies: {cookies} per day at ${cookie_price}; daily supply cost ${cost}"
+    31 |     ))?;
+    32 | 
+    33 |     let outputs = call(
+    34 |         "Compute total daily revenue by summing lemonade revenue and cookie revenue",
+    35 |         &json!({
+    36 |             "cups of lemonade sold per day": cups,
+    37 |             "price per cup of lemonade in dollars": cup_price,
+    38 |             "cookies sold per day": cookies,
+    39 |             "price per cookie in dollars": cookie_price
+    40 |         }),
+    41 |     )?;
+    42 |     let text = outputs
+    43 |         .get("total daily revenue in dollars")
+    44 |         .map_err(Error::from)?
+    45 |         .ok_or("the callee stored no \\"total daily revenue in dollars\\"")?;
+    46 |     let rev_v: Value = serde_json::from_str(&text).map_err(Error::from)?;
+    47 |     let revenue = to_number(&rev_v, "total daily revenue in dollars")?;
+    48 |     narrate(&format!("Total daily revenue: ${revenue}"))?;
+    49 | 
+    50 |     let profit = ((revenue - cost) * 100.0).round() / 100.0;
+    51 |     let out = if profit.fract() == 0.0 && profit.abs() < 9.0e15 {
+    52 |         json!(profit as i64)
+    53 |     } else {
+    54 |         json!(profit)
+    55 |     };
+    56 |     narrate(&format!("Daily profit = ${revenue} - ${cost} = ${out}"))?;
+    57 |     store("daily profit in dollars", &out)?;
+    58 |     Ok(())
+    59 | }
+  narration sites: 3
+    line 29 |     narrate(&format!(
+    line 48 |     narrate(&format!("Total daily revenue: ${revenue}"))?;
+    line 56 |     narrate(&format!("Daily profit = ${revenue} - ${cost} = ${out}"))?;
 function 4:
-  description: Compute the total profit over the whole period by multiplying the daily profit by the number of days the stand is open
+  description: Compute total profit over the period by multiplying daily profit by the number of days open
   input 1: number of days the stand is open
   input 2: cups of lemonade sold per day
   input 3: price per cup of lemonade in dollars
@@ -230,116 +205,106 @@ function 4:
   input 5: price per cookie in dollars
   input 6: daily supply cost in dollars
   output 1: total profit over the whole period in dollars
-  component digest (recorded, not read): 8ba624deda2e025fc2c8668dcf4b68c034bd4e8fc603276cf65f74c5943dbdef
-  source: 69 lines
+  component digest (recorded, not read): 0165336ecd00e51d0b3b8788ef38e4fd6ac2a47ca548e15740a46ce75a43ca16
+  source: 61 lines
     1 | use arc_guest::{call, load, narrate, store, Error, Value};
     2 | use serde_json::json;
     3 | 
-    4 | const CALLEE: &str = "Compute the daily profit by subtracting the daily supply cost from the total daily revenue";
-    5 | const CALLEE_OUT: &str = "daily profit in dollars";
-    6 | 
-    7 | fn as_number(v: &Value, name: &str) -> Result<f64, String> {
-    8 |     match v {
-    9 |         Value::Number(n) => n
-    10 |             .as_f64()
-    11 |             .ok_or(format!("value \\"{name}\\" is not a representable number: {n}")),
-    12 |         Value::String(s) => s
-    13 |             .trim()
-    14 |             .trim_start_matches('$')
-    15 |             .trim()
-    16 |             .parse::<f64>()
-    17 |             .map_err(|e| format!("value \\"{name}\\" could not be parsed as a number from {s:?}: {e}")),
-    18 |         _ => Err(format!("value \\"{name}\\" is not a number: {v}")),
-    19 |     }
+    4 | fn to_number(v: &Value, what: &str) -> Result<f64, String> {
+    5 |     match v {
+    6 |         Value::Number(n) => n.as_f64().ok_or(format!("{what} is not a finite number")),
+    7 |         Value::String(s) => s
+    8 |             .trim()
+    9 |             .trim_start_matches('$')
+    10 |             .replace(',', "")
+    11 |             .parse::<f64>()
+    12 |             .map_err(|e| format!("cannot parse {what} from {s:?}: {e}")),
+    13 |         _ => Err(format!("{what} has unexpected value {v}")),
+    14 |     }
+    15 | }
+    16 | 
+    17 | fn load_input(desc: &str) -> Result<Value, String> {
+    18 |     let entry = load(desc)?.ok_or(format!("no input matches \\"{desc}\\""))?;
+    19 |     Ok(entry.value)
     20 | }
     21 | 
-    22 | fn load_input(desc: &str) -> Result<Value, String> {
-    23 |     let v = load(desc)?
-    24 |         .ok_or(format!("no input matches \\"{desc}\\""))?
-    25 |         .value;
-    26 |     Ok(v)
-    27 | }
-    28 | 
-    29 | pub fn run() -> Result<(), String> {
-    30 |     let days_val = load_input("number of days the stand is open")?;
-    31 |     let cups = load_input("cups of lemonade sold per day")?;
-    32 |     let cup_price = load_input("price per cup of lemonade in dollars")?;
-    33 |     let cookies = load_input("cookies sold per day")?;
-    34 |     let cookie_price = load_input("price per cookie in dollars")?;
-    35 |     let cost = load_input("daily supply cost in dollars")?;
-    36 |     let days = as_number(&days_val, "number of days the stand is open")?;
-    37 |     narrate(&format!(
-    38 |         "Inputs: open {days} days; each day {cups} cups of lemonade at ${cup_price}, {cookies} cookies at ${cookie_price}, supply cost ${cost}"
-    39 |     ))?;
-    40 |     let outputs = call(
-    41 |         CALLEE,
-    42 |         &json!({
-    43 |             "cups of lemonade sold per day": cups,
-    44 |             "price per cup of lemonade in dollars": cup_price,
-    45 |             "cookies sold per day": cookies,
-    46 |             "price per cookie in dollars": cookie_price,
-    47 |             "daily supply cost in dollars": cost
-    48 |         }),
-    49 |     )?;
-    50 |     let text = outputs
-    51 |         .get(CALLEE_OUT)
-    52 |         .map_err(Error::from)?
-    53 |         .ok_or(format!("the callee stored no \\"{CALLEE_OUT}\\""))?;
-    54 |     let pv: Value = serde_json::from_str(&text).map_err(Error::from)?;
-    55 |     let daily = as_number(&pv, CALLEE_OUT)?;
-    56 |     narrate(&format!("Daily profit from the callee: ${daily}"))?;
-    57 |     let raw = daily * days;
-    58 |     let total = (raw * 1e10).round() / 1e10;
-    59 |     narrate(&format!("Total profit = ${daily} × {days} days = ${total}"))?;
-    60 |     let out: Value = if total.fract() == 0.0 && total.abs() < 9.0e15 {
-    61 |         narrate(&format!("The total {total} is a whole number, stored as an integer"))?;
-    62 |         json!(total as i64)
-    63 |     } else {
-    64 |         json!(total)
-    65 |     };
-    66 |     narrate(&format!("Storing total profit over the whole period: {out} dollars"))?;
-    67 |     store("total profit over the whole period in dollars", &out)?;
-    68 |     Ok(())
-    69 | }
-  narration sites: 5
-    line 37 |     narrate(&format!(
-    line 56 |     narrate(&format!("Daily profit from the callee: ${daily}"))?;
-    line 59 |     narrate(&format!("Total profit = ${daily} × {days} days = ${total}"))?;
-    line 61 |         narrate(&format!("The total {total} is a whole number, stored as an integer"))?;
-    line 66 |     narrate(&format!("Storing total profit over the whole period: {out} dollars"))?;
+    22 | pub fn run() -> Result<(), String> {
+    23 |     let days_v = load_input("number of days the stand is open")?;
+    24 |     let cups = load_input("cups of lemonade sold per day")?;
+    25 |     let cup_price = load_input("price per cup of lemonade in dollars")?;
+    26 |     let cookies = load_input("cookies sold per day")?;
+    27 |     let cookie_price = load_input("price per cookie in dollars")?;
+    28 |     let cost = load_input("daily supply cost in dollars")?;
+    29 |     let days = to_number(&days_v, "number of days the stand is open")?;
+    30 |     narrate(&format!(
+    31 |         "Open {days} days; lemonade: {cups} cups per day at ${cup_price}; cookies: {cookies} per day at ${cookie_price}; daily supply cost ${cost}"
+    32 |     ))?;
+    33 | 
+    34 |     let outputs = call(
+    35 |         "Compute daily profit as total daily revenue minus daily supply cost",
+    36 |         &json!({
+    37 |             "cups of lemonade sold per day": cups,
+    38 |             "price per cup of lemonade in dollars": cup_price,
+    39 |             "cookies sold per day": cookies,
+    40 |             "price per cookie in dollars": cookie_price,
+    41 |             "daily supply cost in dollars": cost
+    42 |         }),
+    43 |     )?;
+    44 |     let text = outputs
+    45 |         .get("daily profit in dollars")
+    46 |         .map_err(Error::from)?
+    47 |         .ok_or("the callee stored no \\"daily profit in dollars\\"")?;
+    48 |     let dp_v: Value = serde_json::from_str(&text).map_err(Error::from)?;
+    49 |     let daily_profit = to_number(&dp_v, "daily profit in dollars")?;
+    50 |     narrate(&format!("Daily profit: ${daily_profit}"))?;
+    51 | 
+    52 |     let total = ((daily_profit * days) * 100.0).round() / 100.0;
+    53 |     let out = if total.fract() == 0.0 && total.abs() < 9.0e15 {
+    54 |         json!(total as i64)
+    55 |     } else {
+    56 |         json!(total)
+    57 |     };
+    58 |     narrate(&format!("Total profit = ${daily_profit} × {days} days = ${out}"))?;
+    59 |     store("total profit over the whole period in dollars", &out)?;
+    60 |     Ok(())
+    61 | }
+  narration sites: 3
+    line 30 |     narrate(&format!(
+    line 50 |     narrate(&format!("Daily profit: ${daily_profit}"))?;
+    line 58 |     narrate(&format!("Total profit = ${daily_profit} × {days} days = ${out}"))?;
 entry point 1:
   template: A lemonade stand is open for {{1}} days. Each day it sells {{2}} cups of lemonade at {{3}} dollars per cup and {{4}} cookies at {{5}} dollars per cookie, and it spends {{6}} dollars on supplies. How much profit, in dollars, does the stand make over the whole period?
   query: A lemonade stand is open for 5 days. Each day it sells 45 cups of lemonade at 1.5 dollars per cup and 20 cookies at 2.5 dollars per cookie, and it spends 30 dollars on supplies. How much profit, in dollars, does the stand make over the whole period?
-  root function: Compute the total profit over the whole period by multiplying the daily profit by the number of days the stand is open
+  root function: Compute total profit over the period by multiplying daily profit by the number of days open
   parameter 1:
     description: number of days the stand is open
     format example: 5
-    valid range: a whole number of days, at least 1
+    valid range: positive whole number of days
     contract: kind integer, shape scalar, min 1, max none
   parameter 2:
     description: cups of lemonade sold per day
     format example: 45
-    valid range: a whole number of cups, at least 0
+    valid range: non-negative whole number of cups
     contract: kind integer, shape scalar, min 0, max none
   parameter 3:
     description: price per cup of lemonade in dollars
     format example: 1.5
-    valid range: a non-negative dollar amount
+    valid range: non-negative dollar amount
     contract: kind money, shape scalar, min 0, max none
   parameter 4:
     description: cookies sold per day
     format example: 20
-    valid range: a whole number of cookies, at least 0
+    valid range: non-negative whole number of cookies
     contract: kind integer, shape scalar, min 0, max none
   parameter 5:
     description: price per cookie in dollars
     format example: 2.5
-    valid range: a non-negative dollar amount
+    valid range: non-negative dollar amount
     contract: kind money, shape scalar, min 0, max none
   parameter 6:
     description: daily supply cost in dollars
     format example: 30
-    valid range: a non-negative dollar amount
+    valid range: non-negative dollar amount
     contract: kind money, shape scalar, min 0, max none
   conditions: 0
   other conditions: no

@@ -42,11 +42,18 @@ const STEPS: [&str; 11] = [
 
 /// The MVP pass (PLAN M5, spec C2b), this test's own constant: (variant, the first stdout
 /// lines allowed, the hit's answer, whether an `equivalence` span closes). 05 may be refused
-/// by either number gate (B2's table allows both).
+/// by either number gate (B2's table allows both). 03 (reworded) is a hit in the MVP table,
+/// but the M5/13b recording has T refuse the equivalence check, so it falls back to S, whose
+/// answer (437.5) is still checked: a false fallback, not a wrong answer (M5/13b, lead's call).
 const PASS: [(&str, &[&str], Option<&str>, bool); 7] = [
     ("01", &["outcome hit"], Some("437.5"), false),
     ("02", &["outcome hit"], Some("680"), false),
-    ("03", &["outcome hit"], Some("437.5"), true),
+    (
+        "03",
+        &["outcome fallback reason=not-equivalent"],
+        Some("437.5"),
+        true,
+    ),
     ("04", &["outcome hit"], Some("181.5"), true),
     (
         "05",

@@ -2,9 +2,10 @@
  "format": "arc-showcase-run",
  "version": 1,
  "mode": "live",
- "head": "a7054e5d4806bd2affd4c2bc23ab1c90e5b81d5c",
- "dirty": true,
+ "head": "4abc4ed0fc4d0afb13bded89b414f9b6bcfa1af8",
+ "dirty": false,
  "replay": null,
+ "demo_dir": "demo/showcase",
  "steps": [
   "01-solve",
   "02-build",
