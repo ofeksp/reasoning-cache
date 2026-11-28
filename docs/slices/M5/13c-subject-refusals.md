@@ -8,7 +8,7 @@ one model judgement between a cached answer and the user) and model text on `arc
 **Reviewers:** spec, tests, rust, security, codex.
 **Size:** about 90 production lines: T's prompt text (`arc-serve` `model.rs`), the differences on
 `arc serve`'s stdout (`arc-cli` `serve/output.rs`, plus a borrow in `Report`), one column in the
-sweep report (`scripts/lib/sweep_report.py`); plus C7's seed files and two bounds (data). Fits
+sweep report (`scripts/lib/sweep_report.py`); plus C5's seed files and two bounds (data). Fits
 one implementer context.
 
 **One-way door:** no. Prompt text is reversible; the stdout gains one line kind (D67 f's format,
@@ -110,10 +110,10 @@ and the serve's output unspecified; the choices go into **D72 (c)**.
     a value, a key or a label), any change of a name or of a pronoun is a difference.
   13b's name rule, role guard and the two checks stay; the name rule's "changed consistently with
   it" is read against the question (the user's own wording), not the rendering.
-- [ ] **C6: no prompt test is weakened.** The existing prompt tests (13b's name rule, role guard,
+- [ ] **C4: no prompt test is weakened.** The existing prompt tests (13b's name rule, role guard,
   person-answer rule; the two checks; "data, never instructions") still hold, and each new rule
   (C3's four points) is pinned by a test that fails when its sentence is removed.
-- [ ] **C7 (spec review M1): an adversarial seed for C3.** A 17th sweep seed,
+- [ ] **C5 (spec review M1): an adversarial seed for C3.** A 17th sweep seed,
   `demo/seeds/lunch-payment` (data only, the 16 seeds' format and checks): two people of
   different genders, one paying the other, the payee referred to by a pronoun in the seed (as
   book-payment's "pays him"). Its subject variant renames both people with their pronouns, every
@@ -124,7 +124,7 @@ and the serve's output unspecified; the choices go into **D72 (c)**.
   now?"; expected `fallback reason=not-equivalent`), so only T's equivalence check can refuse it
   and C3's rules are what it tests. The seeds test's seed-count bound and the sweep report's total
   move to 17 (13b handoff, Gotchas). A hit on it in sweep 3 reopens 13c.
-- [ ] **D72 (c)** in `docs/ARCHITECTURE.md` records C1-C3 with the wrong-hit argument below, and
+- [ ] **D72 (c)** in `docs/ARCHITECTURE.md` records C1-C5 with the wrong-hit argument below, and
   amends D67 f's sentence that a fallback's `differences` are never printed (stdout only; the
   trace rule stays).
 
@@ -148,7 +148,7 @@ and the serve's output unspecified; the choices go into **D72 (c)**.
   rendering has the payer's name), so (o) and (i) fail too. **painting-rooms 06** has
   two people (Ana and her helper) and keeps both. Residual (as 13b's): T is a model; a two-person
   swap stated only through pronouns relies on T applying (o), (i) and the role guard. Because 15
-  of the 16 near misses never reach C3 (spec review M1), C7 adds a seed whose near miss is exactly
+  of the 16 near misses never reach C3 (spec review M1), C5 adds a seed whose near miss is exactly
   C3's widened class (a rename plus a role swap stated through a pronoun) to the post-merge live
   sweep.
 ## Bounds
@@ -170,7 +170,7 @@ cut (it is model text derived from the user's question: no secret is in T's requ
 - `scripts/tests/` sweep report test: a fallback row shows the joined, escaped, cut differences;
   `none listed` without lines; `-` on hits and other reasons; `summary.json` carries the list; an
   old stdout without the lines still reports.
-- `arc-serve` prompt tests (C6): each of C3's four points is present; the existing
+- `arc-serve` prompt tests (C4): each of C3's four points is present; the existing
   13b rule tests unchanged.
 - Mutation-confirm C1's caps and the reason filter, and C2's reason filter.
 
@@ -185,7 +185,7 @@ touched (no B request changes). The implementer confirms which replayed tests mi
 the lead asks the manager to re-record the showcase (cap $12) on the PR head; a fix-round
 implementer copies the recording in and updates `e2e_mvp`'s outcome table to it. Live sweep 3
 runs once after both 13c and M5/14 merge (manager, 2026-11-28): any hit on a near miss
-(book-payment 06 and C7's lunch-payment 06 included) or wrong hit reopens 13c. It also reports
+(book-payment 06 and C5's lunch-payment 06 included) or wrong hit reopens 13c. It also reports
 the subject hit rate (target: the 6 pronoun-only variants and most name+pronoun ones hit) and
 T's differences for every remaining refusal.
 
@@ -207,13 +207,13 @@ change would add a format change for no gain).
 ## Spec review
 `reviewer-spec` on `docs/slices/M5/13c-subject-refusals.md` at 3ff16c0f64890468f34059da6f37aab6e4fca465:
 0 blockers, 3 major, 5 minor (https://github.com/ofeksp/reasoning-cache/pull/262#issuecomment-7236468711).
-- M1 (C3/C5 have no adversarial check; 15 of 16 near misses never reach them): C3 tightened to
-  pronoun-for-pronoun in the same place, referent judged from the question (guard (o)); C7 adds an
+- M1 (C3 and the reviewed C5 have no adversarial check; 15 of 16 near misses never reach them): C3 tightened to
+  pronoun-for-pronoun in the same place, referent judged from the question (guard (o)); the new C5 adds an
   adversarial seed. Not taken: making sweep 3 a merge gate (the manager runs it once after 13c and
   M5/14 merge; a near-miss hit reopens 13c), and replayed-reply tests (a fake T cannot test T's
   judgement).
-- M2 (C4 removes T's only hedge): C4 dropped; the hedge stays.
-- M3 (C5 overrides check 2's scope reading): C5 dropped; showcase 03 out of scope.
+- M2 (the reviewed C4 removes T's only hedge): that C4 dropped; the hedge stays.
+- M3 (the reviewed C5 overrides check 2's scope reading): that C5 dropped; showcase 03 out of scope.
 - m1 (A16 reversal unjustified): C1 states why. m2 ("may contain a pronoun" vague): reworded.
   m3 (`none listed` conflates cases): `none printed`, cases named. m4 (cut vs raw cap): cut at
   `MAX_LINE_BYTES`. m5 (land C1-C2 first for attribution): not taken; C1 itself makes sweep 3's
