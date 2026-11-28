@@ -1,22 +1,18 @@
 outcome fallback reason=not-equivalent
-difference The question asks for revenue before paying for supplies, but the rendering asks for profit over the whole period, which subtracts costs and so is a different unknown.
-difference The supply cost of 30 dollars is described as a daily cost in the values, but the question says it is spent once in total, so the slot description does not match the question's wording.
-difference The rendered question drops the clause 'before paying for supplies', changing the computation to include subtraction of supplies.
+difference The question asks for revenue before paying for supplies, but the rendering asks for profit, which subtracts the supply cost.
+difference The rendering's unknown changes from revenue to profit, so the solution steps differ (profit would subtract the 30 dollar supply cost, revenue does not).
+difference Slot 6 is described as a daily supply cost, but the question states the 30 dollars is spent on supplies without it being a per-day amount; the rendering's fixed wording also drops the 'before paying for supplies' clause.
 scores best=0.9834864 (entry 0) runner-up=none margin=n/a
 answer 587.5
-text Revenue counts sales only, so the 30 dollars per day spent on supplies is not subtracted.
+text Revenue counts only sales, so the 30 dollars per day spent on supplies is not subtracted.
 text 
-text Step 1: Daily lemonade revenue.
-text 45 cups × 1.5 dollars = 67.5 dollars
+text **Revenue per day**
+text - Lemonade: 45 cups × $1.50 = $67.50
+text - Cookies: 20 cookies × $2.50 = $50.00
+text - Daily total: $67.50 + $50.00 = $117.50
 text 
-text Step 2: Daily cookie revenue.
-text 20 cookies × 2.5 dollars = 50 dollars
-text 
-text Step 3: Total daily revenue.
-text 67.5 + 50 = 117.5 dollars
-text 
-text Step 4: Revenue over 5 days.
-text 117.5 × 5 = 587.5 dollars
+text **Revenue over 5 days**
+text - $117.50 × 5 = $587.50
 text 
 text The answer is 587.5.
-cost total=$0.005770 target=$0.000406 source=$0.005364
+cost total=$0.005064 target=$0.000420 source=$0.004644

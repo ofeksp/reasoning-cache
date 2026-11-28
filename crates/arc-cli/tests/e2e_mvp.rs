@@ -44,10 +44,11 @@ const STEPS: [&str; 11] = [
 /// lines allowed, the hit's answer, whether an `equivalence` span closes). 05 may be refused
 /// by either number gate (B2's table allows both). 03 (reworded) and 04 pass T's equivalence
 /// check; 06's not-equivalent fallback prints T's `difference` lines before its answer
-/// (M5/13c C1), checked below. The recording is the M5/13c re-record at `14360a7`.
+/// (M5/13c C1), checked below. 07 falls back with S's own wording (`90 km/h`), not compared.
+/// The recording is the M5/14 re-record at `bc9c54e` (02 prints `680.0` since D73).
 const PASS: [(&str, &[&str], Option<&str>, bool); 7] = [
     ("01", &["outcome hit"], Some("437.5"), false),
-    ("02", &["outcome hit"], Some("680"), false),
+    ("02", &["outcome hit"], Some("680.0"), false),
     ("03", &["outcome hit"], Some("437.5"), true),
     ("04", &["outcome hit"], Some("181.5"), true),
     (
