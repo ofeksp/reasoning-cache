@@ -1,0 +1,15 @@
+/Users/ofeks/dev/reasoning-cache/.claude/worktrees/manager-live/target/release/arc
+serve
+--question
+/private/tmp/claude-501/showcase-13c-r2/inputs/variants/01-same.txt
+--store
+/private/tmp/claude-501/showcase-13c-r2/store
+--calibration
+/private/tmp/claude-501/showcase-13c-r2/calibration.json
+--trace
+info
+--max-serve-cost
+0.5
+--record-fixtures
+--record-embeddings
+/private/tmp/claude-501/showcase-13c-r2/fixtures/serve-01/embeddings

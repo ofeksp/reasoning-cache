@@ -1,16 +1,16 @@
 cache built (paper §2.2.1)
-store: <run>/store
+store: /private/tmp/claude-501/showcase-13c-r2/store
 entry key: A lemonade stand is open for {{1}} days. Each day it sells {{2}} cups of lemonade at {{3}} dollars per cup and {{4}} cookies at {{5}} dollars per cookie, and it spends {{6}} dollars on supplies. How much profit, in dollars, does the stand make over the who…[cut]
 entry key: A lemonade stand is open for 5 days. Each day it sells 45 cups of lemonade at 1.5 dollars per cup and 20 cookies at 2.5 dollars per cookie, and it spends 30 dollars on supplies. How much profit, in dollars, does the stand make over the whole period?
-function: Multiply a quantity sold per day by its unit price to get the daily revenue for that product
-function: Compute total daily revenue by summing lemonade revenue and cookie revenue
-function: Compute daily profit as total daily revenue minus daily supply cost
-function: Compute total profit over the period by multiplying daily profit by the number of days open
+function: Compute the revenue from one product as the quantity sold multiplied by the price per unit
+function: Compute total daily revenue as the sum of daily lemonade revenue and daily cookie revenue
+function: Compute daily profit as total daily revenue minus the daily supply cost
+function: Compute total profit over the whole period as daily profit multiplied by the number of days the stand is open
 attempts: 1
-spent: $0.294097 (bundled prices)
-function 1: product_revenue
+spent: $0.299135 (bundled prices)
+function 1: item_revenue
   test 1 input: {"price per unit in dollars":1.5,"quantity sold per day":45}
-  test 1 output: {"daily revenue for the product in dollars":67.5}
+  test 1 output: {"daily revenue from that product in dollars":67.5}
 function 2: daily_revenue
   test 1 input: {"cookies sold per day":20,"cups of lemonade sold per day":45,"price per cookie in dollars":2.5,"price per cup of lemonade in dollars":1.5}
   test 1 output: {"total daily revenue in dollars":117.5}
