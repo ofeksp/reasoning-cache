@@ -44,6 +44,10 @@ SWEEP_JSON_CAP = 256 << 10
 STREAM = 1 << 20
 LEDGER_CAP = 64 << 20
 CUT = 120
+DIFFERENCES_CUT = 512  # M5/13c C2: the differences cell
+DIFFERENCE_ITEM_CUT = 1600  # one listed difference: above arc's 1536-byte line, so not cut in practice
+MAX_DIFFERENCES = 8  # arc prints at most 8 `difference` lines (C1)
+EQUIVALENCE_REASONS = ("not-equivalent", "equivalence-uncertain")
 MICRO = Decimal("0.000001")
 SCORE_RE = re.compile(r"-?[0-9]+(\.[0-9]+)?")
 USD_RE = re.compile(r"\$([0-9]+\.[0-9]{6})")
@@ -51,24 +55,24 @@ USD_RE = re.compile(r"\$([0-9]+\.[0-9]{6})")
 
 # --- untrusted text (B5f) ----------------------------------------------------------------------
 
-def clean(text, subs=()):
-    """Paths rewritten, control characters replaced, cut at CUT characters with a marker."""
+def clean(text, subs=(), cut=CUT):
+    """Paths rewritten, control characters replaced, cut at `cut` characters with a marker."""
     for path, name in subs:
         if path:
             text = text.replace(path, name)
     text = "".join("�" if (ord(c) < 32 or 127 <= ord(c) < 160 or 0xD800 <= ord(c) < 0xE000) else c
                    for c in text)
-    return text if len(text) <= CUT else text[:CUT] + " [cut]"
+    return text if len(text) <= cut else text[:cut] + " [cut]"
 
 
-MD_ACTIVE = re.compile(r"([\\`|<>\[\]*_])")
+MD_ACTIVE = re.compile(r"([\\`|<>\[\]*_&])")  # `&`: no character reference (Codex 13c r1 B2)
 
 
-def md(value):
+def md(value, cut=CUT):
     """A cleaned string (or None) for a Markdown table cell or line: active characters escaped."""
     if value is None:
         return "unknown"
-    text = MD_ACTIVE.sub(r"\\\1", clean(str(value)))
+    text = MD_ACTIVE.sub(r"\\\1", clean(str(value), cut=cut))
     return "\\" + text if text.startswith("#") else text
 
 
@@ -502,9 +506,30 @@ class Seed:
                 cal["refused"] = {"lowest_pass": score(m.group(1)), "highest_miss": score(m.group(2))}
         self.calibration = cal
 
+    def differences(self, out):
+        """M5/13c C2: T's `difference <text>` lines right after the outcome line of an equivalence
+        fallback's stdout (C1), at most MAX_DIFFERENCES, each cleaned and cut at
+        DIFFERENCE_ITEM_CUT, and the omitted count: a `differences omitted <n>` line's n plus any
+        lines past MAX_DIFFERENCES (an untrusted stdout, Codex r1 M3). A stdout from before 13c
+        has none: []."""
+        found, omitted = [], 0
+        for line in out.split("\n")[1:]:
+            if line.startswith("difference "):
+                if len(found) < MAX_DIFFERENCES:
+                    found.append(clean(line[len("difference "):], self.subs, DIFFERENCE_ITEM_CUT))
+                else:
+                    omitted += 1
+                continue
+            m = re.fullmatch(r"differences omitted ([0-9]{1,6})", line)
+            if m:
+                omitted += int(m.group(1))
+            break
+        return found, omitted
+
     def read_variant(self, vid, row, query, serves, vsolves):
         v = {"id": vid, "kind": clean(row.get("kind", "?"), self.subs), "outcome": None, "best": None,
-             "answer": None, "s_answer": None, "verdict": None, "cost": None, "solve_cost": None}
+             "answer": None, "s_answer": None, "verdict": None, "cost": None, "solve_cost": None,
+             "differences": None, "differences_omitted": 0}
         step = self.step_of(f"serve-{vid}")
         if step is None:
             v["outcome"] = "error" if self.state == "done" else None
@@ -519,6 +544,8 @@ class Seed:
             v["outcome"] = "hit unknown" if trace is None else hit_label(trace, outcome)
         else:
             v["outcome"] = f"fallback {m.group(1)}"
+            if m.group(1) in EQUIVALENCE_REASONS:
+                v["differences"], v["differences_omitted"] = self.differences(out)
         b = re.search(r"^scores best=(\S+) ", out or "", re.M)
         v["best"] = score(b.group(1)) if b else None
         v["answer"] = None if answer == "none" else clean(answer, self.subs)
@@ -752,6 +779,25 @@ def money(x):
     return "unknown" if x is None else f"${x}"
 
 
+def differences_cell(v):
+    """M5/13c C2: the seed table's last cell: `-` unless the row is an equivalence fallback, then
+    T's differences joined with ` / ` (and the omitted count), `none printed` without any. The
+    cleaned differences are cut first, with a mark, so that they and the count fit in
+    DIFFERENCES_CUT characters (the count stays visible, Codex 13c r1 m6); then the cell is
+    Markdown-escaped."""
+    if v["differences"] is None:
+        return "-"
+    count = f"{v['differences_omitted']} more omitted" if v["differences_omitted"] else ""
+    if not v["differences"] and not count:
+        return "none printed"
+    # an empty printed difference stays visible (Codex 13c r2 #3)
+    text = " / ".join(d or "(empty)" for d in v["differences"])
+    if text:
+        text = clean(text, cut=DIFFERENCES_CUT - (len(" / " + count) if count else 0))
+    cell = " / ".join(part for part in (text, count) if part)
+    return md(cell, cut=len(cell))
+
+
 def write_md(sweeps_meta, seeds, t, sc):
     L = ["# Seed sweep summary", "", "Sweeps:", ""]
     for i, m in enumerate(sweeps_meta):
@@ -814,11 +860,12 @@ def write_md(sweeps_meta, seeds, t, sc):
                  f"{money(usd(co['total']))}" + (" (partial: some parts unknown)" if co["partial"] else "")
                  + (f", {co['open']} open reservations" if co["open"] else ""))
         if s.variants:
-            L += ["", "| id | kind | outcome | best | answer | S's answer | verdict | serve cost | solve cost |",
-                  "|---|---|---|---|---|---|---|---|---|"]
+            L += ["", "| id | kind | outcome | best | answer | S's answer | verdict | serve cost | solve cost | T's differences |",
+                  "|---|---|---|---|---|---|---|---|---|---|"]
             for v in s.variants:
                 L.append(f"| {md(v['id'])} | {md(v['kind'])} | {md(v['outcome'])} | {md(v['best'])} | {md(v['answer'])} | "
-                         f"{md(v['s_answer'])} | {md(v['verdict'])} | {money(v['cost'])} | {money(v['solve_cost'])} |")
+                         f"{md(v['s_answer'])} | {md(v['verdict'])} | {money(v['cost'])} | {money(v['solve_cost'])} | "
+                         f"{differences_cell(v)} |")
         L.append("")
     return "\n".join(L)
 

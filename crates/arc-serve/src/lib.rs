@@ -58,7 +58,10 @@ pub use log::{
     LogError, LogProblem, LogRecord, SecretDropped, ServeLog, StorePathError, Written,
     check_store_path,
 };
-pub use model::{MAX_SOURCE_TEXT, SourceAnswer, answer_line, equivalence, extract};
+pub use model::{
+    MAX_DIFFERENCE_BYTES, MAX_DIFFERENCES, MAX_SOURCE_TEXT, SourceAnswer, answer_line, equivalence,
+    extract,
+};
 pub use money::{MaxServeCost, ServeBudget};
 pub use record::error_record;
 pub use run::{Dispatched, dispatch};

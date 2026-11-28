@@ -1,6 +1,6 @@
 //! The recorded live showcase run, replayed (M5/10c C2b, D69 c): `scripts/showcase` in its
 //! default replay mode on the committed `tests/fixtures/mvp` (the manager's live run at
-//! `a7054e5`), with this test's own `arc`, a new run directory in a private temp dir and an
+//! `14360a7`), with this test's own `arc`, a new run directory in a private temp dir and an
 //! environment without a key, `ARC_LIVE`, budget or recording variables: nothing is sent. It
 //! checks the replay against the recorded run (`fixtures/mvp/run/`), `arc calibrate` on the
 //! recorded vectors against the committed `calibration.json`, and the MVP pass as PLAN
@@ -42,18 +42,13 @@ const STEPS: [&str; 11] = [
 
 /// The MVP pass (PLAN M5, spec C2b), this test's own constant: (variant, the first stdout
 /// lines allowed, the hit's answer, whether an `equivalence` span closes). 05 may be refused
-/// by either number gate (B2's table allows both). 03 (reworded) is a hit in the MVP table,
-/// but the M5/13b recording has T refuse the equivalence check, so it falls back to S, whose
-/// answer (437.5) is still checked: a false fallback, not a wrong answer (M5/13b, lead's call).
+/// by either number gate (B2's table allows both). 03 (reworded) and 04 pass T's equivalence
+/// check; 06's not-equivalent fallback prints T's `difference` lines before its answer
+/// (M5/13c C1), checked below. The recording is the M5/13c re-record at `14360a7`.
 const PASS: [(&str, &[&str], Option<&str>, bool); 7] = [
     ("01", &["outcome hit"], Some("437.5"), false),
     ("02", &["outcome hit"], Some("680"), false),
-    (
-        "03",
-        &["outcome fallback reason=not-equivalent"],
-        Some("437.5"),
-        true,
-    ),
+    ("03", &["outcome hit"], Some("437.5"), true),
     ("04", &["outcome hit"], Some("181.5"), true),
     (
         "05",
@@ -464,6 +459,15 @@ fn recorded_showcase_replays_and_passes_the_mvp() {
             first.contains(&line),
             "{name}: {line:?}, expected one of {first:?}"
         );
+        if line == "outcome fallback reason=not-equivalent" {
+            assert!(
+                stdout
+                    .lines()
+                    .nth(1)
+                    .is_some_and(|l| l.starts_with("difference ")),
+                "{name}: no `difference` line after the outcome:\n{stdout}"
+            );
+        }
         if let Some(expected) = answer {
             assert_eq!(
                 decimal(answer_of(&stdout)),

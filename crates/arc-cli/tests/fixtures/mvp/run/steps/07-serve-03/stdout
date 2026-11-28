@@ -1,20 +1,28 @@
-outcome fallback reason=not-equivalent
+outcome hit
+entry Compute total profit over the whole period as daily profit multiplied by the number of days the stand is open
+template A lemonade stand is open for {{1}} days. Each day it sells {{2}} cups of lemonade at {{3}} dollars per cup and {{4}} cookies at {{5}} dollars per cookie, and it spends {{6}} dollars on supplies. How much profit, in dollars, does the stand make over the whole period?
 scores best=0.98548377 (entry 0) runner-up=none margin=n/a
-answer 437.5
-text Step 1: Find the daily lemonade revenue.
-text 45 cups × $1.50 = $67.50
-text 
-text Step 2: Find the daily cookie revenue.
-text 20 cookies × $2.50 = $50.00
-text 
-text Step 3: Find the total daily revenue.
-text $67.50 + $50.00 = $117.50
-text 
-text Step 4: Subtract the daily supply cost to get the daily profit.
-text $117.50 − $30.00 = $87.50
-text 
-text Step 5: Multiply by 5 days to get the total profit.
-text $87.50 × 5 = $437.50
-text 
-text The answer is 437.5.
-cost total=$0.005852 target=$0.000304 source=$0.005548
+values [5,45,1.5,20,2.5,30]
+answer total profit over the whole period in dollars = 437.5
+coverage witnessed
+result total profit over the whole period in dollars = 437.5
+narration Stand open 5 days; lemonade: 45 cups per day at $1.5 per cup; cookies: 20 per day at $2.5 per cookie; daily supply cost $30
+narration Lemonade: 45 cups per day at $1.5 per cup; cookies: 20 per day at $2.5 per cookie; daily supply cost $30
+narration Lemonade: 45 cups per day at $1.5 per cup; cookies: 20 per day at $2.5 per cookie
+narration Quantity sold per day: 45; price per unit: $1.5
+narration Daily revenue = 45 × $1.5 = $67.5
+narration Storing daily revenue from that product: 67.5
+narration Daily lemonade revenue = 45 × $1.5 = $67.5
+narration Quantity sold per day: 20; price per unit: $2.5
+narration Daily revenue = 20 × $2.5 = $50
+narration Storing daily revenue from that product: 50
+narration Daily cookie revenue = 20 × $2.5 = $50
+narration Total daily revenue = $67.5 + $50 = $117.5
+narration Storing total daily revenue in dollars: 117.5
+narration Total daily revenue = $117.5
+narration Daily profit = $117.5 - $30 = $87.5
+narration Storing daily profit in dollars: 87.5
+narration Daily profit = $87.5
+narration Total profit = $87.5 x 5 days = $437.5
+narration Storing total profit over the whole period in dollars: 437.5
+cost total=$0.000331 target=$0.000331

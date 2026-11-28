@@ -26,8 +26,9 @@ def hit(answer_json, best, cost="$0.000700"):
             f"coverage witnessed\ncost total={cost} target={cost}\n")
 
 
-def fallback(reason, best, answer, cost="$0.000700"):
-    return (f"outcome fallback reason={reason}\nscores best={best} (entry 0) runner-up=none margin=n/a\n"
+def fallback(reason, best, answer, cost="$0.000700", differences=""):
+    """`differences`: lines printed after the outcome line (M5/13c C1), each ending in a newline."""
+    return (f"outcome fallback reason={reason}\n{differences}scores best={best} (entry 0) runner-up=none margin=n/a\n"
             f"answer {answer}\ntext S says so\ncost total={cost} target=$0.000000 source={cost}\n")
 
 
@@ -186,6 +187,27 @@ make_run(d, "theta", "replay", "Lee has 2 cats and 3 dogs. How many pets?", [
    build=dict(stdout=OUTCOME.format("$0.140000"), stderr=D66_SMALL, run_id="sw-theta-build"),
    calibrate=dict(stdout="pass 0.75 a\nmiss 0.25 b\nmin_score 0.5\n"))
 sweep_json(d, "replay", [("theta", "done", None)], budget=None)
+
+e = os.path.join(OUT, "e")  # M5/13c C2: T's differences on equivalence fallbacks
+# 9 differences of 80 characters (over arc's 8) and a count: the cell hits both its 512-character
+# cut and the omitted count (Codex 13c r1 m6)
+NINE = "".join(f"difference d{i}{'w' * 78}\n" for i in range(9)) + "differences omitted 3\n"
+make_run(e, "iota", "replay", "Ivy has 6 cups and 2 jugs. How many?", [
+    (hit("8", "1", "$0.000500"), 0, None, None),
+    (fallback("equivalence-uncertain", "0.9", "8", "$0.000500",
+              # an empty difference first: printed, so not `none printed` (Codex 13c r2 #3)
+              f"difference \ndifference uses `x` | y &#x202E;\ndifference see {HOME}/notes \x1b[2J*bold*\n"
+              f"difference {'q' * 600}\ndifference {'r' * 1700}\n"), 0, "v02", None),
+    (fallback("not-equivalent", "0.9", "9", "$0.000500", NINE), 0, "v03", None),
+    # none printed (or pre-13c); a count over 6 digits is not a count line (review r1, tests m2)
+    (fallback("not-equivalent", "0.9", "10", "$0.000500", "differences omitted 1234567\n"), 0, "v04", None),
+    (fallback("below-threshold", "0.2", "11", "$0.000500", "difference not shown\n"), 0, "v05", None),
+    (fallback("unexplained-number", "0.9", "12", "$0.000500", "difference not shown either\n"), 0, "v06", None),
+    (hit("8", "0.9", "$0.000500"), 0, "v07", (0, "answer 8\n")),
+], solve=dict(stdout="answer 8\n", run_id="sw-iota-solve"),
+   build=dict(stdout=OUTCOME.format("$0.140000"), stderr=D66_SMALL, run_id="sw-iota-build"),
+   calibrate=dict(stdout="pass 0.75 a\nmiss 0.25 b\nmin_score 0.5\n"))
+sweep_json(e, "replay", [("iota", "done", None)], budget=None)
 
 # --- the ledger ------------------------------------------------------------------------------
 lines, n = [], 0
