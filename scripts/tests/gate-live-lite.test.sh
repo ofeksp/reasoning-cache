@@ -158,12 +158,9 @@ for args in "live" "live lite" "lite" "lite live" "test lite" "full live" "fast 
 done
 ok "only argument vectors starting with \`live\` reach a live test"
 
-# --- A3a (static): the project settings still deny the prefix and ARC_LIVE=1 (never edited here).
-settings="$root/.claude/settings.json"
-for rule in 'Bash(scripts/gate live:*)' 'Bash(ARC_LIVE=1:*)'; do
-  jq -e --arg r "$rule" '.permissions.deny | index($r) != null' "$settings" >/dev/null &&
-    ok "settings deny $rule" || bad "settings no longer deny $rule"
-done
+# --- A3a (static): dropped 2026-11-28. The user removed the live-run deny rules from
+# .claude/settings.json (ca9be99, "allow live runs by claude"), so this check could only fail.
+# Who may start a live run is now the rule in CLAUDE.md and docs/ORCHESTRATION.md (Principle 5).
 
 # --- A1 (static): no file under .github/, .claude/ (hooks, settings, agents), the prek/hook
 # config, .config/ or scripts/ other than the gate, the manager's wrapper scripts/live-lite (D64)
