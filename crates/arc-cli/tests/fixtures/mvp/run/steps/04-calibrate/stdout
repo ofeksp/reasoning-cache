@@ -10,4 +10,4 @@ miss 0.5847627 A car uses 6 litres of fuel per 100 kilometres. How many litres d
 miss 0.59460443 A garden has 4 rows with 9 tulips in each row. How many tulips are in the garden?
 min_score 0.7588855
 min_margin 0
-calibration: /private/tmp/claude-501/showcase-13c-r2/calibration.json
+calibration: <run>/calibration.json

@@ -1,9 +1,0 @@
-arc serve: warning: --record-fixtures: this serve records its model calls, raw question included, into ARC_FIXTURES_DIR (and with --record-embeddings its vectors); the serve log's raw part still follows --log-raw-question alone
-embedder: gemma google/embeddinggemma-300m (profile 4c50b862bfc1, dim 768) from /Users/ofeks/dev/reasoning-cache/.claude/worktrees/manager-live/models/embeddinggemma-300m, loaded in 1.12 s, recording into /private/tmp/claude-501/showcase-13c-r2/fixtures/serve-05/embeddings
-2026-11-28T11:52:55.754532Z  INFO serve:match{keys=2 entries=1 outcome=selected ms=116}: arc_serve::flow: close time.busy=117ms time.idle=19.2µs
-2026-11-28T11:52:57.224575Z  INFO serve:extract:complete{role=T model=claude-haiku-5-5 structured=true outcome="ok" input_tokens=1380 output_tokens=24 cache_read_tokens=0 cache_write_tokens=0 cost_micro_usd=150 retries=0 ms=1469}: arc_llm::trace: close time.busy=28.8ms time.idle=1.44s
-2026-11-28T11:52:57.224616Z  INFO serve:extract{outcome=ok ms=1470}: arc_serve::flow: close time.busy=28.9ms time.idle=1.44s
-2026-11-28T11:52:57.224706Z  INFO serve:check{outcome=unexplained-number ms=0}: arc_serve::flow: close time.busy=79.8µs time.idle=875ns
-2026-11-28T11:53:01.385663Z  INFO serve:source:complete{role=S model=claude-opus-5-5 structured=false outcome="ok" input_tokens=168 output_tokens=387 cache_read_tokens=0 cache_write_tokens=0 cost_micro_usd=8412 retries=0 ms=4160}: arc_llm::trace: close time.busy=5.58ms time.idle=4.16s
-2026-11-28T11:53:01.385707Z  INFO serve:source{outcome=ok ms=4160}: arc_serve::flow: close time.busy=5.66ms time.idle=4.16s
-2026-11-28T11:53:01.385974Z  INFO serve{outcome=fallback ms=5748}: arc_serve::flow: close time.busy=34.9ms time.idle=5.71s

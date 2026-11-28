@@ -1,1 +1,0 @@
-embedder: gemma google/embeddinggemma-300m (profile 4c50b862bfc1, dim 768) from /Users/ofeks/dev/reasoning-cache/.claude/worktrees/manager-live/models/embeddinggemma-300m, loaded in 1.13 s, recording into /private/tmp/claude-501/showcase-13c-r2/fixtures/calibrate/embeddings

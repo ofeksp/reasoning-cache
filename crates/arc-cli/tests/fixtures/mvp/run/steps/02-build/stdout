@@ -1,5 +1,5 @@
 cache built (paper §2.2.1)
-store: /private/tmp/claude-501/showcase-13c-r2/store
+store: <run>/store
 entry key: A lemonade stand is open for {{1}} days. Each day it sells {{2}} cups of lemonade at {{3}} dollars per cup and {{4}} cookies at {{5}} dollars per cookie, and it spends {{6}} dollars on supplies. How much profit, in dollars, does the stand make over the who…[cut]
 entry key: A lemonade stand is open for 5 days. Each day it sells 45 cups of lemonade at 1.5 dollars per cup and 20 cookies at 2.5 dollars per cookie, and it spends 30 dollars on supplies. How much profit, in dollars, does the stand make over the whole period?
 function: Compute the revenue from one product as the quantity sold multiplied by the price per unit

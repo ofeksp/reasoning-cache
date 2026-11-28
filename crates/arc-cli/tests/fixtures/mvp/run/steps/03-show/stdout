@@ -1,4 +1,4 @@
-cache store: /private/tmp/claude-501/showcase-13c-r2/store
+cache store: <run>/store
 functions: 4
 entry points: 1
 function 1:

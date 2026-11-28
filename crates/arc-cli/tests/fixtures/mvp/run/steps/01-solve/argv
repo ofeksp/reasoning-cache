@@ -1,8 +1,0 @@
-/Users/ofeks/dev/reasoning-cache/.claude/worktrees/manager-live/target/release/arc
-solve
---question
-/private/tmp/claude-501/showcase-13c-r2/inputs/query.txt
---out
-/private/tmp/claude-501/showcase-13c-r2/transcript.txt
---max-cost
-0.5
