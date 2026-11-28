@@ -157,6 +157,14 @@ if s.fallback_matches("90 km/h", "km/h"):
     bad.append("a non-number expectation is compared as before (byte for byte)")
 if not s.fallback_matches("blue", "blue") or s.fallback_matches("blue" + CUT, "blue" + CUT):
     bad.append("a non-number expectation: equal lines match, a cut line never")
+# Codex r2 #5: an S answer line longer than arc solve's 1024-byte cut is unparsed, never decoded
+if not isinstance(s.printed_text("\\u{9}" * 205 + "4"), s.Unread) or s.printed_text("a\\\\b") != "a\\b":
+    bad.append("printed_text: an overlong line is unread; an uncut one is decoded")
+# Codex r2 #4: cargo output over the cap is refused (an arc record past a cut could be a second one)
+import io
+s.CARGO_MESSAGES_CAP = 16
+if s.read_cargo_stream(io.BytesIO(b"x" * 17)) is not None or s.read_cargo_stream(io.BytesIO(b"x" * 16)) != "x" * 16:
+    bad.append("read_cargo_stream: over the cap is None, at the cap is read")
 # fix r2 (tests m4): an invalid escape is a mismatch, not a crash
 if s.fallback_matches("90 km\\q", "90"):
     bad.append("a fallback line with an invalid escape is a mismatch")
@@ -204,6 +212,15 @@ printf 'outcome hit\nanswer total profit = 437.5\xe2\x80\xa6[cut]\n' >"$t/rec/ru
 python3 -I -B "$root/scripts/lib/showcase_report.py" summary "$t/rec/run" >"$t/summary" 2>&1 || true
 check "C2 a cut hit line in the summary: shown as cut, a mismatch" \
   grep -q '^variant 01 same: .*answer \[cut\] total profit = 437.5.*\[cut\] mismatch (answer line cut; expected answer 437.5)$' "$t/summary"
+
+# Codex r2 #6: a solve step whose stdout has no answer line (here a hit-shaped one) writes no golden
+printf 'outcome hit\ncoverage witnessed\n' >"$t/rec/run/steps/05-serve-01/stdout"
+rm -f "$t/rec/run/inputs/golden.txt"
+rc=0; python3 -I -B "$root/scripts/lib/showcase_report.py" s-golden "$t/rec/run" 05-serve-01 >/dev/null 2>&1 || rc=$?
+check "r2 s-golden refuses an answer that is missing (exit 1, no golden.txt)" test "$rc" = 1 -a ! -e "$t/rec/run/inputs/golden.txt"
+printf '[missing] (no answer line)' >"$t/rec/run/inputs/golden.txt"
+rc=0; python3 -I -B "$root/scripts/lib/showcase_report.py" s-golden-check "$t/rec/run" 05-serve-01 >/dev/null 2>&1 || rc=$?
+check "r2 s-golden-check rejects the missing-answer placeholder" test "$rc" = 1
 
 if ((fails)); then echo "showcase-answers.test.sh: $fails failure(s)"; exit 1; fi
 echo "showcase-answers.test.sh: all passed"

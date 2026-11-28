@@ -16,6 +16,7 @@ group, a grace period, SIGKILL, then it waits until no member is left.
 
 import json
 import os
+import tempfile
 import re
 import signal
 import subprocess
@@ -25,8 +26,8 @@ from decimal import Decimal, InvalidOperation
 
 sys.dont_write_bytecode = True  # no __pycache__ next to the scripts
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from showcase_report import (GOLDEN_REFUSED, Record, Refused, answer_of, cargo_executable, sha256_regular,  # noqa: E402
-                             write_new)
+from showcase_report import (GOLDEN_REFUSED, Record, Refused, answer_of, cargo_executable, read_cargo_stream,  # noqa: E402
+                             sha256_regular, write_new)
 from sweep_report import (FUNC_RE, MAX_SEEDS, MICRO, REPO, SEED_NAME_RE, Unreadable,  # noqa: E402
                           Usage, cmd_report, ledger_path, read_caps, read_ledger, spend, worst_case)
 
@@ -116,7 +117,8 @@ def run_child(argv, env, out, err, cwd=None):
     """The child's exit status (negative: the signal that ended it); Interrupted on a signal to the
     sweep, after the child's whole group is gone."""
     check_pending()
-    with open(out, "wb") as o, (open(err, "wb") if err else open(os.devnull, "wb")) as e:
+    with (open(out, "wb") if isinstance(out, str) else os.fdopen(os.dup(out.fileno()), "wb")) as o, \
+            (open(err, "wb") if err else open(os.devnull, "wb")) as e:
         p = subprocess.Popen(argv, env=env, stdin=subprocess.DEVNULL, stdout=o, stderr=e if err else subprocess.STDOUT,
                              start_new_session=True, cwd=cwd)
     while True:
@@ -316,20 +318,19 @@ class Sweep:
         # fix r2 (security m3): only what cargo and rustup need; no RUSTFLAGS, RUSTC_WRAPPER,
         # CARGO_BUILD_*, CARGO_TARGET_*, CARGO_PROFILE_* (they change the binary under HEAD's name)
         env = {k: v for k, v in os.environ.items() if k in BUILD_ENV}
-        messages = os.path.join(self.out, "cargo.json")
-        rc = run_child(argv, env, messages, os.path.join(self.out, "build.log"),
-                       cwd=REPO)  # this checkout's arc-cli, whatever the caller's directory (Codex r1a B2)
-        if rc != 0:
-            raise Stop(f"the release build of arc exited {rc} (see build.log)")
-        if git("rev-parse", "--verify", "HEAD") != rev or not tree_clean():
-            raise Stop("HEAD moved or the tree changed during the build (binary of unknown revision)")
-        # fix r2 (Codex B2): the executable cargo reports it built, never a fixed path (a cargo
-        # config's `build.target` leaves an older target/release/arc behind)
-        try:
-            with open(messages, "rb") as f:
-                built = cargo_executable(f.read(64 << 20).decode("utf-8", "replace"))
-        except OSError:
-            built = None
+        # an anonymous file held across the build (Codex r2 #1: no path under --out to swap)
+        with tempfile.TemporaryFile() as messages:
+            rc = run_child(argv, env, messages, os.path.join(self.out, "build.log"),
+                           cwd=REPO)  # this checkout's arc-cli, whatever the caller's directory (Codex r1a B2)
+            if rc != 0:
+                raise Stop(f"the release build of arc exited {rc} (see build.log)")
+            if git("rev-parse", "--verify", "HEAD") != rev or not tree_clean():
+                raise Stop("HEAD moved or the tree changed during the build (binary of unknown revision)")
+            # fix r2 (Codex B2): the executable cargo reports it built, never a fixed path (a cargo
+            # config's `build.target` leaves an older target/release/arc behind)
+            messages.seek(0)
+            text = read_cargo_stream(messages)
+        built = None if text is None else cargo_executable(text)
         if built is None:
             raise Stop("the build reported no single arc executable (binary of unknown location)")
         dst = os.path.join(self.out, "arc.bin")  # not a seed name ([a-z0-9-]): no collision (Codex r1a M5)
@@ -338,7 +339,10 @@ class Sweep:
             with os.fdopen(fd, "wb") as f:
                 for chunk in iter(lambda: src.read(1 << 20), b""):
                     f.write(chunk)
-        self.arc, self.identity = dst, {"revision": rev, "sha256": sha256_of(dst)}
+        sha = sha256_of(dst)
+        if sha is None:  # Codex r2 #3: never an identity without a hash
+            raise Stop("cannot hash the sweep's arc copy")
+        self.arc, self.identity = dst, {"revision": rev, "sha256": sha}
         self.head, self.dirty = rev, False
         self.write()
 

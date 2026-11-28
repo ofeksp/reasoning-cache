@@ -271,6 +271,8 @@ def printed_text(line):
     `Unread("cut")`, one whose escaping does not reverse `Unread("unparsed")`."""
     if line.endswith(CUT_MARKER):
         return Unread("cut", line)
+    if len(line.encode("utf-8", "surrogateescape")) > MAX_LINE_BYTES:  # Codex r2 #5: arc solve cuts at 1024
+        return Unread("unparsed", line)
     text = unescape_line(line)
     return Unread("unparsed", line) if text is None else text
 
@@ -631,6 +633,24 @@ def sha256_regular(path):
         os.close(fd)
 
 
+CARGO_MESSAGES_CAP = 64 << 20
+
+
+def read_cargo_messages(path):
+    """cargo's JSON messages from `path` as text, or None when unreadable or over
+    CARGO_MESSAGES_CAP (Codex r2 #4: an `arc` record past a cut could be a second one)."""
+    try:
+        with open(path, "rb") as f:
+            return read_cargo_stream(f)
+    except OSError:
+        return None
+
+
+def read_cargo_stream(f):
+    data = f.read(CARGO_MESSAGES_CAP + 1)
+    return None if len(data) > CARGO_MESSAGES_CAP else data.decode("utf-8", "replace")
+
+
 def cargo_executable(messages):
     """D75 b, fix r2 (Codex B2): the path of the `arc` binary that `cargo build
     --message-format=json-render-diagnostics` reports (its `compiler-artifact` message for the bin
@@ -664,11 +684,8 @@ def main(argv):
         print(sha)
         return 0
     if cmd == "cargo-exe":  # D75 b: the arc binary a live build reported (RUN_DIR is cargo's JSON output)
-        try:
-            with open(run_dir, "rb") as f:
-                exe = cargo_executable(f.read(64 << 20).decode("utf-8", "replace"))
-        except OSError:
-            exe = None
+        text = read_cargo_messages(run_dir)
+        exe = None if text is None else cargo_executable(text)
         if exe is None:
             return 1
         print(exe)
@@ -720,7 +737,7 @@ def main(argv):
         return 0 if same_answer(answer, rec.text("inputs/golden.txt", 4096).rstrip("\n")) else 1
     elif cmd == "s-golden":
         _, answer = answer_of(rec.text(f"steps/{rest[0]}/stdout", 1 << 20))
-        if answer == "none":
+        if answer == "none" or isinstance(answer, Unread):  # Codex r2 #6: no answer line is no golden
             return 1
         if "\\" in answer:  # arc solve escapes `\\` and control characters (escape.rs): not S's bytes
             print("showcase report: S's answer line holds a backslash (an escaped answer), so it cannot be "
@@ -733,7 +750,7 @@ def main(argv):
         write_new(os.path.join(rec.path, "inputs", "golden.txt"), answer.encode("utf-8"))
     elif cmd == "s-golden-check":  # a live resume: inputs/golden.txt is what s-golden wrote
         _, answer = answer_of(rec.text(f"steps/{rest[0]}/stdout", 1 << 20))
-        return 0 if answer != "none" and rec.read("inputs/golden.txt", 65536)[0] == answer.encode("utf-8") else 1
+        return 0 if answer != "none" and not isinstance(answer, Unread) and rec.read("inputs/golden.txt", 65536)[0] == answer.encode("utf-8") else 1
     elif cmd == "summary":
         for _, line, _ in summary_lines(rec):
             print(line)

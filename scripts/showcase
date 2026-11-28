@@ -305,8 +305,8 @@ verify_arc() { # STEP PAID: before every live step, the run's copy is the verifi
     die 2 "live mode: the run's arc copy no longer matches its recorded SHA-256 (stopped before step $1)"
 }
 
-parent_safe() { # the run directory's parent is the user's and not group or world writable
-  perl -e '@s = stat shift; exit(@s && $s[4] == $< && !($s[2] & 022) ? 0 : 1)' "$(dirname "$run")"
+parent_safe() { # DIR (default: the run directory's parent) is the user's and not group or world writable
+  perl -e '@s = stat shift; exit(@s && $s[4] == $< && !($s[2] & 022) ? 0 : 1)' "${1:-$(dirname "$run")}"
 }
 need_calibrate() { # live: the run's arc has `arc calibrate` (10b2); a fresh run's own new directory goes
   env -u ANTHROPIC_API_KEY "$arc" calibrate --help >/dev/null 2>&1 && return 0
@@ -411,12 +411,14 @@ if [[ -n "$serves_only" ]]; then # $run, its owner check and $old: above (B2d)
 else
   out="$(abspath "${out:-runs/showcase-$(date -u +%Y%m%dT%H%M%SZ)}")"
   [[ -e "$out" || -L "$out" ]] && die 2 "--out exists: $out"
-  mkdir -p "$(dirname "$out")" && mkdir "$out" && run="$(cd "$out" && pwd -P)"
+  mkdir -p "$(dirname "$out")" || die 1 "cannot create $(dirname "$out")"
+  # fix r2 (Codex B1 ordering; Codex r2 #2): a live run's parent is checked before the run exists
+  # (nothing to clean up through a parent someone else can change) and before any arc runs
+  [[ -z "$stage" ]] || parent_safe "$(dirname "$out")" || die 1 "preflight: $(dirname "$out") is not yours or is group or world writable"
+  mkdir "$out" && run="$(cd "$out" && pwd -P)"
   lock_run # a fresh directory of ours (umask 077)
   if [[ -n "$stage" ]]; then # B2: the run's private copy; every arc command of the run uses it
-    # fix r2 (Codex B1 ordering, minor 1): the parent is checked before the copy runs, and the
-    # capability check runs the installed copy, not the staging one
-    parent_safe || { rm -rf -- "$run"; lock=""; die 1 "preflight: $(dirname "$run") is not yours or is group or world writable"; }
+    # (fix r2, Codex minor 1: the capability check runs the installed copy, not the staging one)
     cp -- "$stage/arc" "$run/arc" && chmod 700 "$run/arc" || die 2 "cannot copy arc into $run"
     [[ "$(sha_of "$run/arc")" == "$arc_sha" ]] || die 2 "the run's arc copy differs from the verified binary"
     arc="$run/arc"
