@@ -5,7 +5,7 @@ in flight and not yet captured by `PLAN.md`, `ARCHITECTURE.md` or the milestone 
 manager can be compacted or respawned without losing state. Update it once per milestone and at
 compaction checkpoints (`docs/ORCHESTRATION.md`, Manager).
 
-Last updated: 2026-11-28 evening. **M5's last slices merged:** 13c (#262) and 14 (#263, D73) at 03415ef. Live sweep 3 (log (10)): 0 wrong hits, hit rate 74.1%, subject variants 52.9% (from 31.2%). No slice reopened. **M5 milestone end in progress:** integration review started at 03415ef: reviewer-spec and reviewer-security (background agents) and `scripts/codex-review milestone M5` (output /private/tmp/claude-501/codex-m5-integration.md). Next: confirm Codex candidates, blockers/majors -> fix slice, then docs/milestones/M5.md report + attention pass + Artifact, tell the user, agent-stats, clean-targets (no slice is running now). Remaining false fallbacks are mostly T still refusing same-person pronoun swaps (equivalence-uncertain) and names fixed in the template (13b B3, M6 text slots); candidate M6 work, not a fix slice. No leads active, no watcher. Scorecard artifact https://claude.ai/artifact/X8JQBT1nt3r7XrrX4cXgAH needs sweep 1-3 numbers. Follow-ups still to record in PLAN: 10b1/08g/10b2/10c/M5/11 deferrals, M5/12 r3 Codex deferrals (#251 comment 7226941251), 13a deferrals (handoff M5-13a Next 2), 13b follow-ups (handoff M5-13b Next 2), 13c hardening deferrals (security h2, Codex r1 B2/B3), 14 deferrals (handoff M5-14: P3 known misses to M6, macro-guard heuristics and nesting message as hardening freeze), T's 4 rewording refusals, seed serves can't be recorded. Process: rebuild before every live run (log (8)); propose allowing clean-targets when the 30 GB floor blocks a gate. CI: Actions over cap, local gates only.
+Last updated: 2026-11-28 evening. M5's last slices merged (13c #262, 14 #263); live sweep 3: 0 wrong hits, hit rate 74.1% (log (10)). **M5 milestone end:** integration review done (triage section below). Blockers/majors -> **pre-M6 fix slices running in parallel: M5/15a (D74, arc-build/arc-host) and M5/15b (D75, arc-serve/arc-llm/arc-cli/scripts)**; PRs pending (watch-leads fails on pr:0, start it with the PR numbers). Each may need a manager re-record (fresh `cargo build --release --locked` at the exact head first). After both merge: M5 report docs/milestones/M5.md + Codex attention pass + Artifact, tell the user with the M6 entry items (variant check first, held-out near misses), agent-stats, clean-targets. Scorecard updated with sweeps 1-3 (dataset `sweeps`). Follow-ups still to record in PLAN: 10b1/08g/10b2/10c/M5/11 deferrals, M5/12 r3 Codex deferrals (#251 comment 7226941251), 13a deferrals (handoff M5-13a Next 2), 13b follow-ups (handoff M5-13b Next 2), 13c hardening deferrals (security h2, Codex r1 B2/B3), 14 deferrals (handoff M5-14), integration-review deferrals (triage below), T's 4 rewording refusals, seed serves can't be recorded. Process: rebuild before every live run; propose allowing clean-targets when the 30 GB floor blocks a gate. CI: Actions over cap, local gates only.
 
 ## RESTART POINT 2026-11-26 (after the orchestration round; next session starts fresh with /manager)
 The user's order (2026-11-26): orchestration work first, then restart the session, then M5.
@@ -266,6 +266,16 @@ paid has run. **Deferred by the user until after M4 and the design review** (abo
 dirs filled the disk on 2026-11-22). Prune merged worktrees at the M4 end; leave other sessions'
 worktrees alone. Another session also cleans old worktrees (2026-11-22).
 
+## M5 integration review triage (2026-11-28, main 03415ef)
+Sources: reviewer-spec (0 blockers, 3 majors, 4 minors), reviewer-security (0/0/2 minors), Codex milestone (`~/.cache/reasoning-cache/codex-review/M5-03415ef6368d-c7796d65ffb3e286.md`: 10 blockers, 5 majors, 1 minor, candidates).
+- **Fix slice M5/15a (D74, arc-build/arc-host/guests):** Codex B1 (default `FunctionBuildConfig::new` compiles model Rust on the host; only the CLI uses the container; manager confirmed the default), spec major 3 = PLAN row D68 d seed match too strict (`$2.50`, `1,000`, `three`), Codex B7 guest `i64` overflow (enable overflow checks so it traps to fallback), Codex B9 `at_most` f64 cross-multiplication.
+- **Fix slice M5/15b (D75, arc-serve/arc-llm/arc-cli/scripts):** Codex B4 = spec minor 4 = PLAN row 138 (session reads recording state and run cap from the lookup, not the client), Codex M2 (showcase/sweep attribute a recording to HEAD, not the binary; the stale-binary incident), Codex M5 (report parser splits a text answer at ` = `), Codex B10 (variant 07 `90 km/h` flagged mismatch).
+- **M6 entry items (not M5 fixes):** spec major 1, fast-accepted new-number hits rest on a root run only on seed values -> the build-time variant check is M6's first slice; spec major 2, T's near-miss safety is measured in-sample -> a held-out near-miss set written independently of T's prompt, plus N2, before M6 reports any hit-safety number.
+- **Already tracked:** Codex B3 (HF token in manifest, PLAN row), B6 (f64 noise, row added in #266), B7's class (row), B8 = N2 (row).
+- **Deferred, After MVP (hardening freeze):** Codex B2 (`arc solve` writes a credential echoed by S), B5 (per-step cap race when caps change mid-sweep), M3 (showcase --check reads control files before bounds), M4 (nested-ledger RecursionError leaves the lock), security m1/m2 (bidi, U+2028 and autolinks in sweep/showcase reports).
+- **Deferred to M6 harness design:** Codex M1 (public `Checked::answer` lets a library caller forge a `ServedAnswer`), spec minor 5 (refused primitive ends the serve as an error, not S), minor 6 (load threshold not in the manifest; `min_margin` always 0).
+- **To do (spec minor 7, Codex minor):** record the handoff follow-ups in PLAN (the list in Last updated) and fix ARCHITECTURE.md:28 ("serve() itself in 08e").
+
 ## CI status
 **Actions is down** (minutes used up / billing refused, 2026-11-21; about 1,080 billable min counted
 this month by `scripts/ci-usage`). The user decided: run gates locally on the exact PR head and merge
@@ -318,9 +328,10 @@ gets close, lower the `cold-build` group to max 1 (`.config/nextest.toml`) befor
   findings are candidates; the M1–M3 run had 0 refuted but inflated severities (53 findings,
   3 majors after triage), hence the calibrated prompt (v3).
 - **Active lead assignments** for `scripts/watch-leads` (label=pr:<n>|branch:<b>@<start epoch>):
+  m5-15a=pr:0@1795880542
+  m5-15b=pr:0@1795880542
   add one line per lead when spawning it, remove it at merge. Keep them in this
   paragraph (no blank line before them): `scripts/manager-status` reads them from here.
-  m5-14=pr:263@1795853415
 
 ## Owner's ideas
 Parked ideas for later live in `docs/ideas.md` (not in `PLAN.md`). Add new ones there when the user
