@@ -183,6 +183,12 @@ Without --replay the serve is paid: it needs ARC_LIVE=1, ANTHROPIC_API_KEY and A
 sent. The store must not be, contain or lie inside the serve log's directory
 (<state dir>/reasoning-cache/serve-log).
 
+Output (stdout): `outcome hit` or `outcome fallback reason=<code>`, then one labelled line per
+item, every model string escaped. On a not-equivalent or equivalence-uncertain fallback, one
+`difference <text>` line per difference the target model listed (at most 8, then `differences
+omitted <n>`) follows the outcome line; they are never on stderr or in the serve log's record
+without --log-raw-question.
+
 Exit status: 0 when an answer was served (from the cache or the source model), 1 for a setup,
 load or source-model error, 2 on a usage error, 130 after Ctrl-C or SIGTERM.
 ";
@@ -2183,6 +2189,21 @@ mod tests {
         }
         assert!(USAGE.contains("arc serve --question FILE --store DIR --calibration FILE"));
         assert!(BUILD_HELP.contains("--source-model ID"));
+    }
+
+    /// M5/13c C1: the help names the `difference` lines, where they are printed, and stays true
+    /// about the trace and the serve log.
+    #[test]
+    fn serve_help_names_the_difference_lines() {
+        for needle in [
+            "On a not-equivalent or equivalence-uncertain fallback, one\n`difference <text>` line",
+            "(at most 8, then `differences\nomitted <n>`)",
+            "never on stderr or in the serve log's record\nwithout --log-raw-question",
+            "T's equivalence differences",
+            "answer or replies (those are on stdout)",
+        ] {
+            assert!(SERVE_HELP.contains(needle), "{needle}");
+        }
     }
 
     /// M5/08g G1, E6: `--max-serve-cost USD` is a plain decimal number that

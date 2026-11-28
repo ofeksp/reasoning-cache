@@ -207,6 +207,20 @@ fn g4_replayed_serves_hit_and_fall_back_as_scripted() {
             case.name
         );
         assert_eq!(field(stdout, "answer"), Some(answer), "{stdout}");
+        // M5/13c C1: T's differences follow the outcome line, on `not-equivalent` only here.
+        let differences: Vec<&str> = lines
+            .iter()
+            .filter_map(|l| l.strip_prefix("difference "))
+            .collect();
+        if reason == "not-equivalent" {
+            assert_eq!(
+                lines[1],
+                "difference asks for the afternoon amount, not the total"
+            );
+            assert_eq!(differences.len(), 1, "{stdout}");
+        } else {
+            assert!(differences.is_empty(), "{}: {stdout}", case.name);
+        }
         let texts: Vec<&str> = lines
             .iter()
             .filter_map(|l| l.strip_prefix("text "))
@@ -336,6 +350,32 @@ fn trace_equivalence_token_for_the_showcase_path() {
             case.name
         );
     }
+}
+
+/// M5/13c C1: on the changed-unknown near miss (`not-equivalent`) T's difference is on stdout
+/// and nowhere on stderr at `--trace info`, nor in the serve record without
+/// `--log-raw-question`.
+#[test]
+fn differences_on_stdout_never_in_the_trace_or_the_record() {
+    const DIFFERENCE: &str = "asks for the afternoon amount, not the total";
+    let sandbox = Sandbox::new();
+    let store = sandbox.build_store();
+    let out = sandbox.serve(&store, CHANGED_UNKNOWN.name, &["--trace", "info"]);
+    let stdout = assert_served(&out, CHANGED_UNKNOWN.name);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(
+        lines[0], "outcome fallback reason=not-equivalent",
+        "{stdout}"
+    );
+    assert_eq!(lines[1], format!("difference {DIFFERENCE}"), "{stdout}");
+    let stderr = text(&out.stderr);
+    assert!(
+        stderr.contains(":equivalence{verdict=different"),
+        "the trace ran: {stderr}"
+    );
+    assert!(!stderr.contains(DIFFERENCE), "{stderr}");
+    let log = std::fs::read_to_string(sandbox.log_dir().join("serve.jsonl")).unwrap();
+    assert!(!log.contains(DIFFERENCE), "{log}");
 }
 
 /// G5 (F2): the record's raw part (here the question) is written only with

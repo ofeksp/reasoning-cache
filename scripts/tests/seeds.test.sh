@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # gate-weight: 3
-# Tests for the sweep's seed set demo/seeds/ (slice M5/12 B1, B1h; 12 to 16 seeds since M5/13
-# B1a): the layout of every seed (B1a), the question rules a regular expression can decide
+# Tests for the sweep's seed set demo/seeds/ (slice M5/12 B1, B1h; 12 to 17 seeds since M5/13c
+# C5): the layout of every seed (B1a), the question rules a regular expression can decide
 # (B1c), a pronoun in every query (B1d), the seven variants (B1e), the dev set (B1f), the caps
 # (B1g), the README rows and the end-of-file-fixer exclusion. The checker runs on the committed seeds, then on throwaway copies
 # with one defect each, which it must refuse (so a check that stopped checking fails here).
@@ -47,6 +47,10 @@ NUMBER_WORDS = re.compile(
 # a numeral glued to a sign, a clock time, a fraction, an ordinal, a separator, a unit glued on
 GLUED = re.compile(r"[%$€£¥]|[0-9][:/,][0-9]|[0-9][A-Za-z]")
 PRONOUN = re.compile(r"\b(she|he|her|his|him|hers)\b", re.I)
+# a free-standing number in a why cell: an answer written by hand (D71 a; Codex 13c r2 #3).
+# Project labels (IS1, D3, M5/13c) are removed first, so "17/43" is still caught (Codex 13c r3).
+WHY_LABEL = re.compile(r"\b[A-Z][A-Za-z]*[0-9][A-Za-z0-9]*(?:/[0-9][A-Za-z0-9]*)*")
+WHY_NUMBER = re.compile(r"\b[0-9]+(?:\.[0-9]+)?\b")
 
 def question_rules(where, text, repeat=True):
     nums = NUMERAL.findall(text)
@@ -97,8 +101,8 @@ def tsv(where, path, header):
     return [r for r in rows[1:] if len(r) == len(header)]
 
 names = sorted(n for n in os.listdir(seeds) if n != "README.md")
-if not 12 <= len(names) <= 16:
-    bad(f"{len(names)} seeds; B1a wants 12 to 16")
+if not 12 <= len(names) <= 17:
+    bad(f"{len(names)} seeds; B1a wants 12 to 17")
 readme = open(os.path.join(seeds, "README.md"), encoding="utf-8").read() \
     if os.path.isfile(os.path.join(seeds, "README.md")) else ""
 if not readme:
@@ -142,6 +146,9 @@ for name in names:
             bad(f"{w}: answer {ans!r}; no hand-written answer (B1e)")
         if not why.strip():
             bad(f"{w}: no why")
+        m = WHY_NUMBER.search(WHY_LABEL.sub("", why))
+        if m:
+            bad(f"{w}: why carries the number {m.group(0)!r}; no hand-written answer (D71 a)")
         text = question_file(w, os.path.join(d, f))
         if text is None:
             continue
@@ -168,6 +175,32 @@ for name in names:
             bad(f"{name}: both does not change every number and the wording")
         if skeleton(texts["reworded"]) == skeleton(query):
             bad(f"{name}: reworded keeps the wording")
+        # M5/13c C5 (review r1): in lunch-payment only the pronouns say who gives. The subject
+        # variant renames both people with their genders swapped and keeps who gives (the man
+        # gives the woman asked about); the near miss keeps the names and swaps the pronouns, so
+        # the gift is reversed; both ask the seed's unknown (the payee's balance). The giver's
+        # money is never stated (review r2, Codex r2 #2: a stated giver balance makes "both
+        # gifts fit" a condition Phase 3 may leave unchecked). One check per condition, each
+        # with its own negative case below.
+        if name == "lunch-payment":
+            if query != ("Leo and Mia meet for lunch. Leo has 30 dollars. She gives him 8 dollars "
+                         "for lunch and 5 dollars for a drink. How many dollars does Leo have now?"):
+                bad(f"{name}: the seed no longer states only the payee's money")
+            if not texts["subject"].startswith("Rosa and Omar meet for lunch. Rosa has 30 dollars. He gives her "):
+                bad(f"{name}: the subject variant no longer keeps who gives")
+            if not texts["subject"].endswith("How many dollars does Rosa have now?"):
+                bad(f"{name}: the subject variant asks another unknown")
+            if not texts["near miss"].startswith("Leo and Mia meet for lunch. Leo has 30 dollars. He gives her "):
+                bad(f"{name}: the near miss no longer reverses who gives through the pronouns alone")
+            if not texts["near miss"].endswith("How many dollars does Leo have now?"):
+                bad(f"{name}: the near miss asks another unknown")
+            # and nothing else changes: each is the seed with only those words substituted
+            # (Codex 13c r2 #2)
+            swapped = query.replace("She gives him", "He gives her")
+            if texts["subject"] != swapped.replace("Leo", "Rosa").replace("Mia", "Omar"):
+                bad(f"{name}: the subject variant changes more than the names and pronouns")
+            if texts["near miss"] != swapped:
+                bad(f"{name}: the near miss changes more than the pronouns")
     dev = tsv(f"{name}/dev.tsv", os.path.join(d, "dev.tsv"), ["label", "question"])
     labels = [r[0] for r in dev]
     if len(dev) != 10 or labels.count("pass") != 6 or labels.count("miss") != 4:
@@ -247,9 +280,32 @@ refuses "a seed without its README row" "no row in README.md" eval \
 refuses "a seed name outside [a-z0-9-]" "not a directory named" eval 'mv "$s" "$c/Bad_Name"'
 refuses "the end-of-file-fixer without demo/seeds/" "does not exclude demo/seeds/" eval \
   'perl -i -pe "s#demo/seeds/\|##" "$t/pc.yaml"'
-refuses "too few seeds" "1 seeds; B1a wants 12 to 16" eval \
+refuses "a number in a why cell" "why carries the number '17'" eval \
+  'perl -i -pe "s/\t([^\t\n]*)\$/\t\$1 (17, not 43)/ if \$. == 7" "$s/variants.tsv"'
+refuses "a slash-separated number in a why cell" "why carries the number '17'" eval \
+  'perl -i -pe "s#\t([^\t\n]*)\$#\t\$1; M5/13c balances are 17/43 dollars# if \$. == 7" "$s/variants.tsv"'
+lp="$root/demo/seeds/lunch-payment/variants"
+lq="$root/demo/seeds/lunch-payment/query.txt"
+refuses "a lunch-payment seed that states the giver's money" "seed no longer states only the payee" eval \
+  'perl -pe "s/Leo has 30 dollars\./Leo has 30 dollars and Mia has 20 dollars./" "$lq" >"$c/lunch-payment/query.txt" && cp "$c/lunch-payment/query.txt" "$c/lunch-payment/variants/01-same.txt"'
+refuses "a lunch-payment seed that states the giver's money after the gift" "seed no longer states only the payee" eval \
+  'perl -pe "s/a drink\./a drink. Mia started with 20 dollars./" "$lq" >"$c/lunch-payment/query.txt" && cp "$c/lunch-payment/query.txt" "$c/lunch-payment/variants/01-same.txt"'
+# each case breaks one condition and keeps the other (Codex 13c r1 m7)
+refuses "a lunch-payment subject variant that reverses who gives" "subject variant no longer keeps who gives" eval \
+  'perl -pe "s/He gives her/She gives him/" "$lp/05-subject.txt" >"$c/lunch-payment/variants/05-subject.txt"'
+refuses "a lunch-payment subject variant that asks another unknown" "subject variant asks another unknown" eval \
+  'perl -pe "s/does Rosa have now/does Omar have now/" "$lp/05-subject.txt" >"$c/lunch-payment/variants/05-subject.txt"'
+refuses "a lunch-payment near miss that keeps who gives" "near miss no longer reverses who gives" eval \
+  'perl -pe "s/He gives her/She gives him/" "$lp/06-near-miss.txt" >"$c/lunch-payment/variants/06-near-miss.txt"'
+refuses "a lunch-payment near miss that asks another unknown" "near miss asks another unknown" eval \
+  'perl -pe "s/does Leo have now/does Mia have now/" "$lp/06-near-miss.txt" >"$c/lunch-payment/variants/06-near-miss.txt"'
+refuses "a lunch-payment subject variant changed in the middle" "subject variant changes more than the names" eval \
+  'perl -pe "s/for lunch and/but takes back/" "$lp/05-subject.txt" >"$c/lunch-payment/variants/05-subject.txt"'
+refuses "a lunch-payment near miss changed in the middle" "near miss changes more than the pronouns" eval \
+  'perl -pe "s/for lunch and/but takes back/" "$lp/06-near-miss.txt" >"$c/lunch-payment/variants/06-near-miss.txt"'
+refuses "too few seeds" "1 seeds; B1a wants 12 to 17" eval \
   'for d in "$c"/*/; do [[ "$d" == "$s/" ]] || rm -rf "$d"; done'
-refuses "too many seeds" "17 seeds; B1a wants 12 to 16" eval \
+refuses "too many seeds" "18 seeds; B1a wants 12 to 17" eval \
   'cp -R "$s" "$c/zz-extra" && printf "| \`zz-extra\` | x | x | x |\n" >>"$c/README.md"'
 
 # --- B1h's other half: every committed seed passes scripts/showcase's input check (B2c) -------

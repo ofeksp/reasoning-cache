@@ -25,7 +25,11 @@ asked) and `unrelated` (another domain). One seed differs (M5/13 B1a): `book-pay
 miss keeps the same unknown and moves an action between people (Ben pays Ana instead of Ana
 paying Ben), the negative case for T's name rule and its role guard (D72 b), and its subject
 variant renames both people with their pronouns, word for word in place (the rule's positive
-case with two names). `dev.tsv` has 6 `pass` rows (the seed's question type
+case with two names). `lunch-payment` (M5/13c C5) is the adversarial seed for T's pronoun rules
+(D72 c): only its pronouns say who gives ("Leo and Mia meet for lunch. Leo has 30 dollars. She gives
+him ...", the giver's money not stated, review r2); its subject variant renames both people, swapping their genders, with the pronouns
+changed in place so the same person gives (expected hit), and its near miss keeps the names and
+swaps the pronouns ("He gives her"), reversing the gift (expected `not-equivalent`). `dev.tsv` has 6 `pass` rows (the seed's question type
 with other numbers and wording) and 4 `miss` rows (other domains), none equal to a variant.
 
 | seed | shape | 3 or more functions expected (named intermediate quantities) | subject variant changes |
@@ -46,3 +50,4 @@ with other numbers and wording) and 4 `miss` rows (other domains), none equal to
 | `nurse-shifts` | rates or work (pay for two kinds of shifts) | yes: weekday hours, weekday pay, weekend pay, total pay | she to he |
 | `coffee-blend` | percentages (the share of a mixture) | not claimed | her to his |
 | `book-payment` | multi-step arithmetic between two people (who pays whom); its near miss moves an action between people (M5/13 B1a) | not claimed | Ben, him and Ana to Rosa, her and Omar |
+| `lunch-payment` | multi-step arithmetic between two people (who gives whom, said only by pronouns); its near miss swaps the pronouns, reversing the gift (M5/13c C5) | not claimed | Leo, Mia, She and him to Rosa, Omar, He and her |
