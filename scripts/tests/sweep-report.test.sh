@@ -120,6 +120,29 @@ check("B5f summary.json keeps the string as a JSON string (control replaced, cut
 check("B5 summary.md names the rates with their denominators", "8 / 9" in md and "1 / 10" in md)
 '
 
+# --- M5/13c C2: T's differences on equivalence fallbacks ------------------------------------------
+if rep report --out "$t/re" "$t/fx/e" >"$t/re.out" 2>&1; then ok "report writes the summary of sweep e"; else
+  fail "report on sweep e:"; sed 's/^/     /' "$t/re.out"; fi
+asserts "$t/re" '
+check("C2 summary.json: an equivalence-uncertain fallback carries T differences as a list, cleaned", v("iota","02")["differences"] == ["uses `x` | y", "see ~/notes �[2J*bold*"])
+check("C2 summary.json: 8 printed differences and the omitted count", v("iota","03")["differences"] == [f"d{i} " + "w" * 100 for i in range(8)] and v("iota","03")["differences_omitted"] == 3)
+check("C2 summary.json: an equivalence fallback that printed none is an empty list", v("iota","04")["differences"] == [] and v("iota","04")["differences_omitted"] == 0)
+check("C2 summary.json: hits and other reasons carry none (null)", all(v("iota", i)["differences"] is None for i in ("01", "05", "06", "07")))
+rows = {l.split(" | ")[0][2:]: l for l in md.split("\n") if l.startswith("| 0")}
+check("C2 a new last column in the seed table", "| verdict | serve cost | solve cost | T\x27s differences |" in md)
+check("C2 the cell joins with / and escapes Markdown (backtick, pipe, star) and the HOME path", rows["02"].endswith("| uses \\`x\\` \\| y / see ~/notes �\\[2J\\*bold\\* |"))
+cell3 = rows["03"].rsplit(" | ", 1)[1]
+check("C2 the cell is cut at 512 characters with a visible mark", cell3.endswith(" \\[cut\\] |") and len(cell3) == len("x" * 512 + " \\[cut\\] |") and "d4 " in cell3)
+check("C2 none printed on an equivalence fallback without difference lines", rows["04"].endswith("| none printed |"))
+check("C2 - on hits and other fallback reasons", all(rows[i].endswith(" | - |") for i in ("01", "05", "06", "07")))
+check("C2 no difference of another reason leaks into the summary", "not shown" not in md and "not shown" not in json.dumps(s))
+check("C2 no raw control character in summary.md", "\x1b" not in md)
+'
+# an old stdout (no difference lines) still reports: sweep a's not-equivalent rows read "none printed"
+asserts "$t/r1" '
+check("C2 a stdout from before 13c reads as none printed", v("alpha","05")["differences"] == [] and "| none printed |" in md)
+'
+
 # --- fix r2 rows 12-14: a missing trace, a deeply nested calibration.json, a bad variant id -------
 cp -Rp "$t/fx/a" "$t/fx/m"
 rm "$t/fx/m/alpha/run/steps/07-serve-03/stderr"
@@ -277,7 +300,7 @@ case "$out" in *'e0 $9.50'*) ok "B6a E = 0: \$9.50" ;; *) fail "B6a E = 0: $out"
 case "$out" in *'up $8.01'*) ok "B6a rounded up to the cent (\$8.000001 -> \$8.01)" ;; *) fail "B6a round up: $out" ;; esac
 case "$out" in *'total $26.51 (3 seeds)'*) ok "B6a the total" ;; *) fail "B6a total: $out" ;; esac
 out="$(cd "$root" && rep cost 2>&1)" || true
-case "$out" in *'total $144.00 (16 seeds)'*) ok "B6b the committed seeds: \$144.00 for 16 seeds" ;; *) fail "B6b committed seeds: $out" ;; esac
+case "$out" in *'total $153.00 (17 seeds)'*) ok "B6b the committed seeds: \$153.00 for 17 seeds" ;; *) fail "B6b committed seeds: $out" ;; esac
 mk_seed "$t/s/bad" "${std/SERVE_COUNT=7/SERVE_COUNT=13}" 1
 rc=0 && out="$(rep cost "$t/s/bad" 2>&1)" || rc=$?
 if ((rc == 2)); then ok "B6a a bad caps.env is refused (exit 2)"; else fail "B6a bad caps.env: exit $rc, $out"; fi
