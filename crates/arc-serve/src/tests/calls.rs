@@ -519,19 +519,28 @@ async fn the_equivalence_request_carries_the_pronoun_rules() {
          not match the gender of a name put in a slot.",
         "Only grammatical gender may mismatch this way: the fixed words still state who does \
          what, and that is compared as before.",
-        // C3 point 2: when a differing pronoun or gendered word is no difference.
+        // C3: a gendered word is only a word for the same person (review r1, security h1).
+        "In these rules a gendered word means only a word that refers to the same person and \
+         marks that person's gender (he/she, him/her, his/her, himself/herself, Mr/Ms), never a \
+         noun that names another person or a group (son/daughter, husband/wife, boys/girls).",
+        // C3 point 2: when a differing pronoun or gendered word is no difference; the same
+        // person is judged by referent, never by place alone (review r1, security m1), and the
+        // word must not enter the computation (review r1, Codex B4).
         "A pronoun or gendered word that differs between the question and the rendering is not \
          a difference only when all of these hold: it stands in the same place in both; it \
          replaces a pronoun or gendered word, not a name or a value; it refers to the same \
-         person in both (the person named in the same place, or the same unnamed person \
-         described the same way), judged from the question's own wording; and every quantity \
-         and action stays with the same person or role.",
+         person in both, judged by who it refers to and never by its place alone (in the \
+         question from the question's own wording, in the rendering the person of the slot or \
+         role that the template's word refers to); every quantity and action stays with the \
+         same person or role; and the word itself does not enter the computation (its length \
+         or spelling).",
         "A pronoun in one where the other has a name or a value, or the reverse, is compared by \
          check (2) as before.",
-        // C3 point 3: who a pronoun refers to is part of the question.
-        "Who a pronoun refers to is part of the question: when a pronoun in the question refers \
-         to a different person than the corresponding word in the rendering, or could refer to \
-         more than one person, that is a difference.",
+        // C3 point 3: who a pronoun refers to is part of the question, for a pronoun in either
+        // text (review r1, security M1).
+        "Who a pronoun refers to is part of the question: when a pronoun in the question or the \
+         rendering refers to a different person than the corresponding word in the other, or \
+         could refer to more than one person, that is a difference.",
         // C3 point 4: the person-answer rule widened to pronouns (the 13b needle precedes it).
         "any change of a name is a difference; in those cases, and whenever the answer may be \
          a sentence or text that names or refers to a person, any change of a name, a \
@@ -539,6 +548,11 @@ async fn the_equivalence_request_carries_the_pronoun_rules() {
     ] {
         assert!(system.contains(needle), "{needle} not in: {system}");
     }
+    // r1's positional reading of "the same person" is gone (review r1, security m1).
+    assert!(
+        !system.contains("the person named in the same place"),
+        "{system}"
+    );
     // The pronoun rules come before the person-answer rule, which overrides them, and the
     // reply instruction stays last.
     let pronoun = system

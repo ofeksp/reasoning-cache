@@ -320,9 +320,12 @@ fn printed_differences_are_capped() {
     let within = "é".repeat(128);
     // 255 raw bytes of a 3-byte bidi mark, each escaped to `\u{202e}` (8 bytes): 680 bytes.
     let within_escaped = "\u{202e}".repeat(85);
-    // 256 raw bytes, each an escape (`\u{1b}`, 6 bytes): 1536 escaped bytes, not cut.
-    let worst = "\u{1b}".repeat(256);
-    let over = "z".repeat(MAX_DIFFERENCE_LINE_BYTES + 1);
+    // The host's raw cap (256) of bytes that each escape (`\u{1b}`, 6 bytes): 1536 escaped
+    // bytes, not cut.
+    let worst = "\u{1b}".repeat(arc_serve::MAX_DIFFERENCE_BYTES);
+    // 1537 ASCII bytes: exactly 1536 printed before the cut marker (review r1, Codex B5; the
+    // bound is written out, not derived from the constant under test).
+    let over = "z".repeat(1537);
     // 300 such bytes (a reply over the raw cap is `equivalence-uncertain` and still printed):
     // cut between escapes.
     let all_escaped = "\u{1b}".repeat(300);
@@ -343,6 +346,11 @@ fn printed_differences_are_capped() {
         shown[2],
         format!("difference {}", "\\u{1b}".repeat(256)),
         "256 raw bytes that all escape: not cut"
+    );
+    assert_eq!(
+        shown[3],
+        format!("difference {}{CUT_MARKER}", "z".repeat(1536)),
+        "1537 ASCII bytes: cut after exactly 1536"
     );
     for long in &shown[3..] {
         let body = long

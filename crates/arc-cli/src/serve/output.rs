@@ -27,13 +27,15 @@ pub(crate) const MAX_LINE_BYTES: usize = 1024;
 /// Most `narration` lines, and most `text` lines of S's reply (G2).
 pub(crate) const MAX_LINES: usize = 64;
 
-/// Most `difference` lines (M5/13c C1; T may list at most 8, E4); a line then counts the rest.
-pub(crate) const MAX_DIFFERENCES: usize = 8;
+/// Most `difference` lines (M5/13c C1): the host's E4 cap on T's list; a line then counts the
+/// rest.
+pub(crate) const MAX_DIFFERENCES: usize = arc_serve::MAX_DIFFERENCES;
 
-/// Most escaped bytes of one `difference` line (M5/13c C1, Codex r1 M2): T's 256-raw-byte cap
-/// (E4) times the longest escape per raw byte (a C0 control or DEL, one byte, escapes to the
-/// six bytes `\u{1b}`), so a difference within the host's cap is never cut.
-pub(crate) const MAX_DIFFERENCE_LINE_BYTES: usize = 256 * 6;
+/// Most escaped bytes of one `difference` line (M5/13c C1, Codex r1 M2): the host's E4
+/// raw-byte cap per difference (256) times the longest escape per raw byte (a C0 control or
+/// DEL, one byte, escapes to the six bytes `\u{1b}`), so a difference within the host's cap is
+/// never cut (review r1: derived from arc-serve's cap, not copied).
+pub(crate) const MAX_DIFFERENCE_LINE_BYTES: usize = arc_serve::MAX_DIFFERENCE_BYTES * 6;
 
 /// Most escaped bytes of the narration lines together, and of S's `text` lines together.
 pub(crate) const MAX_BLOCK_BYTES: usize = 16 * 1024;
