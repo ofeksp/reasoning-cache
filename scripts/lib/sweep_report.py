@@ -31,7 +31,8 @@ from decimal import ROUND_CEILING, ROUND_HALF_EVEN, ROUND_HALF_UP, Decimal, Inva
 
 sys.dont_write_bytecode = True  # no __pycache__ next to the scripts
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from showcase_report import NUM_RE, Record, Refused, answer_of, open_owned, path_of, same_answer, write_new  # noqa: E402
+from showcase_report import (NUM_RE, Record, Refused, Unread, answer_of, bare, open_owned, path_of,  # noqa: E402
+                             same_answer, write_new)
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 SEED_NAME_RE = re.compile(r"[a-z0-9-]{1,64}")
@@ -582,23 +583,6 @@ class Seed:
         return v
 
 
-CURRENCY = "$€£¥"
-
-
-def bare(answer):
-    """M5/13 A5: `answer` without at most one trailing `%` and at most one leading currency
-    symbol (also after a leading `-`), then trimmed: `54%` is `54`, `-$5` is `-5`. Unit words are
-    kept (`54 kg` stays as it is). Report-only: the showcase's golden check
-    (`showcase_report.same_answer`) does not use it."""
-    if answer.endswith("%"):
-        answer = answer[:-1]
-    sign = "-" if answer.startswith("-") else ""
-    rest = answer[len(sign):]
-    if rest[:1] and rest[0] in CURRENCY:
-        answer = sign + rest[1:]
-    return answer.strip()
-
-
 def finite(text):
     """`text` is a finite number in any spelling `Decimal` reads (`1e-8`, `12.50`); not `nan`."""
     try:
@@ -621,6 +605,8 @@ def verdict(answer, s_answer):
     finite numbers in any spelling (`1e-8` against `1e-8%`) are correct; otherwise both sides
     are compared through `bare` only when both bare forms are plain decimals, else as given (the
     bare symbols `$` against `€`, or `$a` against `€a`, are unparsed)."""
+    if isinstance(answer, Unread):  # M5/15b C2: a cut or unparsed hit line is never correct
+        return "unparsed"
     if s_answer is None:
         return "unknown"
     if answer is not None and bare(answer) == bare(s_answer) and finite(bare(answer)):

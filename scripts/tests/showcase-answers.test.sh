@@ -1,0 +1,174 @@
+#!/usr/bin/env bash
+# gate-weight: 3
+# Tests for scripts/lib/showcase_report.py's answer readers (slice M5/15b, D75 c and d): a hit's
+# value recovered exactly from `arc serve`'s `answer <output> = <json>` line (C1, C2, Bounds), the
+# fallback rule (D1), and the committed recording's verdicts (D1: variant 07's `90 km/h` matches
+# `90`). Standard library only; nothing is run but the script's own functions.
+# Run: scripts/tests/showcase-answers.test.sh
+set -euo pipefail
+. "$(dirname "$0")/../lib/env-reset.sh" && gate_env_reset || exit 1
+here="$(cd "$(dirname "$0")" && pwd)"
+root="$(cd "$here/../.." && pwd -P)"
+t="$(cd "$(mktemp -d)" && pwd -P)"
+trap 'chmod -R u+rwx "$t" 2>/dev/null; rm -rf "$t"' EXIT
+fails=0
+fail() { echo "FAIL $*"; fails=$((fails + 1)); }
+ok() { echo "ok   $*"; }
+check() { local what="$1"; shift; if "$@"; then ok "$what"; else fail "$what"; fi; }
+
+# --- C1, C2: the hit parser, one case per line of the table ------------------------------------
+cases() {
+  python3 -I -B - "$root/scripts/lib" <<'EOF'
+import json, sys, time
+sys.path.insert(0, sys.argv[1])
+import showcase_report as s
+CUT = s.CUT_MARKER
+
+def esc(text):
+    """arc serve's escaping (escape.rs push_escaped, without the cut): `\\` doubled, control
+    characters (C0, DEL, C1) and U+200B/U+2028/U+2029 (format characters) as \\u{..}."""
+    out = []
+    for c in text:
+        if c == "\\":
+            out.append("\\\\")
+        elif ord(c) < 32 or 127 <= ord(c) < 160 or c in "\u200b\u2028\u2029":
+            out.append("\\u{%x}" % ord(c))
+        else:
+            out.append(c)
+    return "".join(out)
+
+def line(output, value):
+    """`arc serve`'s hit stdout for `output` and the JSON value `value` (serde_json's compact
+    form, non-ASCII kept)."""
+    return "outcome hit\nanswer " + esc(output + " = " + json.dumps(value, ensure_ascii=False, separators=(",", ":"))) + "\ncoverage witnessed\n"
+
+bad = []
+def want(name, stdout, expected):
+    got = s.answer_of(stdout)
+    if got != ("hit", expected) or isinstance(got[1], s.Unread):
+        bad.append(f"{name}: got {got!r}, want {expected!r}")
+
+def unread(name, stdout, why):
+    o, a = s.answer_of(stdout)
+    if o != "hit" or not isinstance(a, s.Unread) or a.why != why:
+        bad.append(f"{name}: got {(o, a)!r}, want Unread({why})")
+
+want("number", line("total profit in dollars over the whole period", 437.5), "437.5")
+want("integer", line("x", 680), "680")
+want("' = ' in the description", line("a = b over c", 4), "4")
+want("' = ' in a text value", line("result", "x = 4"), "x = 4")
+want("' = ' in both", line("p = q", "x = 4 = y"), "x = 4 = y")
+want("an escaped quote in the text", line("r", 'say "hi" = no'), 'say "hi" = no')
+want("a backslash in the text", line("r", "a\\b = c\\"), "a\\b = c\\")
+want("a backslash in the description", line("d\\ = e", 7), "7")
+want("a control character in the text", line("r", "tab\there\nnew = line"), "tab\there\nnew = line")
+want("a control character in the description", line("d\x01 = x", "v"), "v")
+want("a format character in the text", line("r", "zero\u200bwidth"), "zero\u200bwidth")
+want("non-ASCII text", line("r", "€5 = fünf"), "€5 = fünf")
+want("a list", line("items", [1, "a = b", 2.5]), '[1,"a = b",2.5]')
+want("a record", line("rec", {"k": "v = w", "n": 1}), '{"k":"v = w","n":1}')
+want("an empty text value", line("r", ""), "")
+want("text that looks like JSON", line("r", '"quoted" = 5'), '"quoted" = 5')
+# an earlier split fails: the description ends in a JSON-looking token, then ` = `
+want("an earlier split that is not one complete value", "outcome hit\nanswer n = 1 = 2\n", "2")
+want("the first split's remainder is JSON plus text: the second wins", 'outcome hit\nanswer a = "b" = "c"\n', "c")
+want("a description ending in a quote", line('say "x', "y = z"), "y = z")
+unread("a cut line", "outcome hit\nanswer x = \"" + "a" * 1030 + CUT + "\n", "cut")
+unread("a cut line whose prefix is complete JSON", "outcome hit\nanswer x = 4" + CUT + "\n", "cut")
+unread("trailing text after the value", "outcome hit\nanswer x = 4 apples\n", "unparsed")
+unread("no ' = ' at all", "outcome hit\nanswer 437.5\n", "unparsed")
+unread("an invalid escape", "outcome hit\nanswer x = \"a\\qb\"\n", "unparsed")
+unread("an escape of a surrogate", "outcome hit\nanswer x = \"\\u{d800}\"\n", "unparsed")
+unread("an unescaped lone backslash at the end", "outcome hit\nanswer x = 4\\\n", "unparsed")
+unread("NaN is not JSON arc serve prints", "outcome hit\nanswer x = NaN\n", "unparsed")
+unread("a line over MAX_LINE_BYTES (not arc serve's)", "outcome hit\nanswer x = \"" + "a" * 1100 + "\"\n", "unparsed")
+# a fallback's line is returned as printed (its rule is fallback_matches)
+if s.answer_of("outcome fallback reason=below-threshold\nanswer 90 km/h\n") != ("fallback reason=below-threshold", "90 km/h"):
+    bad.append("a fallback's answer is its line as printed")
+if s.answer_of("answer 437.5\n") != ("none", "437.5"):
+    bad.append("arc solve's answer line (no outcome) is returned as printed")
+
+# C2: an unread value never matches, even against its own text
+u = s.answer_of("outcome hit\nanswer x = 4" + CUT + "\n")[1]
+if not str(u).startswith("[cut] "):
+    bad.append(f"the cut answer is shown as cut: {u!r}")
+
+import sweep_report
+if sweep_report.verdict(u, "4") != "unparsed" or sweep_report.verdict(u, None) != "unparsed":
+    bad.append("the sweep's verdict on a cut hit is unparsed")
+# Bounds: a 1 MiB line of ` = ` finishes quickly
+for body in (" = " * ((1 << 20) // 3), "x" + " = 1" * ((1 << 20) // 4), '"' + " = " * 340,
+             ' = "' + "a = " * 250):
+    t0 = time.monotonic()
+    o, a = s.answer_of("outcome hit\nanswer " + body + "\n")
+    took = time.monotonic() - t0
+    if not isinstance(a, s.Unread) or took > 1.0:
+        bad.append(f"a hostile line of {len(body)} bytes: {type(a).__name__} in {took:.2f}s")
+
+for b in bad:
+    print(b)
+sys.exit(1 if bad else 0)
+EOF
+}
+check "C1/C2 hit lines: the value after the leftmost complete-JSON split, unescaped; cut and unparsed lines unread; bounded" cases
+
+# --- D1: the fallback rule ------------------------------------------------------------------------
+fallback() {
+  python3 -I -B - "$root/scripts/lib" <<'EOF'
+import sys
+sys.path.insert(0, sys.argv[1])
+import showcase_report as s
+CUT = s.CUT_MARKER
+bad = []
+for a in ("90 km/h", "90", "90.0 km/h", "$90", "90 km per hour", "90 dollars", "€90", "90%", "90.00", "90 km/h ",
+          "90 Km/H"):
+    if not s.fallback_matches(a, "90"):
+        bad.append(f"{a!r} should match 90")
+for a in ("900 km/h", "90.5 km/h", "-90", "95 km/h", "about 90 km/h", "90 km/h or 95 km/h", "90 km/h" + CUT,
+          "ninety", "", "none", "90 km per hour exactly", "90 / h", "90  km/h", "90km/h", "90 km/h.", "+90",
+          "1e2", "90 €", "$-90", "90\\\\ km"):
+    if s.fallback_matches(a, "90"):
+        bad.append(f"{a!r} should not match 90")
+if not s.fallback_matches("-12.5 dollars", "-12.50") or not s.fallback_matches("-$12.5", "-12.5"):
+    bad.append("a negative expectation by decimal compare")
+if s.fallback_matches("90 km/h", "km/h"):
+    bad.append("a non-number expectation is compared as before (byte for byte)")
+if not s.fallback_matches("blue", "blue") or s.fallback_matches("blue" + CUT, "blue" + CUT):
+    bad.append("a non-number expectation: equal lines match, a cut line never")
+# same_answer (the hit comparison) is unchanged: no unit, no currency
+if s.same_answer("90 km/h", "90") or s.same_answer("$90", "90") or not s.same_answer("680.0", "680"):
+    bad.append("same_answer changed")
+for b in bad:
+    print(b)
+sys.exit(1 if bad else 0)
+EOF
+}
+check "D1 fallback answers: a plain decimal with at most a unit of 1-3 words matches; anything else does not" fallback
+
+# --- D1 on the committed recording, through the script's own summary ------------------------------
+mkdir -p "$t/rec"
+cp -R "$root/crates/arc-cli/tests/fixtures/mvp/run" "$t/rec/run"
+mkdir "$t/rec/run/inputs"
+cp "$root/demo/showcase/variants.tsv" "$t/rec/run/inputs/"
+# The recording keeps no serve stderr (the trace): an `equivalence` span close line where
+# variants.tsv's path says equivalence, else an empty stderr (path_of's fast / -).
+eq='2026-11-27T00:00:00Z  INFO serve:equivalence{verdict=same ms=1}: arc_serve::flow: close time.busy=1.00ms'
+while IFS=$'\t' read -r id _ _ _ path _; do
+  [[ "$id" == id ]] && continue
+  for d in "$t/rec/run/steps/"*-serve-"$id"; do
+    if [[ "$path" == equivalence ]]; then printf '%s\n' "$eq" >"$d/stderr"; else : >"$d/stderr"; fi
+  done
+done <"$root/demo/showcase/variants.tsv"
+chmod -R go-w "$t/rec" && chmod 700 "$t/rec/run"
+python3 -I -B "$root/scripts/lib/showcase_report.py" summary "$t/rec/run" >"$t/summary" 2>&1 || true
+check "D1 the committed recording's summary: seven variants, no mismatch, 07 shows 90 km/h" bash -c '
+  [[ "$(grep -c "^variant " "$1")" == 7 ]] && ! grep -q mismatch "$1" &&
+  grep -qx "variant 07 unrelated: expected fallback reason=below-threshold, got fallback reason=below-threshold, answer 90 km/h" "$1"' _ "$t/summary"
+# C2 in the summary: a cut hit is shown as cut and is a mismatch, even when its prefix is the answer
+printf 'outcome hit\nanswer total profit = 437.5\xe2\x80\xa6[cut]\n' >"$t/rec/run/steps/05-serve-01/stdout"
+python3 -I -B "$root/scripts/lib/showcase_report.py" summary "$t/rec/run" >"$t/summary" 2>&1 || true
+check "C2 a cut hit line in the summary: shown as cut, a mismatch" \
+  grep -q '^variant 01 same: .*answer \[cut\] total profit = 437.5.*\[cut\] mismatch (answer line cut; expected answer 437.5)$' "$t/summary"
+
+if ((fails)); then echo "showcase-answers.test.sh: $fails failure(s)"; exit 1; fi
+echo "showcase-answers.test.sh: all passed"

@@ -21,6 +21,8 @@ def w(path, data):
 
 
 def hit(answer_json, best, cost="$0.000700"):
+    # arc serve escapes the answer line (escaped_cut, M5/15b C1): `\` doubled
+    answer_json = answer_json.replace("\\", "\\\\")
     b = f"scores best={best} (entry 0) runner-up=none margin=n/a\n" if best is not None else ""
     return (f"outcome hit\nentry the total\ntemplate t\n{b}values [1]\nanswer total = {answer_json}\n"
             f"coverage witnessed\ncost total={cost} target={cost}\n")
