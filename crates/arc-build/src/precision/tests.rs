@@ -203,6 +203,33 @@ fn surviving_mutants_are_killed() {
     clean("vec![@ n = 100.0 => x.floor()]; 0.0");
     // K8: a lone `:` after a joint punct still splits the piece.
     clean("vec![@ (x * 2.0).floor() =: x * 100.0 =>]; 0.0");
+    // Round 2's own survivors: a non-Euclidean call with an argument below 1 is no (b2); a
+    // name before brackets is no call; a cut named by path in raw tokens is seen.
+    clean("x.max(0.01) + f64::max(x, 0.01)");
+    clean("vec![@ x.max(0.01) + f64::max(x, 0.01) =>]; 0.0");
+    assert_eq!(
+        found("fn m(round: [f64; 1]) { vec![@ round [0] => floor [0] * 100.0]; }"),
+        []
+    );
+    assert_eq!(
+        rules("vec![@ x * 100.0 => f64::floor]; 0.0"),
+        [Rule::ScaledCut]
+    );
+    // A macro that does not parse inside the cut's operand; `concat!` of a char or a float;
+    // a call of something else with a literal 10 in raw tokens is no pow.
+    flagged("vec![@ x * 100.0 =>][0].floor()", Rule::ScaledCut);
+    flagged(
+        "format!(concat!('{', \":.2}\"), x).parse().unwrap_or(0.0)",
+        Rule::TextRound,
+    );
+    flagged(
+        "format!(concat!(\"{:\", 1.5, \"}\"), x).parse().unwrap_or(0.0)",
+        Rule::TextRound,
+    );
+    assert_eq!(
+        found("fn m(x: f64, n: f64) { vec![@ (x * f64::max(10.0, n)).floor() =>]; }"),
+        []
+    );
     // K6, raw: a power of ten before `*`.
     assert_eq!(
         rules("vec![@ (100.0 * x).floor() =>]; 0.0"),
@@ -610,6 +637,13 @@ fn the_work_budget_fails_closed() {
         find(&rounds, depth, 3),
         Found::Unchecked(Unchecked::OverBudget)
     );
+    // A macro's tokens are spent with their groups, however deep (11 tokens here, not 1).
+    let deep = "fn m(x: f64) { vec![((((((((((x))))))))))]; }";
+    assert_eq!(
+        find(deep, depth, 5),
+        Found::Unchecked(Unchecked::OverBudget)
+    );
+    assert_eq!(find(deep, depth, 100), Found::Sites(vec![]));
     // Cut chains spend it through the receivers walked (`scaled`).
     let chain = in_helper(&format!("x{}", ".floor()".repeat(20)));
     assert_eq!(
