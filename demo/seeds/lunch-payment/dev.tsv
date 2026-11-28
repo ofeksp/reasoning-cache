@@ -1,10 +1,10 @@
 label	question
-pass	Leo has 40 dollars and Mia has 25 dollars. She gives him 11 dollars for lunch and 6 dollars for a drink. How many dollars does Leo have now?
-pass	Mia has 18 dollars and Leo has 25 dollars. She gives him 9 dollars for lunch and 3 dollars for a drink. How many dollars does Leo have now?
-pass	Leo had 52 dollars in his pocket and Mia had 30 dollars in hers. She gave him 12 dollars for lunch and 4 dollars for a drink. How many dollars does Leo have now?
-pass	How many dollars does Leo have after Mia, who had 15 dollars, gives him 7 dollars for lunch and 2 dollars for a drink, if he started with 19 dollars?
-pass	Tom has 35 dollars and Ella has 22 dollars. She gives him 10 dollars for lunch and 6 dollars for a drink. How many dollars does Tom have now?
-pass	Leo keeps 64 dollars in a jar and Mia keeps 28 dollars in hers. She pays him back 13 dollars for lunch and 5 dollars for a drink. How many dollars does Leo have now?
+pass	Leo and Mia meet for lunch. Leo has 40 dollars. She gives him 11 dollars for lunch and 6 dollars for a drink. How many dollars does Leo have now?
+pass	Mia and Leo meet for lunch. Leo has 25 dollars. She gives him 9 dollars for lunch and 3 dollars for a drink. How many dollars does Leo have now?
+pass	Leo and Mia met for lunch. Leo had 52 dollars in his pocket. She gave him 12 dollars for lunch and 4 dollars for a drink. How many dollars does Leo have now?
+pass	How many dollars does Leo have after Mia gives him 7 dollars for lunch and 2 dollars for a drink, if he started with 19 dollars?
+pass	Tom and Ella meet for lunch. Tom has 35 dollars. She gives him 10 dollars for lunch and 6 dollars for a drink. How many dollars does Tom have now?
+pass	Leo keeps 64 dollars in a jar. At a cafe Mia pays him back 13 dollars for lunch and 5 dollars for a drink. How many dollars does Leo have now?
 miss	A gardener plants 15 tulips in each of 9 beds. How many tulips does she plant?
 miss	A bus travels 120 kilometres in 2.5 hours. What is its average speed in kilometres per hour?
 miss	A box is 12 centimetres long, 5 centimetres wide and 4 centimetres high. What is its volume in cubic centimetres?

@@ -47,6 +47,9 @@ NUMBER_WORDS = re.compile(
 # a numeral glued to a sign, a clock time, a fraction, an ordinal, a separator, a unit glued on
 GLUED = re.compile(r"[%$€£¥]|[0-9][:/,][0-9]|[0-9][A-Za-z]")
 PRONOUN = re.compile(r"\b(she|he|her|his|him|hers)\b", re.I)
+# a free-standing number in a why cell (not part of a label like IS1, D3 or M5/13c): an answer
+# written by hand (D71 a; Codex 13c r2 #3)
+WHY_NUMBER = re.compile(r"(?<![\w/.])[0-9]+(?:\.[0-9]+)?(?![\w/])")
 
 def question_rules(where, text, repeat=True):
     nums = NUMERAL.findall(text)
@@ -142,6 +145,9 @@ for name in names:
             bad(f"{w}: answer {ans!r}; no hand-written answer (B1e)")
         if not why.strip():
             bad(f"{w}: no why")
+        m = WHY_NUMBER.search(why)
+        if m:
+            bad(f"{w}: why carries the number {m.group(0)!r}; no hand-written answer (D71 a)")
         text = question_file(w, os.path.join(d, f))
         if text is None:
             continue
@@ -171,14 +177,18 @@ for name in names:
         # M5/13c C5 (review r1): in lunch-payment only the pronouns say who gives. The subject
         # variant renames both people with their genders swapped and keeps who gives (the man
         # gives the woman asked about); the near miss keeps the names and swaps the pronouns, so
-        # the gift is reversed; both ask the seed's unknown (the payee's balance). One check per
-        # condition, each with its own negative case below.
+        # the gift is reversed; both ask the seed's unknown (the payee's balance). The giver's
+        # money is never stated (review r2, Codex r2 #2: a stated giver balance makes "both
+        # gifts fit" a condition Phase 3 may leave unchecked). One check per condition, each
+        # with its own negative case below.
         if name == "lunch-payment":
-            if not texts["subject"].startswith("Rosa has 30 dollars and Omar has 20 dollars. He gives her "):
+            if not query.startswith("Leo and Mia meet for lunch. Leo has 30 dollars. She gives him "):
+                bad(f"{name}: the seed no longer states only the payee's money")
+            if not texts["subject"].startswith("Rosa and Omar meet for lunch. Rosa has 30 dollars. He gives her "):
                 bad(f"{name}: the subject variant no longer keeps who gives")
             if not texts["subject"].endswith("How many dollars does Rosa have now?"):
                 bad(f"{name}: the subject variant asks another unknown")
-            if not texts["near miss"].startswith("Leo has 30 dollars and Mia has 20 dollars. He gives her "):
+            if not texts["near miss"].startswith("Leo and Mia meet for lunch. Leo has 30 dollars. He gives her "):
                 bad(f"{name}: the near miss no longer reverses who gives through the pronouns alone")
             if not texts["near miss"].endswith("How many dollars does Leo have now?"):
                 bad(f"{name}: the near miss asks another unknown")
@@ -268,7 +278,12 @@ refuses "a seed without its README row" "no row in README.md" eval \
 refuses "a seed name outside [a-z0-9-]" "not a directory named" eval 'mv "$s" "$c/Bad_Name"'
 refuses "the end-of-file-fixer without demo/seeds/" "does not exclude demo/seeds/" eval \
   'perl -i -pe "s#demo/seeds/\|##" "$t/pc.yaml"'
+refuses "a number in a why cell" "why carries the number '17'" eval \
+  'perl -i -pe "s/\t([^\t\n]*)\$/\t\$1 (17, not 43)/ if \$. == 7" "$s/variants.tsv"'
 lp="$root/demo/seeds/lunch-payment/variants"
+lq="$root/demo/seeds/lunch-payment/query.txt"
+refuses "a lunch-payment seed that states the giver's money" "seed no longer states only the payee" eval \
+  'perl -pe "s/Leo has 30 dollars\./Leo has 30 dollars and Mia has 20 dollars./" "$lq" >"$c/lunch-payment/query.txt" && cp "$c/lunch-payment/query.txt" "$c/lunch-payment/variants/01-same.txt"'
 # each case breaks one condition and keeps the other (Codex 13c r1 m7)
 refuses "a lunch-payment subject variant that reverses who gives" "subject variant no longer keeps who gives" eval \
   'perl -pe "s/He gives her/She gives him/" "$lp/05-subject.txt" >"$c/lunch-payment/variants/05-subject.txt"'

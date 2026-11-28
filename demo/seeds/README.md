@@ -26,8 +26,8 @@ miss keeps the same unknown and moves an action between people (Ben pays Ana ins
 paying Ben), the negative case for T's name rule and its role guard (D72 b), and its subject
 variant renames both people with their pronouns, word for word in place (the rule's positive
 case with two names). `lunch-payment` (M5/13c C5) is the adversarial seed for T's pronoun rules
-(D72 c): only its pronouns say who gives ("Leo has 30 dollars and Mia has 20 dollars. She gives
-him ..."); its subject variant renames both people, swapping their genders, with the pronouns
+(D72 c): only its pronouns say who gives ("Leo and Mia meet for lunch. Leo has 30 dollars. She gives
+him ...", the giver's money not stated, review r2); its subject variant renames both people, swapping their genders, with the pronouns
 changed in place so the same person gives (expected hit), and its near miss keeps the names and
 swaps the pronouns ("He gives her"), reversing the gift (expected `not-equivalent`). `dev.tsv` has 6 `pass` rows (the seed's question type
 with other numbers and wording) and 4 `miss` rows (other domains), none equal to a variant.
