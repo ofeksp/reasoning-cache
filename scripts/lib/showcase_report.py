@@ -76,6 +76,20 @@ GOLDEN_REFUSED = {"backslash": "S's answer line holds a backslash (arc solve esc
                   "cut": "S's answer line ends with arc solve's cut marker (cut at 1024 bytes), so it is not S's bytes"}
 
 
+def json_value(text, decoder=None, object_pairs_hook=None):
+    """fix r3 (lead triage r2, the repeated class): the one JSON value `text` holds, for every
+    decode of untrusted text (a run directory, the ledger, cargo's output, an answer line). Raises
+    ValueError on anything that is not exactly one JSON value, a value nested too deeply for
+    Python's decoder (RecursionError) included, so a caller's ValueError path is its only refusal.
+    With `decoder` (a JSONDecoder), a prefix decode: (value, end) from `decoder.raw_decode`."""
+    try:
+        if decoder is not None:
+            return decoder.raw_decode(text)
+        return json.loads(text, object_pairs_hook=object_pairs_hook)
+    except RecursionError:
+        raise ValueError("JSON nested too deeply") from None
+
+
 class Refused(Exception):
     pass
 
@@ -105,7 +119,7 @@ class Record:
         if len(raw) > RUN_JSON_CAP:
             raise Refused("run.json is larger than 64 KiB")
         try:
-            run = json.loads(raw.decode("utf-8"))
+            run = json_value(raw.decode("utf-8"))
         except ValueError:
             raise Refused("run.json is not valid JSON")
         steps = run.get("steps") if isinstance(run, dict) else None
@@ -268,7 +282,10 @@ def unescape_line(text):
 def printed_text(line):
     """fix r2 (Codex B4): an `escaped_cut` free-text answer line (S's, from `arc solve`) as the
     text it stands for, so it compares with a decoded hit value on equal terms: a cut line is
-    `Unread("cut")`, one whose escaping does not reverse `Unread("unparsed")`."""
+    `Unread("cut")`, one whose escaping does not reverse `Unread("unparsed")`. Fix r3 (Codex r2
+    M2): an `Unread` (`answer_of`'s missing answer line) stays one, never its placeholder text."""
+    if isinstance(line, Unread):
+        return line
     if line.endswith(CUT_MARKER):
         return Unread("cut", line)
     if len(line.encode("utf-8", "surrogateescape")) > MAX_LINE_BYTES:  # Codex r2 #5: arc solve cuts at 1024
@@ -305,8 +322,8 @@ def hit_value(body):
     while k >= 0:
         rest = unescape_line(body[k + 3:]) or ""
         try:
-            value, end = JSON.raw_decode(rest)
-        except (ValueError, RecursionError):  # fix r2 (Codex M3): too deep is a rejected split
+            value, end = json_value(rest, decoder=JSON)
+        except ValueError:  # fix r2 (Codex M3), r3: too deep is a rejected split (json_value)
             value, end = None, -1
         if end == len(rest):
             return value if isinstance(value, str) else rest
@@ -407,9 +424,11 @@ def terminal_safe(text):
     r"""fix r2 (security M1, Codex B3): `text` for the terminal, with every control character (C0
     including the line breaks, DEL, C1), format character (category Cf, U+2028, U+2029: escape.rs's
     set) and lone surrogate shown as `\u{..}`, so a decoded hit value cannot move the cursor,
-    retitle the window or split one summary line into several. Display only: scoring keeps the
-    decoded value."""
+    retitle the window or split one summary line into several. Fix r3 (tests n2): `\` itself
+    shows as `\\`, so a value holding the text `\u{1b}` never reads as an escaped ESC. Display
+    only: scoring keeps the decoded value."""
     return "".join(
+        "\\\\" if c == "\\" else
         "\\u{%x}" % ord(c) if ord(c) < 32 or 127 <= ord(c) < 160 or 0xD800 <= ord(c) < 0xE000
         or c in "  " or unicodedata.category(c) == "Cf" else c
         for c in text)
@@ -654,12 +673,17 @@ def read_cargo_stream(f):
 def cargo_executable(messages):
     """D75 b, fix r2 (Codex B2): the path of the `arc` binary that `cargo build
     --message-format=json-render-diagnostics` reports (its `compiler-artifact` message for the bin
-    target `arc`, `executable`), or None unless exactly one such path is reported. Lines that are
-    not JSON objects are skipped."""
+    target `arc`, `executable`), or None unless exactly one such path is reported (two different
+    paths are ambiguous) and it is absolute. Lines that are not JSON objects are skipped. Fix r3:
+    records are split on `\n` only (Codex r2 M3: `splitlines` also splits at a U+2028 inside a
+    path); a line not starting with `{` is skipped before decoding, and one nested too deeply for
+    Python is skipped like any other non-object (Codex r2 M4, `json_value`)."""
     found = set()
-    for line in messages.splitlines():
+    for line in messages.split("\n"):
+        if not line.lstrip(" \t\r").startswith("{"):
+            continue
         try:
-            m = json.loads(line)
+            m = json_value(line)
         except ValueError:
             continue
         if not isinstance(m, dict) or m.get("reason") != "compiler-artifact":

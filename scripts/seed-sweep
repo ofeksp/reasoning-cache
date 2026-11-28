@@ -30,8 +30,9 @@
 #                 admitted for it at the pre-check)
 #   live binary   (D75 b) once, before the first seed: `cargo build --release --locked -p arc-cli
 #                 --target-dir <repo>/target --message-format=json-render-diagnostics` with only PATH,
-#                 HOME, RUSTUP_HOME, CARGO_HOME and TMPDIR in its environment (messages in DIR/cargo.json,
-#                 diagnostics in DIR/build.log), refused if HEAD moved or the tree changed meanwhile or
+#                 HOME, RUSTUP_HOME, CARGO_HOME and TMPDIR in its environment (its JSON messages in an
+#                 anonymous temporary file, read once and not kept; the rendered diagnostics kept
+#                 in DIR/build.log), refused if HEAD moved or the tree changed meanwhile or
 #                 no single arc executable was reported; that executable is copied to DIR/arc.bin (0700) and
 #                 sweep.json records `arc: {"revision", "sha256"}` (head = that revision, dirty false).
 #                 Each seed's showcase gets --arc DIR/arc.bin with ARC_SHOWCASE_ARC_REVISION and

@@ -129,6 +129,8 @@ td=""; while [ $# -gt 0 ]; do [ "$1" = --target-dir ] && td="$2"; shift; done
 # build.target); the binary is reported on stdout as cargo's compiler-artifact message
 out="$td/release"; [ -e "$T/ctl/cargo-triple" ] && out="$td/aarch64-test-triple/release"
 mkdir -p "$out" && cp "$T/bin/arc" "$out/arc" || exit 1
+# fix r3 row 5: ctl/cargo-deep first prints a message nested too deeply for Python's decoder
+[ -e "$T/ctl/cargo-deep" ] && python3 -I -c 'print("{\"a\":" * 1000000 + "1" + "}" * 1000000)'
 echo '{"reason":"compiler-artifact","target":{"name":"arc_cli","kind":["lib"]},"executable":null}'
 printf '{"reason":"compiler-artifact","target":{"name":"arc","kind":["bin"]},"executable":"%s"}\n' "$out/arc"
 echo '{"reason":"build-finished","success":true}'
@@ -695,12 +697,48 @@ for flag in assume-unchanged skip-worktree; do
   git -C "$repo" update-index --no-"$flag" -- "demo/seeds/$A/query.txt"
 done
 # row 6 (Codex M2): a FIFO swapped in for the sweep's copy stops the sweep at once
+# fix r3 row 10 (tests n1, Codex r2 minor 1): under a watchdog, so a blocking open fails the case
+# instead of hanging the suite. On the deadline the FIFO is opened read-write (a reader stuck in
+# open() then goes on) and only the PID this test started is ever killed, never by name.
+live_watched() { # SECS FIFO, then live's arguments; sets rc, n, sw and late (1: the deadline passed)
+  local secs="$1" fifo="$2" p i=0; shift 2
+  late=0
+  rm -f "$t/rc.watched"
+  (live "$@"; echo "$rc" >"$t/rc.watched") & p=$!
+  while kill -0 "$p" 2>/dev/null && ((i < secs * 10)); do sleep 0.1; i=$((i + 1)); done
+  if kill -0 "$p" 2>/dev/null; then
+    late=1
+    if [[ -p "$fifo" ]]; then exec 5<>"$fifo"; exec 5>&-; fi
+    i=0; while kill -0 "$p" 2>/dev/null && ((i < 50)); do sleep 0.1; i=$((i + 1)); done
+    kill "$p" 2>/dev/null || true
+  fi
+  wait "$p" 2>/dev/null || true
+  n=$((n + 1))
+  sw="$t/sw/$n" rc="$(cat "$t/rc.watched" 2>/dev/null || echo killed)"
+}
 reset; printf '%s\n' "rm -f '$t/sw/$((n + 1))/arc.bin'; mkfifo '$t/sw/$((n + 1))/arc.bin'" >"$t/ctl/$A.serve-07.hook"
-SECONDS=0
+live_watched 20 "$t/sw/$((n + 1))/arc.bin" --budget 50 "${seeds[@]}"
+check "r2 a FIFO in place of the sweep's copy stops it before the next variant solve (exit 1, within 20 s, $B not run)" bash -c \
+  '[[ $1 == 1 && $2 == 0 && $4 == "not run|" ]] && [[ -z "$(grep "vsolve" <<<"$3")" ]] && grep -qF "SHA-256" "$5"' \
+  _ "$rc" "$late" "$(keys)" "$(st $B)" "$t/out"
+# fix r3 row 2 (Codex r2 M2): a new name that git would read as pathspec magic is a plain name,
+# so `demo/:(top)runs/probe` is inside the tracked tree (not the ignored runs/probe)
+reset; sweep "${live_env[@]}" -- --live --budget 50 --out "$repo/demo/:(top)runs/probe" "${seeds[@]}"
+check "r3 a sweep directory whose first new name is git pathspec magic is refused (exit 2, nothing created, no build)" bash -c \
+  '[[ $1 == 2 && ! -e "$2/demo/:(top)runs" && ! -e "$3/log" && ! -e "$3/cargo.log" ]] && grep -qF "inside the tracked tree" "$4"' \
+  _ "$rc" "$repo" "$t" "$t/out"
+(cd "$repo/demo" && env -i PATH="$t/cbin:$PATH" HOME="$t/home" TMPDIR="$t/tmp" "${live_env[@]}" \
+  "$repo/scripts/seed-sweep" --live --budget 50 --out ':(top)runs/probe2' "${seeds[@]}" >"$t/out" 2>&1) && rc=0 || rc=$?
+check "r3 ... and so is the relative form from demo/ (exit 2, nothing created, no build)" bash -c \
+  '[[ $1 == 2 && ! -e "$2/demo/:(top)runs" && ! -e "$3/cargo.log" ]] && grep -qF "inside the tracked tree" "$4"' \
+  _ "$rc" "$repo" "$t" "$t/out"
+# fix r3 row 5 (Codex r2 M4): a cargo message nested too deeply before the artifact: skipped, the
+# artifact after it used (no RecursionError past the sweep's stop handling)
+reset; touch "$t/ctl/cargo-deep"
 live --budget 50 "${seeds[@]}"
-check "r2 a FIFO in place of the sweep's copy stops it before the next variant solve (exit 1, < 20 s, $B not run)" bash -c \
-  '[[ $1 == 1 && $2 -lt 20 && $4 == "not run|" ]] && [[ -z "$(grep "vsolve" <<<"$3")" ]] && grep -qF "SHA-256" "$5"' \
-  _ "$rc" "$SECONDS" "$(keys)" "$(st $B)" "$t/out"
+check "r3 a deeply nested cargo output line before the artifact: the sweep uses the artifact (exit 0, identity recorded)" bash -c \
+  '[[ $1 == 0 ]] && cmp -s "$2/arc.bin" "$3" && ! grep -q Traceback "$4"' _ "$rc" "$sw" "$t/bin/arc" "$t/out" &&
+  check "r3 ... and records its identity" test "$(js 'doc["arc"]["sha256"]')" = "$stub_sha"
 # row 15 (tests m7): a sweep directory inside the repository typed in another case (a case-insensitive
 # filesystem) is refused like the exact path
 upper="$(dirname "$repo")/$(basename "$repo" | tr '[:lower:]' '[:upper:]')"

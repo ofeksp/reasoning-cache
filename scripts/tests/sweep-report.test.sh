@@ -173,6 +173,28 @@ else fail "report with a deeply nested calibration.json:"; sed 's/^/     /' "$t/
 if python3 -I -B -c 'import sys; sys.path.insert(0, sys.argv[1]); import sweep_report as r; t = r.md("a\rb\x1bc"); sys.exit(any(ord(c) < 32 for c in t))' "$root/scripts/lib"; then
   ok "B5f md() replaces control characters in every displayed string (row 14)"
 else fail "B5f md() lets a control character through"; fi
+# fix r3 (the shared decode helper): a ledger line nested too deeply, or a non-object line, makes
+# the ledger unreadable (the worst-case fallback), never a RecursionError out of the sweep
+deep_ledger="$(python3 -I -B - "$root/scripts/lib" "$t/deep.jsonl" <<'EOF'
+import sys
+sys.path.insert(0, sys.argv[1])
+import sweep_report as r
+out = []
+for line in ('{"a":' * 1000000 + "1" + "}" * 1000000, "[" * 1000000):
+    with open(sys.argv[2], "w") as f:
+        f.write(line + "\n")
+    try:
+        r.read_ledger(sys.argv[2])
+        out.append("read")
+    except r.Unreadable as e:
+        out.append("unreadable" if "line 1 is not one JSON object" in str(e) else f"other: {e}")
+    except RecursionError:
+        out.append("RecursionError")
+print(" ".join(out))
+EOF
+)"
+if [[ "$deep_ledger" == "unreadable unreadable" ]]; then ok "r3 a deeply nested or non-object ledger line is unreadable (no RecursionError)"
+else fail "r3 deeply nested ledger lines: $deep_ledger"; fi
 
 if rc=0 && rep report --out "$t/rdup" "$t/fx/a" "$t/fx/a" >"$t/rdup.out" 2>&1; then rc=0; else rc=$?; fi
 if ((rc == 2)) && grep -q 'named twice' "$t/rdup.out" && [[ ! -e "$t/rdup/summary.json" ]]; then ok "B5a one sweep named twice is refused (Codex r2 M4)"
@@ -192,6 +214,9 @@ check("15b r2 (Codex B5): a decoded \"none\" hit is kept as the answer", v("thet
 check("15b r2 (Codex B5): a hit without its answer line is unread (not null, unparsed even when S has none)", isinstance(v("theta","06")["answer"], str) and v("theta","06")["answer"].startswith("[missing]") and v("theta","06")["verdict"] == "unparsed")
 check("15b r2: a cut S answer never matches, even the same text from the cache", v("theta","07")["verdict"] == "unparsed")
 check("15b r2 (Codex B4): the seed solve answer is decoded too (one backslash each side)", v("theta","01")["verdict"] == "correct")
+check("15b r3 (Codex r2 M2): a seed solve without its answer line never matches the placeholder text from the cache", v("kappa","01")["verdict"] == "unparsed")
+check("15b r3 (Codex r2 M2): a variant solve without its answer line never matches the placeholder text from the cache", v("kappa","03")["verdict"] == "unparsed")
+check("15b r3 (Codex r2 minor 2): the cache text equal to S printed cut line is unparsed (only cut detection decides)", v("kappa","02")["verdict"] == "unparsed")
 '
 if [[ "$(python3 -I -B -c 'import sys; sys.path.insert(0, sys.argv[1]); import sweep_report as r; print(r.verdict("1", "0." + "0" * 39 + "1"))' "$root/scripts/lib")" == wrong ]]; then ok "B5c rounding at any precision: 1 against 0.(39 zeros)1 is wrong, no crash"; else fail "B5c rounding at any precision"; fi
 # M5/14 P7 (D73): `rounding` only when S shows a precision and the cache answer is more precise

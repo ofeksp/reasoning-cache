@@ -31,8 +31,8 @@ from decimal import ROUND_CEILING, ROUND_HALF_EVEN, ROUND_HALF_UP, Decimal, Inva
 
 sys.dont_write_bytecode = True  # no __pycache__ next to the scripts
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from showcase_report import (NUM_RE, Record, Refused, Unread, answer_of, bare, open_owned, path_of, printed_text,  # noqa: E402
-                             same_answer, write_new)
+from showcase_report import (NUM_RE, Record, Refused, Unread, answer_of, bare, json_value, open_owned, path_of,  # noqa: E402
+                             printed_text, same_answer, write_new)
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 SEED_NAME_RE = re.compile(r"[a-z0-9-]{1,64}")
@@ -157,8 +157,10 @@ def read_ledger(path):
     lines.pop()  # "" after the last newline, or a partial line being appended: ignored
     entries = {}
     for i, raw in enumerate(lines, 1):
-        try:
-            rec = json.loads(raw.decode("utf-8"), object_pairs_hook=_no_dups)
+        try:  # fix r3: json_value (deep nesting is a ValueError too); a non-object is never decoded
+            if not raw.lstrip(b" \t\r").startswith(b"{"):
+                raise ValueError("not an object")
+            rec = json_value(raw.decode("utf-8"), object_pairs_hook=_no_dups)
         except ValueError:
             raise Unreadable(f"ledger line {i} is not one JSON object")
         if not isinstance(rec, dict) or set(rec) - LINE_KEYS or type(rec.get("v")) is not int or rec["v"] != 1:
@@ -292,7 +294,7 @@ def load_sweep(path):
     if size > SWEEP_JSON_CAP:
         raise Refused(f"{path}/sweep.json is larger than 256 KiB")
     try:
-        doc = json.loads(raw.decode("utf-8"))
+        doc = json_value(raw.decode("utf-8"))  # fix r3: deep nesting is a ValueError too
     except ValueError:
         raise Refused(f"{path}/sweep.json is not valid JSON")
     seeds = doc.get("seeds") if isinstance(doc, dict) else None
@@ -495,10 +497,10 @@ class Seed:
                 cal["min_score"] = score(parts[1])
         if cal["min_score"] is None:  # replay copies calibration.json: no stdout
             try:
-                doc = json.loads(self.rec.text("calibration.json", 65536))
+                doc = json_value(self.rec.text("calibration.json", 65536))
                 v = doc.get("min_score") if isinstance(doc, dict) else None
                 cal["min_score"] = score(repr(v)) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
-            except (Refused, ValueError, RecursionError):  # RecursionError: deep nesting (fix r2, row 13)
+            except (Refused, ValueError):  # deep nesting is a ValueError (json_value; fix r2 row 13, r3)
                 pass
         m = REFUSED_RE.search(err)
         if self.status(step) != 0:

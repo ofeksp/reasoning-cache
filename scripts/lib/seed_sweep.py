@@ -241,17 +241,18 @@ def out_allowed(out):
     full, repo = os.path.join(os.path.realpath(d), *rest), os.path.realpath(REPO)
     # fix r2 (tests m7): realpath keeps the case as typed, so on a case-insensitive filesystem a
     # path inside the repository can fail the prefix test; git, run from the existing part, names
-    # the work tree it is in, compared by file identity
+    # the work tree it is in, compared by file identity. Fix r3 (Codex r2 M2): each path git reads
+    # starts with ./, so a first name such as `:(top)runs` is a name, never pathspec magic
     top = git_in(d, "rev-parse", "--show-toplevel")
     if top is not None and same_file(top, repo):
         if not rest:
             return False if same_file(d, repo) else git_in(d, "check-ignore", "-q", "--", ".") is not None
-        return git_in(d, "check-ignore", "-q", "--", os.path.join(*rest)) is not None
+        return git_in(d, "check-ignore", "-q", "--", os.path.join(".", *rest)) is not None
     if full == repo:
         return False
     if not full.startswith(repo + os.sep):
         return True
-    return git("check-ignore", "-q", "--", os.path.relpath(full, repo)) is not None
+    return git("check-ignore", "-q", "--", os.path.join(".", os.path.relpath(full, repo))) is not None
 
 
 def same_file(a, b):

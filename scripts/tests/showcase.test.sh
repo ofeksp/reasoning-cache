@@ -103,8 +103,8 @@ if [ -n "${ANTHROPIC_API_KEY+x}" ]; then echo "key set"; else echo "key unset"; 
 arg() { local want="$1"; shift; while [ $# -gt 0 ]; do [ "$1" = "$want" ] && { echo "$2"; return; }; shift; done; }
 sub="${1:-}"
 [ "${2:-}" = --help ] || [ "$sub" = --help ] && {
-  [ "$sub" = calibrate ] && [ -e "$T/ctl/no-calibrate" ] && exit 2
   [ "$sub" = calibrate ] && mv "$T/ctl/help.hook" "$T/ctl/help.hook.ran" 2>/dev/null && bash "$T/ctl/help.hook.ran"
+  [ "$sub" = calibrate ] && [ -e "$T/ctl/no-calibrate" ] && exit 2
   [ "$sub" = serve ] && [ -e "$T/ctl/record-fixtures" ] && echo "  --record-fixtures"
   [ "$sub" = --help ] && [ -e "$T/ctl/arc-broken" ] && exit 1
   exit 0; }
@@ -1325,11 +1325,57 @@ sc "${live_env[@]}" RUSTFLAGS=-Cbad CARGO_ENCODED_RUSTFLAGS=-Cbad RUSTC_WRAPPER=
 check "r2 the build environment is an allowlist (no RUSTFLAGS, RUSTC_WRAPPER, CARGO_PROFILE_*, CARGO_TARGET_*, CARGO_BUILD_*, key)" bash -c \
   '[[ $1 == 0 ]] && [[ "$(sed "s/=.*//" "$2" | grep -vxE "PWD|OLDPWD|SHLVL|_" | tr "\n" " ")" == "HOME PATH RUSTUP_HOME TMPDIR " ]]' _ "$rc" "$t/cargo.env"
 # row 6 (Codex M2): a FIFO in place of the run's copy is refused at once, not waited on
+# fix r3 row 10 (tests n1, Codex r2 minor 1): under a watchdog, so a blocking open fails the case
+# instead of hanging the suite. On the deadline the FIFO is opened read-write (a reader stuck in
+# open() then goes on) and only the PID this test started is ever killed, never by name.
+sc_watched() { # SECS FIFO, then sc's arguments; sets rc and late (1: the deadline passed)
+  local secs="$1" fifo="$2" p i=0; shift 2
+  late=0
+  rm -f "$t/rc.watched"
+  (sc "$@"; echo "$rc" >"$t/rc.watched") & p=$!
+  while kill -0 "$p" 2>/dev/null && ((i < secs * 10)); do sleep 0.1; i=$((i + 1)); done
+  if kill -0 "$p" 2>/dev/null; then
+    late=1
+    if [[ -p "$fifo" ]]; then exec 5<>"$fifo"; exec 5>&-; fi
+    i=0; while kill -0 "$p" 2>/dev/null && ((i < 50)); do sleep 0.1; i=$((i + 1)); done
+    kill "$p" 2>/dev/null || true
+  fi
+  wait "$p" 2>/dev/null || true
+  rc="$(cat "$t/rc.watched" 2>/dev/null || echo killed)"
+}
 reset; printf '%s\n' "rm -f '$t/runs/r2f/arc'; mkfifo '$t/runs/r2f/arc'" >"$t/ctl/hook-solve"
-SECONDS=0
-sc "${live_env[@]}" -- --live --out "$t/runs/r2f"
-check "r2 a FIFO swapped in for the copy stops the run before the next step, without hanging (exit 2, < 20 s)" bash -c \
-  '[[ $1 == 2 && $2 -lt 20 && "$(tr "\n" " " <<<"$3")" == "solve " ]] && grep -qF "SHA-256" "$4"' _ "$rc" "$SECONDS" "$(paid_calls)" "$t/out"
+sc_watched 20 "$t/runs/r2f/arc" "${live_env[@]}" -- --live --out "$t/runs/r2f"
+check "r2 a FIFO swapped in for the copy stops the run before the next step, without hanging (exit 2, within 20 s)" bash -c \
+  '[[ $1 == 2 && $2 == 0 && "$(tr "\n" " " <<<"$3")" == "solve " ]] && grep -qF "SHA-256" "$4"' _ "$rc" "$late" "$(paid_calls)" "$t/out"
+# fix r3 row 1 (Codex r2 B1): a failed capability check never removes a run directory by a
+# pathname whose parent may have been renamed meanwhile. The failing check (help.hook) swaps the
+# parent for one holding a run directory of the same name with an arc and a lock of its own.
+reset; mkdir -p "$t/sw3/p"; touch "$t/ctl/no-calibrate"
+printf '%s\n' "mv '$t/sw3/p' '$t/sw3/p.moved'; mkdir -p '$t/sw3/p/r3c/lock'; echo other >'$t/sw3/p/r3c/arc'" >"$t/ctl/help.hook"
+sc "${live_env[@]}" -- --live --out "$t/sw3/p/r3c"
+check "r3 a parent swapped during the failed capability check: the replacement run directory is untouched (exit 2, named)" bash -c \
+  '[[ $1 == 2 && "$(cat "$2/arc")" == other && -d "$2/lock" && -z "$4" ]] && grep -qF "left in place" "$3"' \
+  _ "$rc" "$t/sw3/p/r3c" "$t/out" "$(paid_calls)"
+reset; touch "$t/ctl/no-calibrate"
+printf '%s\n' "echo extra >'$t/runs/r3x/extra'" >"$t/ctl/help.hook"
+sc "${live_env[@]}" -- --live --out "$t/runs/r3x"
+check "r3 a run directory holding more than its arc and lock is left whole, and named (exit 2)" bash -c \
+  '[[ $1 == 2 && -f "$2/extra" && -f "$2/arc" ]] && grep -qF "left in place" "$3"' _ "$rc" "$t/runs/r3x" "$t/out"
+# fix r3 row 6 (security m1): an --out inside the repository typed in another case (a
+# case-insensitive filesystem) is refused like the exact path
+upper="$(dirname "$repo")/$(basename "$repo" | tr '[:lower:]' '[:upper:]')"
+if [[ "$upper" != "$repo" && -d "$upper" ]]; then
+  reset
+  live_refused "a run directory inside the tracked tree, typed in another case" "inside the tracked tree" --live --out "$upper/demo/run-case"
+  check "r3 nothing was created in the tree for the case-variant path" test ! -e "$repo/demo/run-case"
+else
+  ok "r3 case-variant run directory: skipped (case-sensitive filesystem)"
+fi
+# fix r3 row 2 (Codex r2 M2): a new name that git would read as pathspec magic is a plain name
+reset
+live_refused "a run directory whose first new name is git pathspec magic (:(top)runs)" "inside the tracked tree" \
+  --live --out "$repo/demo/:(top)runs/probe"
+check "r3 nothing was created for the pathspec-magic path" test ! -e "$repo/demo/:(top)runs"
 # row 10 (Codex B1, ordering): the run directory's parent is checked before any arc of the run runs
 reset; mkdir -p "$t/gw"; chmod 777 "$t/gw"
 sc "${live_env[@]}" -- --live --out "$t/gw/r2p"

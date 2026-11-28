@@ -222,5 +222,70 @@ printf '[missing] (no answer line)' >"$t/rec/run/inputs/golden.txt"
 rc=0; python3 -I -B "$root/scripts/lib/showcase_report.py" s-golden-check "$t/rec/run" 05-serve-01 >/dev/null 2>&1 || rc=$?
 check "r2 s-golden-check rejects the missing-answer placeholder" test "$rc" = 1
 
+# --- fix r3 (fix round 2): terminal_safe, cargo_executable, json_value, printed_text ------------
+r3() {
+  python3 -I -B - "$root/scripts/lib" <<'EOF'
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import showcase_report as s
+bad = []
+# row 8 (tests m1, reviewer-tests killers2): every class terminal_safe escapes, one case each
+for c in (chr(0x7f), chr(0x85), chr(0x2028), chr(0x2029), chr(0x202e), chr(0xfeff), chr(0x1b), chr(0xa)):
+    got = s.terminal_safe("a" + c + "b")
+    if got != "a" + chr(92) + "u{%x}b" % ord(c):
+        bad.append(f"terminal_safe U+{ord(c):04X}: {got!r}")
+# row 8 (tests n2): a backslash is shown doubled, so the text `\u{1b}` never reads as an escaped ESC
+if s.terminal_safe("x" + chr(92) + "u{1b}") != "x" + chr(92) * 2 + "u{1b}":
+    bad.append("terminal_safe leaves a backslash single: " + repr(s.terminal_safe("x" + chr(92) + "u{1b}")))
+if s.terminal_safe("x" + chr(92) + "u{1b}") == s.terminal_safe("x" + chr(0x1b)):
+    bad.append("terminal_safe shows the text \\u{1b} as it shows ESC")
+# row 9 (tests m2): only one absolute executable of the bin target arc
+def msg(name, kind, exe, ascii=True):
+    return json.dumps(dict(reason="compiler-artifact", target=dict(name=name, kind=kind), executable=exe),
+                      ensure_ascii=ascii)
+P = "/x/y/release/arc"
+if s.cargo_executable(msg("arc", ["bin"], P) + "\n" + msg("arc", ["bin"], P + "2")) is not None:
+    bad.append("cargo_executable accepts two different arc executables")
+if s.cargo_executable(msg("arc", ["example"], P)) is not None:
+    bad.append("cargo_executable accepts a non-bin target named arc")
+if s.cargo_executable(msg("arc", ["bin"], P.lstrip("/"))) is not None:
+    bad.append("cargo_executable accepts a relative executable")
+if s.cargo_executable(msg("arc", ["bin"], P)) != P:
+    bad.append("cargo_executable misses the one arc executable")
+# row 4 (Codex r2 M3): records split on \n only; U+2028 (and U+0085) are valid inside a JSON path
+U = "/x/a" + chr(0x2028) + "b" + chr(0x85) + "c/release/arc"
+got = s.cargo_executable(msg("arc_cli", ["lib"], None) + "\n" + msg("arc", ["bin"], U, ascii=False) + "\n")
+if got != U:
+    bad.append(f"cargo_executable with U+2028 in the path: {got!r}")
+# row 5 (Codex r2 M4): a line nested too deeply for Python is skipped, the artifact after it read
+deep = '{"a":' * 1000000 + "1" + "}" * 1000000
+try:
+    got = s.cargo_executable(deep + "\n" + "[" * 1000000 + "\n" + msg("arc", ["bin"], P) + "\n")
+    if got != P:
+        bad.append(f"cargo_executable after a deeply nested line: {got!r}")
+except RecursionError:
+    bad.append("RecursionError escaped cargo_executable")
+# the shared helper: a ValueError for deep nesting, the value otherwise
+try:
+    s.json_value(deep)
+    bad.append("json_value decoded a value nested 1,000,000 deep")
+except ValueError:
+    pass
+except RecursionError:
+    bad.append("RecursionError escaped json_value")
+if s.json_value('{"a": [1]}') != {"a": [1]} or s.json_value('"x" 1', decoder=s.JSON) != ("x", 3):
+    bad.append("json_value changed a plain decode")
+# row 3 (Codex r2 M2): a missing answer stays Unread through printed_text
+_, a = s.answer_of("outcome hit\ncoverage witnessed\n")
+p = s.printed_text(a)
+if not isinstance(p, s.Unread) or p.why != "missing":
+    bad.append(f"printed_text turned a missing answer into text: {p!r}")
+for b in bad:
+    print("FAIL", b)
+sys.exit(1 if bad else 0)
+EOF
+}
+check "r3 terminal_safe escapes DEL, C1, U+2028/9, Cf and doubles \\; cargo_executable: one absolute bin arc, \\n records, deep lines skipped; json_value; a missing S answer stays unread" r3
+
 if ((fails)); then echo "showcase-answers.test.sh: $fails failure(s)"; exit 1; fi
 echo "showcase-answers.test.sh: all passed"

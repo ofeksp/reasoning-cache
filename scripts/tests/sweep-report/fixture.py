@@ -199,7 +199,19 @@ make_run(d, "theta", "replay", "Lee has 2 cats and 3 dogs. How many pets?", [
 ], solve=dict(stdout="answer c\\\\d\n", run_id="sw-theta-solve"),
    build=dict(stdout=OUTCOME.format("$0.140000"), stderr=D66_SMALL, run_id="sw-theta-build"),
    calibrate=dict(stdout="pass 0.75 a\nmiss 0.25 b\nmin_score 0.5\n"))
-sweep_json(d, "replay", [("theta", "done", None)], budget=None)
+# fix r3 (Codex r2 M2): an S solve with no answer line (here hit-shaped) is unknown, never the
+# placeholder text; the seed's own solve (variant 01, the same query) and a variant solve (03).
+# fix r3 (Codex r2 minor 2): the cache's text equals S's printed cut line, so only cut detection
+# keeps variant 02 from `correct`.
+MISSING = json.dumps("[missing] (no answer line)")
+make_run(d, "kappa", "replay", "Kim has 4 hats and 1 cap. How many?", [
+    (hit(MISSING, "1", "$0.000500"), 0, None, None),
+    (hit(json.dumps("abc…[cut]"), "0.9", "$0.000500"), 0, "v02", (0, "answer abc…[cut]\n")),
+    (hit(MISSING, "0.9", "$0.000500"), 0, "v03", (0, "outcome hit\ncoverage witnessed\n")),
+], solve=dict(stdout="outcome hit\ncoverage witnessed\n", run_id="sw-kappa-solve"),
+   build=dict(stdout=OUTCOME.format("$0.140000"), stderr=D66_SMALL, run_id="sw-kappa-build"),
+   calibrate=dict(stdout="pass 0.75 a\nmiss 0.25 b\nmin_score 0.5\n"))
+sweep_json(d, "replay", [("theta", "done", None), ("kappa", "done", None)], budget=None)
 
 e = os.path.join(OUT, "e")  # M5/13c C2: T's differences on equivalence fallbacks
 # 9 differences of 80 characters (over arc's 8) and a count: the cell hits both its 512-character
