@@ -6,8 +6,8 @@ which edits `arc-serve` (T's equivalence prompt and trace); this slice does not 
 generated code, network, secrets, money or `unsafe`: generated code (a new static check on B's
 sources and a J prompt rule).
 **Reviewers:** spec, tests, rust, security, codex.
-**Size:** about 250 production lines: one static source check in `arc-build` beside the narration
-check (about 150 with its `syn` visitor), the precision-phrase rule on the template (about 30),
+**Size:** about 300 production lines: one whole-file static source check in `arc-build` beside the
+narration check (about 200 with its `syn` visitor and macro-token scan), the precision-phrase rule on the template (about 30),
 wiring and feedback (about 30), prompt text (Phase 4, Phase 5, J; about 20), the report's verdict
 rule in `scripts/lib/sweep_report.py` (about 10). One implementer context.
 
@@ -70,90 +70,108 @@ this check misses (casts, formatting, a hidden helper), and every other hard-cod
 ## Acceptance criteria
 - [ ] **P1 (Phase 4 prompt).** `PLANNING` states: no function rounds or truncates an
   intermediate value; only the root may round, only its final answer, and only when the question
-  asks for a precision (decimal places, nearest unit).
+  asks for a precision (decimal places, nearest unit) or the answer must be a whole number.
 - [ ] **P2 (Phase 5 prompt).** `IMPLEMENT` states the same rule, says that computations keep full
   precision (no rounding to cents or to a number of decimals to match how S displayed a value),
   and states the P3 check up front (what is refused, that a refused file is not run).
-- [ ] **P3 (static precision check).** Before a Phase 5 candidate runs (with the narration check,
-  same placement and the same "not run" outcome), its source is checked. A candidate fails when a
-  checked function of the file (`run` and the free functions it reaches, as the narration check
-  defines reachability) contains any of:
-  (a) a call of a method or function named `round` or `round_ties_even` (`x.round()`,
-  `f64::round(x)`, `f32::round(x)`, by any path ending in that name);
-  (b) a `floor`, `ceil` or `trunc` call whose receiver or argument is a product or quotient with a
-  power-of-ten literal other than 1 (`10.0`, `100.0`, `1e2`, `1e10`, `1000`) on either side: the
-  scale-and-cut form of rounding to decimals;
+- [ ] **P3 (static precision check).** Before a Phase 5 candidate runs (beside the narration
+  check, with the same "not run" outcome), its source is checked. The check covers the **whole
+  file**: every function, method, nested item and closure, reached from `run` or not, and the
+  arguments of every macro call (`json!`, `vec!`, `format!`, `narrate(&format!(..))` and the
+  rest), where a macro's tokens are checked even when they do not parse as expressions. A
+  candidate fails when the file contains any of:
+  (a) any reference to a method or function named `round` or `round_ties_even`: a call
+  (`x.round()`, `f64::round(x)`) or a path used as a value (`.map(f64::round)`), by any path
+  ending in that name;
+  (b) a `floor`, `ceil` or `trunc` call whose receiver or argument expression contains, anywhere
+  inside it, a multiplication or division by a power of ten: a literal power of ten other than 1
+  (`10.0`, `100.0`, `1e2`, `1e10`, `1000`) or a `powi`/`powf` of 10 (so `(x * 100.0 + 0.5)
+  .floor()` is flagged): the scale-and-cut form of rounding to decimals;
   (c) a `format!` (or `write!`/`writeln!`) whose format string has a precision spec (`{:.2}`,
   `{x:.3}`, `{:.*}`) and whose result is parsed back to a number (`.parse` in the same method
   chain): rounding through text.
   `floor`, `ceil` and `trunc` on anything else, integer division and casts are not flagged (they
-  carry meaning: whole boxes, full weeks).
-  A failing candidate gets one feedback entry per offending site (new stage `precision`; line
-  number, the rule, the call's text, cut and escaped like other host text), within the existing
-  try budget and cost cap; it is not sent to J.
-- [ ] **P4 (the root's exception).** The root (`"root": true`) is exempt from P3 exactly when the
-  problem template states a precision, decided on the template text by a fixed, case-insensitive
-  phrase rule: a word `round`, `rounded` or `rounding` not followed by `trip` (`round trip`,
-  `round-trip` do not count), `nearest`, `decimal place(s)`, or `significant figure(s)` /
-  `significant digit(s)`. The rule and its phrases are in D73. Helpers are never exempt.
-- [ ] **P5 (J).** J's prompt adds one agreement rule, in one direction only: when S's solution
-  marks a value as rounded (`≈`, "about", "approximately", "rounded") or the question asks for a
-  precision, an output agrees with that value if rounding the output to the decimal places S shows
-  gives S's value. Any other difference is still a disagreement; an output with fewer decimals
-  than S's value never agrees by this rule.
+  carry meaning: whole boxes, full weeks). Known misses (a scaled value bound to a variable and
+  cut later, `as i64` casts, text parsed in another statement) are left to M6 and to the prompt
+  (P2); the check catches the forms B wrote in the recorded builds, not every form.
+  A failing candidate gets one `precision` feedback entry per offending site (new stage
+  `precision`; line number, which of (a)-(c), the site's text, cut and escaped like other host
+  text), at most 8 sites listed and then one entry with the count of the rest; the entries come
+  right after the narration entries and before gate and build entries, under the D39 f caps. The
+  try counts against the existing try budget and cost cap; the candidate is not run or sent to J.
+- [ ] **P4 (the root's exceptions).** The root (`"root": true`) is exempt from P3 exactly when
+  (i) the problem template states a precision, decided on the template text by a fixed,
+  case-insensitive phrase rule: a word `round`, `rounded` or `rounding` not followed by `trip`
+  (`round trip`, `round-trip` do not count), `nearest`, `decimal place(s)`, or
+  `significant figure(s)` / `significant digit(s)`; or (ii) Phase 3's answer contract has kind
+  `integer` (the root may round its float result to the whole number the contract requires).
+  Helpers are never exempt. The rule and its phrases are in D73. Residuals, stated in D73: an
+  exempt root may still round an intermediate (P1/P2 forbid it; M6 checks it); a problem that
+  mandates rounding an intermediate cannot build (P3 refuses the helper; serve falls back).
+- [ ] **P5 (J).** J's prompt adds one agreement rule, in one direction only: an output agrees with
+  a value S wrote when S's value has a nonzero digit after the decimal point (it shows a
+  precision, like `$6.14`; not `565` or `565.0`), the output has more decimal places than S's
+  value, and rounding the output to S's decimal places (half up or half to even) gives S's value
+  numerically. Any other difference is still a disagreement; an output with fewer decimals than
+  S's value never agrees by this rule.
 - [ ] **P6 (serve).** Unchanged, and D73 says so: serve compares no answers; it returns the root's
   value as computed (unrounded unless the question asked). Display rounding is the caller's.
 - [ ] **P7 (sweep report).** `sweep_report.py`'s `verdict` classes a numeric mismatch `rounding`
-  only when S's answer has at least one decimal place, the cache's answer has more decimal places
-  than S's, and the cache's answer rounded half-up to S's places equals S's. Every other numeric
-  mismatch is `wrong`. So `6.1425` against `$6.14` stays `rounding`; `565.04` against `565`, or
-  `6.14` against `6.1425`, is `wrong`. The docstring and `scripts/tests/sweep-report.test.sh`
-  follow.
-- [ ] **P8 (decision).** D73 in `docs/ARCHITECTURE.md`: the rule, P3's three patterns, P4's
-  phrases, P5, P6, P7, the wrong-hit argument below, and what M6 adds.
+  only when S's answer, trailing zeros after the decimal point removed, still has at least one
+  decimal place, the cache's answer has more decimal places than that, and the cache's answer
+  rounded half-up to that many places equals S's numerically (P5's condition). Every other
+  numeric mismatch is `wrong`. So `6.1425` against `$6.14` stays `rounding`; `565.04` against
+  `565` or `565.0`, and `6.14` against `6.1425`, are `wrong`. The docstring and
+  `scripts/tests/sweep-report.test.sh` follow.
+- [ ] **P8 (decision).** D73 in `docs/ARCHITECTURE.md`: the rule, P3's three patterns and known
+  misses, P4's exceptions and residuals, P5, P6, P7, the wrong-hit argument below, and what M6
+  adds.
 - [ ] **P9 (fixtures).** The replayed fixtures that record Phase 4, Phase 5 or J prompts
   (`crates/arc-cli/tests/fixtures/mvp/`, `crates/arc-build/tests/fixtures/q6_spike/`) become
   stale. The PR does not hand-edit them; the lead hands the re-record to the manager (one-time
-  live runs, the manager's call). `scripts/gate test` passes without them (they run in `full`).
+  live runs, the manager's call), and the re-recorded fixtures are committed on this branch
+  before the merge (`merge-pr` runs `gate full`, which replays them, on the exact head).
+  `scripts/gate test` passes without them.
 
 ## Wrong-hit argument
 P3 and P4 only refuse candidates; a refused candidate is retried or the build fails, and serve
-falls back. P4's exemption lets the root round exactly as today's code may; its phrase rule can
-only be too generous (exempt a root that should not be), which is today's state, never stricter
-than today in a way that serves more. P1 and P2 are prompt text. P7 is report-only and moves cases
-from `rounding` to `wrong`, never the other way. P6 changes nothing.
+falls back. P4's exemptions let the root round exactly as today's code may; the phrase rule can
+only be too generous (exempt a root that should not be), which is today's state. P1 and P2 are
+prompt text. P7 is report-only and moves cases from `rounding` to `wrong`, never the other way.
+P6 changes nothing.
 P5 is the only new acceptance path: J may now pass an output that differs from S's written value.
-Bounds: (i) only where S marks the value as rounded or the question asks for a precision; (ii) only
-to S's shown decimal places, and only an output with more places than S's value (an exact value
-S rounded); (iii) P3 has already refused rounding in the function, so the output is the computed
-value, not a rounded guess; (iv) J still checks the steps against S's transcript. Residual: an
-output wrong by less than half a unit of S's last shown place on the seed values passes where it
-failed before; J's other checks (the transcript's steps, the narration) still apply. Without P5,
-the exact functions P2 asks for would fail J wherever S displays rounded values (a hit-rate loss,
-not a wrong hit), so P5 is kept narrow rather than dropped; the security reviewer judges it.
+Bounds: (i) only where S's value shows a precision (a nonzero decimal digit), so an S integer such
+as `565` never absorbs a `565.04`; (ii) only to S's shown places, and only an output with more
+places (the exact value S displayed rounded); (iii) P3 refuses the common rounding forms in every
+function, so such an output is usually the computed value rather than a rounded one (not always:
+P3's known misses); (iv) J still checks the steps against S's transcript and the narration.
+Residual: on the seed values, an output wrong by less than half a unit of S's last shown place now
+passes J where it failed before. Without P5, the exact functions P2 asks for would fail J wherever
+S displays a rounded value (soup-lentils' `$6.14` for 6.1425), a hit-rate loss, so P5 is kept
+narrow rather than dropped; the security reviewer judges it.
 
 ## Bounds
-- P3's check: bounded by the narration check's own limits (source size and nesting checked before
-  `syn` parses, the parse thread), which it shares; tested by a test that a source at the size cap
-  is checked without fault.
-- Feedback: at most one entry per site, under the existing D39 f feedback caps.
-
-## Validation rules for model output
-- B's source (P3): the three patterns, per checked function; reported as `precision` feedback,
-  candidate not run, try consumed.
-- No new reply field or schema.
+- P3's check: bounded by the narration check's own input limits (source size and nesting checked
+  before `syn` parses, the parse thread), which it shares; macro token scanning is linear in the
+  token count under the same size cap; tested by a test that a source at the size cap is checked
+  without fault.
+- Feedback: at most 9 entries (8 sites and a count), under the existing D39 f feedback caps.
 
 ## Tests to add first
 - `arc-build` precision check unit tests: each of (a), (b), (c) flagged in a helper, with the line
-  in the message; the showcase's revenue helper source flagged; `floor` of a count (`(n / size)
-  .floor()`), `ceil`, an integer cast and `{:.2}` used only in `narrate` not flagged; a rounding
-  call in an unreached free function not flagged; root with a precision phrase in the template
-  exempt; root without it flagged; `round trip` not a phrase; helper with a phrase still flagged.
+  in the message; the showcase's revenue helper source (`crates/arc-cli/tests/fixtures/mvp/` or
+  `arc show` of the live store) flagged; the 10-decimal form flagged; `(x * 100.0 + 0.5).floor()`
+  flagged; `.map(f64::round)` flagged; a rounding call inside an impl method, a nested fn, an
+  unreached free function, `json!(..)` and `vec![..]` flagged; `floor` of a count
+  (`(n / size).floor()`), `ceil`, an integer cast and `{:.2}` used only in `narrate` not flagged;
+  root exempt with a precision phrase in the template, exempt with an `integer` answer contract,
+  flagged otherwise; `round trip` / `round-trip` not a phrase; a helper with a phrase still
+  flagged; more than 8 sites gives 8 entries and a count.
 - `arc-build` implement tests: a flagged candidate is not run and not sent to J, B's next request
-  carries the `precision` entry, the try budget counts it.
+  carries the `precision` entries after any narration entries, the try budget counts it.
 - Prompt tests: Phase 4, Phase 5 and J texts contain the P1, P2 and P5 rules.
-- `scripts/tests/sweep-report.test.sh`: 6.1425/`$6.14` rounding; 565.04/565 wrong; 6.14/6.1425
-  wrong; existing cases unchanged.
+- `scripts/tests/sweep-report.test.sh`: 6.1425/`$6.14` rounding; 6.104/`6.10` rounding;
+  565.04/565 wrong; 565.04/565.0 wrong; 6.14/6.1425 wrong; existing cases unchanged.
 All mutation-confirmed (`scripts/mutants`, or a hand mutant per rule).
 
 ## Platform-specific tests
@@ -161,12 +179,24 @@ none
 
 ## Out of scope
 - M6's build-time variant check (S on new values).
-- Rounding written as an integer cast, or via text stored and parsed in another statement.
+- P3's known misses (a scaled value bound to a variable and cut later, casts, text parsed in
+  another statement).
 - J's or T's prompts beyond P5; `arc-serve` (13c's files).
-- Re-recording fixtures (the manager).
+- Re-recording fixtures (the manager; committed on this branch before the merge).
 
 ## Alternatives considered
 n/a (not a one-way door); options above.
 
 ## Spec review
-(pending)
+`reviewer-spec` on `docs/slices/M5/14-answer-precision.md` at
+ecc89bbb1f9f20977a25e4a3697fa80f44f68d21:
+https://github.com/ofeksp/reasoning-cache/pull/263#issuecomment-7236474383 (0 blockers, 3 majors,
+6 minors). Changed: M1, P5's trigger is now "S's value shows a nonzero decimal digit" (covers
+soup-lentils' `$6.14` without a marker), aligned with P7; M2, P3(b) looks for a power-of-ten scale
+anywhere inside the receiver or argument (`+ 0.5` forms, `powi`), (a) covers `round` as a path
+value, and the known misses are stated rather than claimed covered (wrong-hit bound iii softened);
+M3, P3 scans the whole file, macro arguments included. Minors: the root is also exempt for an
+`integer` answer contract; P4's residuals (intermediate rounding in an exempt root, problems that
+mandate intermediate rounding) are stated; P5's rounding mode and trailing zeros defined; P7
+strips S's trailing zeros (so `565.0` cannot hide `565.04`); P9 says the re-record lands on this
+branch; `precision` feedback order and cap defined. Size up to about 300.
