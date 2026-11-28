@@ -113,9 +113,15 @@ pub fn check(contracts: &Contracts, values: &[&Value]) -> Vec<Violation> {
             continue;
         }
         let (a, b) = (condition.first - 1, condition.second - 1);
-        let passed = |at: usize| ok[at].then(|| operand(&contracts.parameters[at], values[at]));
-        if let (Some(Some(x)), Some(Some(y))) = (passed(a), passed(b))
-            && !holds(condition.relation, &x, &y)
+        // A condition on a value that failed its slot is not evaluated (that value's own
+        // violation is reported); one on two passed values is decided.
+        if ok[a]
+            && ok[b]
+            && !decide(
+                condition.relation,
+                operand(&contracts.parameters[a], values[a]),
+                operand(&contracts.parameters[b], values[b]),
+            )
         {
             let m = format!("the values break {name}");
             out.push(Violation::new(ViolationKind::Condition, m));
@@ -374,6 +380,18 @@ struct Operand {
     decimal: Option<(i128, i32)>,
 }
 
+/// `relation` on two passed values' operands. An operand that cannot be read exactly
+/// (`None`: a JSON text [`Decimal::parse`] refuses, reachable only with `serde_json`'s
+/// `arbitrary_precision`) breaks the condition: fail closed, never skipped.
+fn decide(relation: Relation, a: Option<Operand>, b: Option<Operand>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => holds(relation, &a, &b),
+        _ => false,
+    }
+}
+
+/// `value` as an operand of `contract`'s slot; `None` when it is not a number or cannot be
+/// read exactly ([`Decimal::parse`], [`Decimal::over_100`]).
 fn operand(contract: &Contract, value: &Value) -> Option<Operand> {
     let percent = contract.kind == Kind::Percent;
     let exact = Decimal::parse(value.as_number()?)?.over_100(percent)?;
@@ -392,12 +410,22 @@ struct Decimal {
 }
 
 impl Decimal {
-    /// `n` from its JSON text; `None` only for a text that is not a JSON number.
+    /// `n` from its JSON text ([`Decimal::from_text`]).
     fn parse(n: &Number) -> Option<Self> {
-        let text = n.to_string();
+        Self::from_text(&n.to_string())
+    }
+
+    /// A JSON number's text, read exactly. `None` when the text is not a plain JSON number
+    /// (a mantissa with a character other than digits and one `.`), when its exponent does
+    /// not fit an `i64`, or when the exponent after moving the point past the fraction and the
+    /// trailing zeros overflows an `i64`. `serde_json`'s default `Number` text (an `i64`, a
+    /// `u64`, or a float's shortest round trip, exponent within ±324) always parses; the
+    /// failures are reachable only with `arbitrary_precision`, and the caller then breaks the
+    /// condition ([`decide`]).
+    fn from_text(text: &str) -> Option<Self> {
         let (negative, text) = match text.strip_prefix('-') {
             Some(rest) => (true, rest),
-            None => (false, text.as_str()),
+            None => (false, text),
         };
         let (mantissa, exponent) = match text.split_once(['e', 'E']) {
             Some((m, e)) => (m, e.parse::<i64>().ok()?),

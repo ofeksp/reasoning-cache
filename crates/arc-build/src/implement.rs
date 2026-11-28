@@ -99,9 +99,10 @@ pub(crate) fn host_compile_refusal(
     refused.then(|| {
         format!(
             "a live build (B's client is paid) must build its candidates in the container (D60), \
-             but the function-build config has no checked container build: attach one with \
-             `FunctionBuildConfig::for_container(..).with_container(ContainerBuild::check(..)?)` \
-             (the image is built by `{}`)",
+             but the function-build config has no checked container build: make the config with \
+             `FunctionBuildConfig::for_container`, check it with `ContainerBuild::check` (which \
+             reads that config), then attach the result with `with_container` (the image is \
+             built by `{}`)",
             arc_host::container::SETUP_COMMAND
         )
     })

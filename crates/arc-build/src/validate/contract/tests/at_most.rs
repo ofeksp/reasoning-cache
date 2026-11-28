@@ -148,3 +148,50 @@ fn at_most_signs_and_zero() {
     assert!(!pct(json!(-249), json!(-2.5)));
     assert!(pct(json!(-251), json!(-2.5)));
 }
+
+/// Triage r2 #4: an operand with exactly [`MAX_DIGITS`] significant digits still fits the
+/// integral relations (the limit is inclusive); one more digit breaks them.
+#[test]
+fn integral_relations_accept_exactly_max_digits() {
+    let at_limit = json!(123_456_789_012_345_678_i64);
+    let over = json!(1_234_567_890_123_456_789_i64);
+    assert_eq!(MAX_DIGITS, 18);
+    for relation in [Relation::IntegralProduct, Relation::IntegralQuotient] {
+        let cs = contracts(vec![number(), number()], vec![cond(relation, 1, 2)]);
+        assert_eq!(
+            kinds(&cs, &[at_limit.clone(), json!(1)]),
+            [],
+            "{relation:?}"
+        );
+        assert_eq!(
+            kinds(&cs, &[over.clone(), json!(1)]),
+            [ViolationKind::Condition],
+            "{relation:?}"
+        );
+    }
+}
+
+/// Triage r2 #1: a JSON text whose exponent does not fit an `i64` (`serde_json` writes one only
+/// with `arbitrary_precision`, off in this workspace, so the text path is tested directly) is
+/// not read, and an operand that cannot be read breaks every relation: fail closed.
+#[test]
+fn an_operand_that_cannot_be_read_exactly_breaks_the_condition() {
+    for text in ["1e99999999999999999999", "-5e-99999999999999999999", "1x"] {
+        assert_eq!(Decimal::from_text(text), None, "{text}");
+    }
+    let one = || operand(&number(), &json!(1));
+    assert!(one().is_some());
+    for relation in [
+        Relation::AtMost,
+        Relation::IntegralProduct,
+        Relation::IntegralQuotient,
+    ] {
+        assert!(decide(relation, one(), one()), "{relation:?}: 1, 1 holds");
+        assert!(!decide(relation, None, one()), "{relation:?}: first unread");
+        assert!(
+            !decide(relation, one(), None),
+            "{relation:?}: second unread"
+        );
+        assert!(!decide(relation, None, None), "{relation:?}: both unread");
+    }
+}

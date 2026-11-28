@@ -102,6 +102,38 @@ fn table<'a>(t: &'a toml::Table, key: &str, what: &str) -> &'a toml::Table {
     (t.get(key).and_then(toml::Value::as_table)).unwrap_or_else(|| panic!("{what}: no [{key}]"))
 }
 
+/// The command in `entry`'s `compile()` function that runs cargo: the line naming
+/// `/bin/cargo"` together with every line it continues from or onto (a trailing `\`), so its
+/// environment is included. `None` when the function or the command is missing.
+fn cargo_invocation(entry: &str) -> Option<String> {
+    let body = entry.split("compile() {").nth(1)?.split("\n}\n").next()?;
+    let lines: Vec<&str> = body.lines().collect();
+    let at = lines.iter().position(|l| l.contains("/bin/cargo\""))?;
+    let continues = |l: &str| l.trim_end().ends_with('\\');
+    let mut start = at;
+    while start > 0 && continues(lines[start - 1]) {
+        start -= 1;
+    }
+    let mut end = at;
+    while end + 1 < lines.len() && continues(lines[end]) {
+        end += 1;
+    }
+    Some(lines[start..=end].join("\n"))
+}
+
+/// Triage r2 #6: only the continued cargo command is inspected, not a comment or another
+/// command in the function.
+#[test]
+fn the_cargo_invocation_is_the_continued_command_only() {
+    let entry = "compile() {\n  # profile overflow comment\n  x=1\n  exec env A=1 \\\n    \
+                 \"$t/bin/cargo\" build \\\n    --release\n  echo PROFILE\n}\n";
+    assert_eq!(
+        cargo_invocation(entry).as_deref(),
+        Some("  exec env A=1 \\\n    \"$t/bin/cargo\" build \\\n    --release")
+    );
+    assert_eq!(cargo_invocation("compile() {\n  true\n}\n"), None);
+}
+
 /// Whether `manifest`'s `[profile.release]` sets `overflow-checks = true`.
 #[track_caller]
 fn release_checks_overflow(manifest: &toml::Table, what: &str) -> bool {
@@ -144,25 +176,23 @@ fn every_guest_release_profile_checks_overflow() {
         .find(|(p, _)| *p == "entry.sh")
         .expect("the entry script is in the image's build context")
         .1;
-    let compile = entry
-        .split("compile() {")
-        .nth(1)
-        .and_then(|rest| rest.split("\n}\n").next())
-        .expect("entry.sh has a compile function");
+    let invocation = cargo_invocation(entry).expect("entry.sh's compile function runs cargo");
     for needle in [
         "build --release",
         "--manifest-path \"$work/guests/template/Cargo.toml\"",
     ] {
         assert!(
-            compile.contains(needle),
-            "entry.sh compile lacks {needle:?}"
+            invocation.contains(needle),
+            "entry.sh's cargo invocation lacks {needle:?}: {invocation}"
         );
     }
-    // No `--config profile.…`, `CARGO_PROFILE_*` or `-C overflow-checks` anywhere in it.
+    // No `--config profile.…`, `CARGO_PROFILE_*` or `-C overflow-checks` in the invocation (its
+    // environment, flags and `--config` values); comments and the rest of the script are not
+    // inspected.
     for override_ in ["profile", "PROFILE", "overflow", "debug-assertions"] {
         assert!(
-            !entry.contains(override_),
-            "entry.sh must not override the profile: {override_:?}"
+            !invocation.contains(override_),
+            "entry.sh's cargo invocation must not override the profile: {override_:?}"
         );
     }
     assert!(
