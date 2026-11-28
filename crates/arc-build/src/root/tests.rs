@@ -383,6 +383,41 @@ async fn stage1_uses_phase3_values_and_golden() {
     assert_eq!(&data(&o.j[1])["reference"], reference);
 }
 
+/// D73 P5 (round-1 amendment, Codex r1 B1): root validation's J requests carry the host's
+/// precision flag exactly when the template states a precision, in Stage 1 and Stage 2.
+#[tokio::test]
+async fn root_validation_tells_j_when_the_question_asks_a_precision() {
+    let query = format!("{QUERY} Round the answer to the nearest apple.");
+    let case = tail_case(&query);
+    let o = validate_case(
+        &case,
+        &[&extracted(10, 0.5)],
+        &[PASS, PASS],
+        cfg(1, 0),
+        &env(),
+    )
+    .await;
+    passed(o.result);
+    assert_eq!(o.j.len(), 2);
+    for j in &o.j {
+        assert_eq!(
+            data(j)["reference"]["question_states_precision"],
+            json!(true)
+        );
+        // Round-2 amendment (Codex r2 B1, row 1): both stages judge the root's run.
+        assert_eq!(data(j)["reference"]["root"], json!(true));
+    }
+    let o = validate(&[&extracted(10, 0.5)], &[PASS, PASS], cfg(1, 0), &env()).await;
+    passed(o.result);
+    for j in &o.j {
+        let reference = &data(j)["reference"];
+        assert!(
+            reference.get("question_states_precision").is_none(),
+            "{reference}"
+        );
+    }
+}
+
 /// M5/13 A2 (D72 a): Stage 1 refuses a root whose answer on the seed values breaks the answer
 /// contract (kind or bounds), before J and T, with feedback naming the rule; no entry.
 #[tokio::test]

@@ -968,3 +968,118 @@ fn cargo_status_lines_are_a_closed_list() {
         assert_eq!(without_cargo_status(kept), kept);
     }
 }
+
+/// M5/14 P3: a source with a narration problem, a rounding site and a gate error.
+fn rounding_gate_source() -> String {
+    format!(
+        "{HASHMAP_ADD}pub fn run() -> Result<(), String> {{\n    let _ = (1.5f64).round();\n    \
+         Ok(())\n}}\n"
+    )
+}
+
+/// M5/14 P3: the `precision` entries come right after the narration entries and before the
+/// gate's, in the result and in B's next request.
+#[tokio::test]
+async fn precision_entries_follow_narration_and_precede_gate() {
+    let reply = helper_reply(&rounding_gate_source(), &json!(3), &json!(4));
+    let (r, reqs) = implement(
+        "add",
+        &[&reply, &reply],
+        cfg(2, 0),
+        &env_no_build_after_gate(),
+    )
+    .await;
+    let fb = exhausted(r, 2);
+    let s = stages(&fb);
+    assert_eq!(&s[..2], [Stage::Narration, Stage::Precision], "{fb:?}");
+    assert!(
+        s.len() > 2 && s[2..].iter().all(|st| *st == Stage::Gate),
+        "{fb:?}"
+    );
+    assert!(fb[1].message.starts_with("line 4: (a) "), "{fb:?}");
+    let next: Vec<String> = feedback_of(&reqs[1]).into_iter().map(|(s, _)| s).collect();
+    assert_eq!(&next[..3], ["narration", "precision", "gate"], "{next:?}");
+}
+
+/// The loop's last feedback for any function.
+#[track_caller]
+fn exhausted_feedback(r: Result<Candidate, ImplementError>) -> Vec<Feedback> {
+    match r {
+        Err(ImplementError::Exhausted { feedback, .. }) => feedback,
+        other => panic!("expected Exhausted, got {other:?}"),
+    }
+}
+
+/// The stages of one try of `function` on `a` with `reply`, before any build (the gate
+/// refuses it).
+async fn precision_stages(a: &Analysis, function: &str, reply: &str) -> Vec<Stage> {
+    let (b_fake, j_fake) = (
+        Arc::new(FakeTransport::new()),
+        Arc::new(FakeTransport::new()),
+    );
+    script(&b_fake, &[reply]);
+    let b = builder_with(&b_fake, RoleConfigs::defaults(), cfg(1, 0));
+    let j = judge_with(&b, &j_fake, cfg(1, 0));
+    let env = env_no_build_after_gate();
+    let mut library = env.library();
+    let r = b
+        .implement(a, TRANSCRIPT, function, &env, &j, &mut library)
+        .await;
+    stages(&exhausted_feedback(r))
+}
+
+/// M5/14 P4: the root is exempt with a precision phrase in the template or an `integer`
+/// answer contract, and checked otherwise; a helper is never exempt.
+#[tokio::test]
+async fn root_exemption_is_wired() {
+    let source = rounding_gate_source();
+    let root = json!({ "source": source }).to_string();
+    let helper = helper_reply(&source, &json!(3), &json!(4));
+    let has = |s: &[Stage]| s.contains(&Stage::Precision);
+    // The root's tries use a plan of the root alone (no callee to register); the helper's,
+    // the whole plan. Either way the template and the answer contract are the ones set.
+    let analysis = || {
+        let mut a = analysis();
+        a.plan.functions.retain(|f| f.id == "total");
+        a.plan.functions[0].calls = vec![];
+        a.plan.order = vec!["total".into()];
+        a
+    };
+    let precision_stages = |a: &Analysis, function: &'static str, reply: &str| {
+        let mut a = a.clone();
+        if function == "add" {
+            a.plan = super::analysis().plan;
+        }
+        let reply = reply.to_owned();
+        async move { precision_stages(&a, function, &reply).await }
+    };
+
+    let plain = analysis();
+    assert!(has(&precision_stages(&plain, "total", &root).await));
+    let mut phrase = analysis();
+    phrase
+        .parameters
+        .template
+        .push_str(" Round the answer to the nearest apple.");
+    assert!(!has(&precision_stages(&phrase, "total", &root).await));
+    assert!(has(&precision_stages(&phrase, "add", &helper).await));
+    let mut integer = analysis();
+    integer.contracts.answer.kind = crate::Kind::Integer;
+    assert!(!has(&precision_stages(&integer, "total", &root).await));
+    assert!(has(&precision_stages(&integer, "add", &helper).await));
+}
+
+/// M5/14 P3: a precision check that cannot run is a host fault; its stage names a try.
+#[test]
+fn precision_fault_is_a_host_fault() {
+    let fault: HostFault = PrecisionError::Internal.into();
+    assert!(matches!(
+        fault,
+        HostFault::Precision(PrecisionError::Internal)
+    ));
+    assert_eq!(
+        TryOutcome::of_stage(Stage::Precision),
+        TryOutcome::Precision
+    );
+    assert_eq!(TryOutcome::Precision.name(), "precision");
+}

@@ -188,6 +188,18 @@ asserts "$t/r4" '
 check("B5c verdicts compare the raw answers: equal for 120 characters, then different, is unparsed", v("theta","02")["verdict"] == "unparsed")
 '
 if [[ "$(python3 -I -B -c 'import sys; sys.path.insert(0, sys.argv[1]); import sweep_report as r; print(r.verdict("1", "0." + "0" * 39 + "1"))' "$root/scripts/lib")" == wrong ]]; then ok "B5c rounding at any precision: 1 against 0.(39 zeros)1 is wrong, no crash"; else fail "B5c rounding at any precision"; fi
+# M5/14 P7 (D73): `rounding` only when S shows a precision and the cache answer is more precise
+# and rounds to it, half up or half to even (6.145 and 6.135 against $6.14); everything else numeric that differs is `wrong`
+p7="$(python3 -I -B -c '
+import sys; sys.path.insert(0, sys.argv[1]); import sweep_report as r
+cases = [("6.1425", "$6.14"), ("6.104", "6.10"), ("565.04", "565"), ("565.04", "565.0"), ("6.14", "6.1425"),
+         ("6.15", "$6.14"), ("6.1449", "6.14"), ("6.145", "6.15"), ("565.5", "566"), ("6.1400", "6.1"), ("6.2", "6.14"), ("6.14", "$6.10"), ("6.1049", "6.10"),
+         ("6.145", "$6.14"), ("6.135", "$6.14"), ("6.1451", "$6.14")]
+print(" ".join(r.verdict(a, b) for a, b in cases))
+' "$root/scripts/lib")"
+want="rounding rounding wrong wrong wrong wrong rounding rounding wrong rounding wrong wrong rounding rounding rounding wrong"
+if [[ "$p7" == "$want" ]]; then ok "P7 rounding only toward a precision S shows, from a more precise cache answer"
+else fail "P7 verdicts: got '$p7', want '$want'"; fi
 # M5/13 A5: one trailing % and one leading currency symbol (also after a leading -) are removed
 # from each side before the compare; unit words are not; showcase_report.same_answer is unchanged
 a5="$(python3 -I -B -c '

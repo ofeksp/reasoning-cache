@@ -66,6 +66,7 @@ pub mod judge;
 pub mod library;
 pub mod narration;
 mod phases;
+pub mod precision;
 pub mod prompts;
 pub mod render;
 mod reply;
@@ -96,6 +97,7 @@ pub use judge::{CandidateRun, Judge, MAX_CRITIQUES, Reference, Verdict};
 pub use library::{FunctionLibrary, LibraryEntry};
 pub use narration::NarrationError;
 pub use phases::{Builder, MAX_PROBLEMS};
+pub use precision::PrecisionError;
 pub use root::{
     DispatchError, EntryPointError, EntryPoints, EntryRecord, EntryRun, ParameterSpec, RootError,
     RootFailReason, RootFailure, RootStage, RootTexts, RootValidation, ValidatedRoot,

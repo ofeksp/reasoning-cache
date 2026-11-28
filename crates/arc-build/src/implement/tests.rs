@@ -1112,6 +1112,32 @@ async fn narration_problems_block_dispatch() {
     );
 }
 
+/// M5/14 P3: a candidate that rounds (and otherwise builds and narrates) is not run and not
+/// sent to J; B's next request carries the `precision` entry, and the try counts against the
+/// try budget.
+#[tokio::test]
+async fn rounding_candidate_is_not_run_nor_judged() {
+    let rounding = patched(
+        ADD_RS,
+        "let sum = first + second;",
+        "let sum = ((first + second) * 100.0).round() / 100.0;\n    \
+         if sum >= 0.0 {\n        narrate(\"dispatched\")?;\n        \
+         return Err(\"DISPATCHED-SENTINEL\".to_owned());\n    }",
+    );
+    let reply = helper_reply(&rounding, &json!(3), &json!(4));
+    let o = run("add", &[&reply, &add_reply()], &[PASS], cfg(2, 0), &env()).await;
+    let c = o.result.unwrap();
+    assert_eq!(c.iterations, 2);
+    assert_eq!(o.j.len(), 1, "only the second candidate is judged");
+    let next = feedback_of(&o.b[1]);
+    assert_eq!(next.len(), 1, "{next:?}");
+    assert_eq!(next[0].0, "precision", "{next:?}");
+    assert!(next[0].1.contains("(a) rounds"), "{next:?}");
+    // One try only: the rounding candidate exhausts the budget, and nothing ran.
+    let (r, _) = implement("add", &[&reply], cfg(1, 0), &env()).await;
+    assert_eq!(stages(&exhausted(r, 1)), [Stage::Precision]);
+}
+
 async fn modal_feedback(mode: &str, env: &Env) -> Vec<Feedback> {
     let (r, reqs) = implement("add", &[&modal(mode)], cfg(1, 0), env).await;
     assert_eq!(reqs.len(), 1);
@@ -2079,6 +2105,161 @@ async fn reuse_rejected_then_written() {
         [("judge".to_owned(), "REUSE-CRITIQUE".to_owned())]
     );
     assert_eq!(o.library.len(), 2);
+}
+
+/// D73 (M5/14 P3/P4, Codex r1a 8): a library entry that rounds (an exempt root of another
+/// build, say) reused as a helper is held to the precision check: `precision` feedback, not
+/// run nor judged, then a written source is accepted.
+#[tokio::test]
+async fn reused_rounding_entry_is_checked_as_helper() {
+    let rounding = format!("{ADD_RS}\nfn unreached(x: f64) -> f64 {{ x.round() }}\n");
+    let env = env_lib(&[(ADD_AGAIN, &rounding, &[FIRST, SECOND], &["the sum"])]);
+    let reuse = reuse_reply(ADD_AGAIN, &json!(3), &json!(4));
+    let o = run("add", &[&reuse, &add_reply()], &[PASS], cfg(5, 0), &env).await;
+    let c = o.result.unwrap();
+    assert_eq!((c.iterations, c.reused.as_deref()), (2, None));
+    assert_eq!(o.j.len(), 1, "the refused reuse is not judged");
+    let fb = feedback_of(&o.b[1]);
+    assert_eq!(fb.len(), 1, "{fb:?}");
+    assert_eq!(fb[0].0, "precision", "{fb:?}");
+
+    // Fail closed (round-1 amendment, Codex r1 M3): a clean entry the check cannot fully check
+    // (over this build's size cap) is refused too, before it is run or judged.
+    let env = env_with_add_again();
+    let mut small = cfg(1, 0);
+    small.max_narration_source_bytes = ADD_RS.len() - 1;
+    let reuse = reuse_reply(ADD_AGAIN, &json!(3), &json!(4));
+    let o = run("add", &[&reuse], &[], small, &env).await;
+    let fb = exhausted_feedback_of(o.result);
+    assert_eq!(fb.len(), 1, "{fb:?}");
+    assert_eq!(fb[0].stage, Stage::Precision, "{fb:?}");
+    assert!(
+        fb[0].message.contains("could not be fully checked"),
+        "{fb:?}"
+    );
+    assert!(o.j.is_empty(), "not judged");
+}
+
+/// The loop's last feedback, when it ran out of tries.
+#[track_caller]
+fn exhausted_feedback_of(r: Result<Candidate, ImplementError>) -> Vec<Feedback> {
+    match r {
+        Err(ImplementError::Exhausted { feedback, .. }) => feedback,
+        other => panic!("expected Exhausted, got {other:?}"),
+    }
+}
+
+/// D73 P4 (row 17 of the round-1 triage): a rounding library entry reused as the root is
+/// accepted without a precision check when the root is exempt (the template asks for a
+/// precision), and refused with `precision` feedback when it is not.
+#[tokio::test]
+async fn reused_rounding_entry_as_the_root_is_checked_unless_exempt() {
+    let rounding = format!("{ENTRY_RS}\nfn unreached(x: f64) -> f64 {{ x.round() }}\n");
+    let multiply_io: &[&str] = &["quantity to multiply", "fraction to multiply by"];
+    let mut env = env_lib(&[
+        (MULTIPLY_DESC, MULTIPLY_RS, multiply_io, &["the product"]),
+        (ADD_DESC, ADD_RS, &[FIRST, SECOND], &["the sum"]),
+        (
+            ROOT_AGAIN,
+            &rounding,
+            &[MORNING, FRACTION],
+            &["total apples picked"],
+        ),
+    ]);
+    env.build_fn = no_build;
+    let reuse = json!({"reuse": ROOT_AGAIN}).to_string();
+    let attempt = |a: Analysis| {
+        let (env, reuse) = (&env, &reuse);
+        async move {
+            let (b_fake, j_fake) = (
+                Arc::new(FakeTransport::new()),
+                Arc::new(FakeTransport::new()),
+            );
+            script(&b_fake, &[reuse]);
+            script(&j_fake, &[PASS]);
+            let b = builder_with(&b_fake, RoleConfigs::defaults(), cfg(1, 0));
+            let j = judge_with(&b, &j_fake, cfg(1, 0));
+            let mut library = env.library();
+            let r = b
+                .implement(&a, TRANSCRIPT, "total", env, &j, &mut library)
+                .await;
+            (r, j_fake.requests())
+        }
+    };
+    let mut exempt = analysis();
+    exempt
+        .parameters
+        .template
+        .push_str(" Round the answer to the nearest apple.");
+    let (r, j) = attempt(exempt).await;
+    assert_eq!(r.unwrap().reused.as_deref(), Some(ROOT_AGAIN));
+    // The root's run tells J the question asks for a precision (P5).
+    assert_eq!(
+        data(&j[0])["reference"]["question_states_precision"],
+        json!(true)
+    );
+    let (r, j) = attempt(analysis()).await;
+    let fb = exhausted_feedback_of(r);
+    assert_eq!(fb.len(), 1, "{fb:?}");
+    assert_eq!(fb[0].stage, Stage::Precision, "{fb:?}");
+    assert!(j.is_empty(), "not judged");
+}
+
+/// D73 P5 (round-1 amendment, Codex r1 B1): only a root run carries the host's precision flag,
+/// and only when the template states a precision; a helper's run never does.
+#[tokio::test]
+async fn root_judge_distinguishes_requested_precision() {
+    let host = HostConfig::default();
+    let env = env_with(
+        &host,
+        &host,
+        &[(MULTIPLY_DESC, MULTIPLY_RS), (ADD_DESC, ADD_RS)],
+    );
+    let empty = self::env();
+    let judged = |function: &'static str, reply: String, phrase: bool| {
+        let env = if function == "add" { &empty } else { &env };
+        async move {
+            let (b_fake, j_fake) = (
+                Arc::new(FakeTransport::new()),
+                Arc::new(FakeTransport::new()),
+            );
+            script(&b_fake, &[&reply]);
+            script(&j_fake, &[PASS]);
+            let mut a = analysis();
+            if phrase {
+                a.parameters
+                    .template
+                    .push_str(" Give it to 2 decimal places.");
+            }
+            let b = builder_with(&b_fake, RoleConfigs::defaults(), cfg(5, 0));
+            let j = judge_with(&b, &j_fake, cfg(5, 0));
+            let mut library = env.library();
+            b.implement(&a, TRANSCRIPT, function, env, &j, &mut library)
+                .await
+                .unwrap();
+            data(&j_fake.requests()[0])["reference"].clone()
+        }
+    };
+    let root = || json!({"source": ENTRY_RS}).to_string();
+    let with = judged("total", root(), true).await;
+    let without = judged("total", root(), false).await;
+    assert_eq!(with["question_states_precision"], json!(true));
+    assert!(
+        without.get("question_states_precision").is_none(),
+        "{without}"
+    );
+    assert_eq!(with["expected_answer"], without["expected_answer"]);
+    // Round-2 amendment (Codex r2 B1, row 1): J learns which run is the root's.
+    assert_eq!(
+        (&with["root"], &without["root"]),
+        (&json!(true), &json!(true))
+    );
+    let helper = judged("add", add_reply(), true).await;
+    assert!(
+        helper.get("question_states_precision").is_none(),
+        "{helper}"
+    );
+    assert_eq!(helper["root"], json!(false), "{helper}");
 }
 
 #[tokio::test]

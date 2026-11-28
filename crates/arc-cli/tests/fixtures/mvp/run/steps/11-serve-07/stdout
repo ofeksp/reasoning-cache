@@ -1,11 +1,13 @@
 outcome fallback reason=below-threshold
 scores best=0.5115612 (entry 0) runner-up=none margin=n/a
-answer 90
+answer 90 km/h
 text Average speed is total distance divided by total time.
 text 
-text Step 1: The distance is 180 km.
-text Step 2: The time is 2 hours.
-text Step 3: Average speed = 180 km ÷ 2 h = 90 km/h.
+text Step 1: The distance travelled is 180 km.
 text 
-text The answer is 90.
-cost total=$0.002180 target=$0.000000 source=$0.002180
+text Step 2: The time taken is 2 hours.
+text 
+text Step 3: Divide distance by time: 180 km ÷ 2 h = 90 km/h.
+text 
+text The answer is 90 km/h.
+cost total=$0.002420 target=$0.000000 source=$0.002420

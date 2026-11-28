@@ -38,6 +38,7 @@ use crate::implement::{
 use crate::judge::{CandidateRun, Judge, Reference, Verdict};
 use crate::library::FunctionLibrary;
 use crate::phases::{Asker, Builder, check_len, checked};
+use crate::precision::states_precision;
 use crate::validate::contract::{Violation, same_tuple};
 use crate::{BuilderConfig, prompts, render, validate};
 
@@ -380,6 +381,17 @@ pub struct RootTexts<'a> {
 }
 
 impl RootTexts<'_> {
+    /// J's reference for a root run (D44 c): the transcript, the golden label as the expected
+    /// answer, the root flag set; the precision flag (D73, P5) is the caller's to set.
+    fn reference(&self) -> Reference {
+        Reference {
+            transcript: self.transcript.to_owned(),
+            expected_answer: Some(self.golden.to_owned()),
+            states_precision: false,
+            root: true,
+        }
+    }
+
     /// For `build_cache` and root validation (D44 b, D52 g; [`prompts::sent_text_problem`]): the
     /// query (`max_query_bytes`), the transcript (`max_transcript_bytes`), then the golden
     /// label, also J's expected answer (`min(max_text_bytes, max_query_bytes)`).
@@ -542,12 +554,11 @@ impl Builder {
         judge: &Judge,
         library: &FunctionLibrary,
     ) -> Result<RootValidation, RootError> {
-        let reference = Reference {
-            transcript: texts.transcript.to_owned(),
-            expected_answer: Some(texts.golden.to_owned()),
-        };
+        // The root's run; the precision flag (D73, P5) is set once the inputs are valid.
+        let mut reference = texts.reference();
         let (function, module, component) =
             self.root_inputs(analysis, texts, &reference, judge, library)?;
+        reference.states_precision = states_precision(&analysis.parameters.template);
         let mut root = Root {
             function,
             module,

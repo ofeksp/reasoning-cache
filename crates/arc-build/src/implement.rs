@@ -73,6 +73,7 @@ use crate::judge::{CandidateRun, Judge, Reference, Verdict};
 use crate::library::{FunctionLibrary, LibraryEntry, ReuseHit};
 use crate::narration::{self, NarrationError};
 use crate::phases::{Asker, Builder, Caching, MAX_PROBLEMS, check_len};
+use crate::precision::{self, PrecisionError};
 use crate::summary::{self, Recorder, TryOutcome};
 use crate::{BuilderConfig, prompts, validate};
 
@@ -206,6 +207,9 @@ pub enum Stage {
     Component,
     /// The static narration check (D38).
     Narration,
+    /// The static precision check (D73, M5/14 P3): one entry per rounding site, at most
+    /// [`precision::MAX_LISTED_SITES`], then one counting the rest.
+    Precision,
     /// The dispatch: a guest `Err`, a trap or an exhausted limit (D29, D31).
     Run,
     /// What the run wrote: a missing planned output or no narration of its own.
@@ -279,6 +283,9 @@ pub enum HostFault {
     /// The narration check could not run.
     #[error(transparent)]
     Narration(#[from] NarrationError),
+    /// The precision check could not run (D73).
+    #[error(transparent)]
+    Precision(#[from] PrecisionError),
     /// The dispatch `Context` could not be created.
     #[error(transparent)]
     Context(#[from] ContextError),
@@ -576,9 +583,13 @@ impl Builder {
         }
         // The root is judged against Phase 1's expected output, helpers against the transcript
         // alone (D41 d, D57 k); J's caps are checked now, so J never refuses it after a paid call.
+        // Only the root's run says whether the question asks for a precision (D73, P5).
+        let template = &analysis.parameters.template;
         let reference = Reference {
             transcript: transcript.to_owned(),
             expected_answer: (target.root).then(|| analysis.isolation.expected_output.clone()),
+            states_precision: target.root && precision::states_precision(template),
+            root: target.root,
         };
         judge
             .check_reference(&reference)
@@ -707,6 +718,30 @@ impl Builder {
 }
 
 impl Target<'_> {
+    /// Whether the precision check skips this function (D73, M5/14 P4): only the root, and
+    /// only when the template states a precision or the answer contract's kind is `integer`.
+    fn precision_exempt(&self) -> bool {
+        let template = &self.analysis.parameters.template;
+        self.root && precision::root_exempt(template, &self.analysis.contracts.answer)
+    }
+
+    /// The precision check (D73, M5/14 P3) of `source` as `precision` feedback entries (empty:
+    /// it passes), run on a blocking thread.
+    async fn precision_feedback(
+        &self,
+        source: &str,
+        checks: &Checks<'_>,
+    ) -> Result<Vec<Feedback>, RunError> {
+        let Checks(_, _, cfg, _) = *checks;
+        let (source, cfg) = (source.to_owned(), cfg.clone());
+        let check = move || precision::check(&source, &cfg);
+        let problems = blocking(check).await?.map_err(HostFault::from)?;
+        Ok(problems
+            .into_iter()
+            .map(|m| feedback(Stage::Precision, m))
+            .collect())
+    }
+
     /// A6 and A1 (D72 a): a root run that stored other outputs than its planned one, or whose
     /// answer serve would refuse, is fed back ([`root_run_feedback`]), never judged; a
     /// helper's run goes to J as before.
@@ -958,12 +993,22 @@ impl Target<'_> {
                 Ok(built) => built,
                 Err(found) => return Ok(Err(found)),
             },
-            Choice::Reused(h) => Component {
-                path: h.entry.component.clone(),
-                module: Arc::clone(&h.module),
-                digest: h.entry.digest,
-                unpublished: None,
-            },
+            Choice::Reused(h) => {
+                // A library entry may have been an exempt root (D73, P4): reused as anything
+                // but an exempt root, its source is held to the precision check again.
+                if !self.precision_exempt() {
+                    let found = self.precision_feedback(&h.entry.source, checks).await?;
+                    if !found.is_empty() {
+                        return Ok(Err(found));
+                    }
+                }
+                Component {
+                    path: h.entry.component.clone(),
+                    module: Arc::clone(&h.module),
+                    digest: h.entry.digest,
+                    unpublished: None,
+                }
+            }
         };
         let (Inputs::Phase3(payload) | Inputs::Test(payload)) = reply.inputs.clone();
         let Checks(env, registry, ..) = *checks;
@@ -1019,6 +1064,10 @@ impl Target<'_> {
             .into_iter()
             .map(|m| feedback(Stage::Narration, m))
             .collect();
+        // Then the precision problems (D73, M5/14 P3), unless this is an exempt root (P4).
+        if !self.precision_exempt() {
+            found.extend(self.precision_feedback(written, checks).await?);
+        }
         let built = match built {
             Ok(built) => Some(built),
             Err(e @ (HostError::GuestBuild(_) | HostError::BuildTimeout { .. })) => {
@@ -1709,7 +1758,7 @@ fn cap_feedback(found: Vec<Feedback>, cap: usize) -> Vec<Feedback> {
     if total <= MAX_PROBLEMS && sent_len(&found) <= cap {
         return found;
     }
-    // `narration` and `component` are the longest stage names; `total` the longest count.
+    // `narration`, `precision` and `component` are the longest stage names; `total` the longest count.
     let budget = cap.saturating_sub(sent_len(&dropped_entry(Stage::Narration, total)) + 1);
     let mut kept: Vec<Feedback> = Vec::new();
     let mut used = 2; // `[]`
