@@ -111,13 +111,13 @@ def alive(pgid):
         return True
 
 
-def run_child(argv, env, out, err):
+def run_child(argv, env, out, err, cwd=None):
     """The child's exit status (negative: the signal that ended it); Interrupted on a signal to the
     sweep, after the child's whole group is gone."""
     check_pending()
     with open(out, "wb") as o, (open(err, "wb") if err else open(os.devnull, "wb")) as e:
         p = subprocess.Popen(argv, env=env, stdin=subprocess.DEVNULL, stdout=o, stderr=e if err else subprocess.STDOUT,
-                             start_new_session=True)
+                             start_new_session=True, cwd=cwd)
     while True:
         if pending:
             stop_group(p)
@@ -294,12 +294,13 @@ class Sweep:
             raise Stop("cannot read HEAD")
         print(f"seed-sweep: building arc at {rev}", flush=True)
         argv = ["cargo", "build", "--release", "--locked", "-p", "arc-cli", "--target-dir", os.path.join(REPO, "target")]
-        rc = run_child(argv, self.env({}, ("ANTHROPIC_API_KEY",)), os.path.join(self.out, "build.log"), None)
+        rc = run_child(argv, self.env({}, ("ANTHROPIC_API_KEY", "CARGO_BUILD_TARGET")), os.path.join(self.out, "build.log"),
+                       None, cwd=REPO)  # this checkout's arc-cli, whatever the caller's directory (Codex r1a B2)
         if rc != 0:
             raise Stop(f"the release build of arc exited {rc} (see build.log)")
         if git("rev-parse", "--verify", "HEAD") != rev or not tree_clean():
             raise Stop("HEAD moved or the tree changed during the build (binary of unknown revision)")
-        dst = os.path.join(self.out, "arc")
+        dst = os.path.join(self.out, "arc.bin")  # not a seed name ([a-z0-9-]): no collision (Codex r1a M5)
         with open(os.path.join(REPO, "target", "release", "arc"), "rb") as src:
             fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o700)
             with os.fdopen(fd, "wb") as f:

@@ -1236,6 +1236,13 @@ sc "${live_env[@]}" -- --live --serves-only "$t/runs/b4"
 check "B4 a live resume builds nothing and runs the run's own copy for every command" bash -c \
   '[[ $1 == 0 && $2 == "$3/arc" ]] && [[ ! -e "$4/cargo.log" ]] && [[ "$(cat)" == "$5 $6" ]]' \
   _ "$rc" "$(selfs)" "$t/runs/b4" "$t" "$(headrev)" "$stub_sha" <<<"$(ident "$t/runs/b4")"
+# Codex r1a M2: a resume's first step (calibrate) is free; the tree check waits for the first paid serve
+rm -rf "$t/runs/b4m"; cp -R "$t/runs/b4" "$t/runs/b4m"
+reset; printf '%s\n' "echo x >'$repo/late2.txt'" >"$t/ctl/hook-calibrate"
+sc "${live_env[@]}" -- --live --serves-only "$t/runs/b4m"
+check "B1 a live resume: a tree dirtied during the free calibration stops it before the first paid serve (exit 2)" bash -c \
+  '[[ $1 == 2 && -z "$(grep serve <<<"$2")" ]] && grep -qF "before the first paid step" "$3"' _ "$rc" "$(paid_calls)" "$t/out"
+rm -f "$repo/late2.txt"
 resume_refused() { # what, the message, the run dir
   reset
   sc "${live_env[@]}" -- --live --serves-only "$3"

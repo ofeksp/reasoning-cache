@@ -28,11 +28,11 @@
 #                 admitted for it at the pre-check)
 #   live binary   (D75 b) once, before the first seed: `cargo build --release --locked -p arc-cli
 #                 --target-dir <repo>/target` without the key (output in DIR/build.log), refused if HEAD
-#                 moved or the tree changed meanwhile; the binary is copied to DIR/arc (0700) and
+#                 moved or the tree changed meanwhile; the binary is copied to DIR/arc.bin (0700) and
 #                 sweep.json records `arc: {"revision", "sha256"}` (head = that revision, dirty false).
-#                 Each seed's showcase gets --arc DIR/arc with ARC_SHOWCASE_ARC_REVISION and
+#                 Each seed's showcase gets --arc DIR/arc.bin with ARC_SHOWCASE_ARC_REVISION and
 #                 ARC_SHOWCASE_ARC_SHA256 (it checks the hash, HEAD and the tree, builds nothing and
-#                 records the same identity); every variant solve runs DIR/arc. A failed build, or HEAD
+#                 records the same identity); every variant solve runs DIR/arc.bin. A failed build, or HEAD
 #                 or the copy's hash changed before a seed or a variant solve, stops the sweep before that
 #                 step (exit 1, the failed-step stop)
 #   report        the summary over one or more sweeps (scripts/lib/sweep_report.py)

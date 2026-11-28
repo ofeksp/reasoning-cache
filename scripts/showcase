@@ -282,10 +282,10 @@ out_allowed() { # PATH: outside the repository, or at a path git ignores (a live
   esac
 }
 arc_rev="" arc_sha="" first_paid=1
-verify_arc() { # STEP: before every live step, the run's copy is the verified binary (B2)
+verify_arc() { # STEP PAID: before every live step, the run's copy is the verified binary (B2)
   [[ "$(head_rev)" == "$arc_rev" ]] ||
     die 2 "live mode: HEAD moved from $arc_rev, the revision the run's arc was built from (stopped before step $1)"
-  if ((first_paid)); then # B1: the tree again, right before the first paid step
+  if ((first_paid && $2)); then # B1: the tree again, right before the first paid step (one with a cap)
     tree_clean || die 2 "live mode: the repository has modified, staged or untracked files before the first paid step (commit them first)"
     first_paid=0
   fi
@@ -342,7 +342,7 @@ if [[ "$mode" == live ]]; then
         die 2 "the handed arc was built from $arc_rev, not HEAD $rev (binary of another revision)"
       [[ -f "$arc" ]] && cp -- "$arc" "$stage/arc" || die 2 "cannot copy the handed arc"
     else # B1: built here, from HEAD of a clean tree
-      env -u ANTHROPIC_API_KEY cargo build --release --locked -p arc-cli --target-dir "$repo/target" >&2 ||
+      env -u ANTHROPIC_API_KEY -u CARGO_BUILD_TARGET cargo build --release --locked -p arc-cli --target-dir "$repo/target" >&2 ||
         die 2 "live mode: the release build failed"
       [[ "$(head_rev)" == "$rev" ]] && tree_clean ||
         die 2 "live mode: HEAD moved or the tree changed during the build (binary of unknown revision)"
@@ -489,7 +489,9 @@ run_step() {
   while [[ "$1" != -- ]]; do envs+=("$1"); shift; done
   shift
   dir="$run/steps/$(printf '%02d' $((${#steps[@]} + 1)))-$name"
-  [[ "$mode" == replay ]] || verify_arc "${dir##*/}" # D75 b: before every live step, before its record
+  local e paid=0
+  for e in ${envs[@]+"${envs[@]}"}; do [[ "$e" == ARC_BUDGET_USD=* ]] && paid=1; done
+  [[ "$mode" == replay ]] || verify_arc "${dir##*/}" "$paid" # D75 b: before every live step, before its record
   mkdir "$dir" && printf '%s\n' "$@" >"$dir/argv" || die 1 "cannot write the step record $dir"
   if [[ "$mode" == live ]]; then # B3c: the step's own ledger id, saved before it starts
     envs+=("ARC_RUN_ID=$run_prefix$run_tag-${dir##*/}")

@@ -126,6 +126,7 @@ cat >>"$t/cbin/cargo" <<'EOF'
 [ -e "$T/ctl/cargo-fail" ] && { echo "error: could not compile" >&2; exit 101; }
 td=""; while [ $# -gt 0 ]; do [ "$1" = --target-dir ] && td="$2"; shift; done
 mkdir -p "$td/release" && cp "$T/bin/arc" "$td/release/arc" || exit 1
+echo "cwd $(pwd -P) target ${CARGO_BUILD_TARGET+set}${CARGO_BUILD_TARGET-unset}" >>"$T/cargo.log"
 if mv "$T/ctl/cargo.hook" "$T/ctl/cargo.hook.ran" 2>/dev/null; then bash "$T/ctl/cargo.hook.ran"; fi
 exit 0
 EOF
@@ -597,17 +598,17 @@ clean() { [[ -z "$(git -C "$repo" status --porcelain --untracked-files=all)" ]];
 stub_sha="$(sha_of "$t/bin/arc")"
 selfof() { local d; d="$(logdir "$1")" && [[ -n "$d" ]] && cat "$d/self"; } # the path the call with key $1 ran as
 check "D75 b the test repository is clean before the identity tests" clean
-reset; live --budget 50 "${seeds[@]}"
+reset; sweep "${live_env[@]}" CARGO_BUILD_TARGET=bogus-triple -- --live --budget 50 --out "$t/sw/$((n + 1))" "${seeds[@]}" # run from the caller's directory (not the repository), a build target set
 check "B5 a live sweep: exit 0, both seeds done, one cargo build (release, locked, arc-cli, no key)" bash -c \
   '[[ $1 == 0 && $2 == "done|" && $3 == "done|" ]] &&
-   [[ "$(cat "$4")" == "build --release --locked -p arc-cli --target-dir $5/target"$'"'"'\n'"'"'"key unset" ]]' \
+   [[ "$(head -n 2 "$4")" == "build --release --locked -p arc-cli --target-dir $5/target"$'"'"'\n'"'"'"key unset" ]]' \
   _ "$rc" "$(st $A)" "$(st $B)" "$t/cargo.log" "$repo"
 check "B5 sweep.json records the identity (HEAD, the copy's SHA-256), head = that revision, dirty false" \
   test "$(js 'doc["arc"]["revision"] + " " + doc["arc"]["sha256"] + " " + doc["head"] + " " + str(doc["dirty"])')" = \
   "$(headrev) $stub_sha $(headrev) False"
 check "B5 the sweep's private copy is a regular owner-only file" bash -c '
-  [[ -f "$1/arc" && ! -L "$1/arc" ]] && cmp -s "$1/arc" "$2" &&
-  python3 -I -c "import os, stat, sys; sys.exit(stat.S_IMODE(os.lstat(sys.argv[1]).st_mode) != 0o700)" "$1/arc"' _ "$sw" "$t/bin/arc"
+  [[ -f "$1/arc.bin" && ! -L "$1/arc.bin" ]] && cmp -s "$1/arc.bin" "$2" &&
+  python3 -I -c "import os, stat, sys; sys.exit(stat.S_IMODE(os.lstat(sys.argv[1]).st_mode) != 0o700)" "$1/arc.bin"' _ "$sw" "$t/bin/arc"
 check "B5 every seed's run.json records the same identity" bash -c '
   for s in "$2" "$3"; do
     [[ "$(python3 -I -c "import json, sys; a = json.load(open(sys.argv[1]))[\"arc\"]; print(a[\"revision\"], a[\"sha256\"])" "$1/$s/run/run.json")" == "$4 $5" ]] || exit 1
@@ -615,17 +616,18 @@ check "B5 every seed's run.json records the same identity" bash -c '
 check "B5 each seed's showcase ran its run's copy of the handed binary (no second build)" bash -c \
   '[[ $1 == "$3/$4/run/arc" && $2 == "$3/$5/run/arc" ]]' _ "$(selfof "$A.build")" "$(selfof "$B.serve-03")" "$sw" "$A" "$B"
 check "B5 every variant solve ran the sweep's copy" bash -c \
-  '[[ $1 == "$3/arc" && $2 == "$3/arc" ]]' _ "$(selfof "$A.vsolve-02")" "$(selfof "$B.vsolve-05")" "$sw"
+  '[[ $1 == "$3/arc.bin" && $2 == "$3/arc.bin" ]]' _ "$(selfof "$A.vsolve-02")" "$(selfof "$B.vsolve-05")" "$sw"
 check "B5 a live sweep leaves the tree clean" clean
+check "B5 the build ran in the repository with CARGO_BUILD_TARGET unset (Codex r1a B2, B3)" grep -qx "cwd $repo target unset" "$t/cargo.log"
 last_a="$(solves "$A" | awk '{ print $NF }')" # solve-05: the last variant solve of seed A
 
 # a binary change or a moved HEAD before a paid step stops the sweep (exit 1) before that step
-reset; printf '%s\n' "printf '\\n# swapped\\n' >>'$t/sw/$((n + 1))/arc'" >"$t/ctl/$A.serve-07.hook"
+reset; printf '%s\n' "printf '\\n# swapped\\n' >>'$t/sw/$((n + 1))/arc.bin'" >"$t/ctl/$A.serve-07.hook"
 live --budget 50 "${seeds[@]}"
 check "B5 a swapped sweep copy stops the sweep before the next variant solve (exit 1, SHA-256 named, $B not run)" bash -c \
   '[[ $1 == 1 && $3 == "not run|" ]] && [[ -z "$(grep "vsolve" <<<"$2")" ]] && grep -qF "SHA-256" "$4"' \
   _ "$rc" "$(keys)" "$(st $B)" "$t/out"
-reset; printf '%s\n' "printf '\\n# swapped\\n' >>'$t/sw/$((n + 1))/arc'" >"$t/ctl/$A.v$last_a.hook"
+reset; printf '%s\n' "printf '\\n# swapped\\n' >>'$t/sw/$((n + 1))/arc.bin'" >"$t/ctl/$A.v$last_a.hook"
 live --budget 50 "${seeds[@]}"
 check "B5 a binary change between seeds stops the sweep before the next seed (exit 1, no call of $B)" bash -c \
   '[[ $1 == 1 && $3 == "not run|" ]] && [[ -z "$(grep "^$5\\." <<<"$2")" ]] && grep -qF "SHA-256" "$4"' \
@@ -664,7 +666,7 @@ reset; echo x >"$repo/notes.txt"
 sweep -- --replay "$t/rp" --out "$t/sw/b6" "${seeds[@]}"
 sw="$t/sw/b6"
 check "B6 replay sweep runs --arc on a dirty tree: no build, no copy, no identity" bash -c \
-  '[[ $1 == 0 && $2 == "$4/bin/arc" && $3 == "$4/bin/arc" ]] && [[ ! -e "$4/cargo.log" && ! -e "$5/arc" && ! -e "$5/$6/run/arc" ]]' \
+  '[[ $1 == 0 && $2 == "$4/bin/arc" && $3 == "$4/bin/arc" ]] && [[ ! -e "$4/cargo.log" && ! -e "$5/arc.bin" && ! -e "$5/$6/run/arc" ]]' \
   _ "$rc" "$(selfof "$A.build")" "$(selfof "$A.vsolve-02")" "$t" "$sw" "$A"
 check "B6 replay sweep.json has no arc field" test "$(js '"arc" in doc')" = False
 rm "$repo/notes.txt"
