@@ -51,6 +51,9 @@ tokio = { workspace = true, features = ["rt", "time"] }
 tracing-subscriber.workspace = true
 # The e2e test's store key at an explicit path (`StoreKey::at`).
 arc-build = { workspace = true, features = ["test-support"] }
+# The scripted container engine (`container::testing::FakeEngine`): a paid B with a checked
+# container build reaches Phase 5 (D74 a).
+arc-host = { workspace = true, features = ["llm", "test-support"] }
 # The paid fake client (`LlmClient::fake_paid`, guard required) for the budget test.
 arc-llm = { workspace = true, features = ["test-support"] }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "test-util", "time"] }

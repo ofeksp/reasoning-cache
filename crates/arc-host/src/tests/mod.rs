@@ -17,6 +17,7 @@ mod limits;
 #[cfg(feature = "llm")]
 mod llm;
 mod opt_profile;
+pub(crate) mod overflow;
 mod per_source;
 mod precheck;
 mod primitives;
