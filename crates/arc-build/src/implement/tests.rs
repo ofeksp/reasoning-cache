@@ -458,12 +458,18 @@ async fn root_data_carries_the_answer_contract_and_a_helpers_does_not() {
         // Review r1 Codex M4: shape is the outer structure, kind the leaf rule.
         "\"shape\" is the outer JSON structure (\"scalar\" one value, \"list\" an array, \
          \"table\" an array of arrays, \"record\" an object) and \"kind\" the rule for each leaf",
-        "\"money\" as 2.5 for \"$2.50\", \"percent\" as 25 for \"25%\"",
-        "is a JSON number within the bounds, never a formatted string (no currency sign, unit, \
-         padding or fixed decimals)",
+        // Review r2 (Codex m2, tests m1): the numeric clause as one string, so its subject
+        // ("A numeric leaf", not "Every leaf"), its four kinds and the JSON-number rule are
+        // all pinned together (this contains the tests reviewer's first added needle).
+        "A numeric leaf (\"integer\", \"number\", \"money\" as 2.5 for \"$2.50\", \"percent\" \
+         as 25 for \"25%\") is a JSON number within the bounds, never a formatted string (no \
+         currency sign, unit, padding or fixed decimals)",
         // Codex pre-ready r1 #3: a text leaf keeps its characters.
         "A \"text\" leaf is a string with every significant character kept (leading zeros \
          included)",
+        // Review r2 (tests m1): boolean and mixed leaves.
+        "A \"boolean\" leaf is true or false; a \"mixed\" leaf is a numeric or a text leaf by \
+         these rules",
         "\"answer_contract\"",
     ];
     let host = HostConfig::default();

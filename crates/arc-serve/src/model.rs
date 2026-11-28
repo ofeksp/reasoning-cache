@@ -43,8 +43,8 @@ final answer alone.";
 /// - the role guard: a change in who does what (a quantity or action moved between people) is a
 ///   difference;
 /// - the person-answer rule: when the question's unknown is a person or a name, or the answer
-///   must state a name (as a value, a key or a label), any change of a name is a difference (a
-///   cached root may return the seed's literal name).
+///   may contain a name (in a sentence, a value, a key or a label), any change of a name is a
+///   difference (a cached root may return the seed's literal name).
 pub(crate) const EQUIVALENCE_SYSTEM: &str = "You check whether a cached solution applies to a question. \
 The data section holds the user's question, a template with numbered slots, the values \
 extracted from the question for each slot with the slot's description, and the template \
@@ -58,8 +58,8 @@ with it, is not a difference, provided every quantity and action still belongs t
 person or role as before and the name itself does not enter the computation (its length or \
 spelling). A change in who does what is a difference: a quantity or an action moved from one \
 person to another (who pays, gives, receives or owns what) changes the question. When the \
-question's unknown is a person or a name, or the answer must state a name (as a value, a key \
-or a label), any change of a name is a difference. Reply with \
+question's unknown is a person or a name, or the answer may contain a name (in a sentence, a \
+value, a key or a label), any change of a name is a difference. Reply with \
 {\"same_question\": true, \"differences\": []} only when both hold; otherwise set \
 same_question to false and list each difference briefly (at most 8, one short sentence \
 each).";
