@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # gate-weight: 3
-# Tests for the sweep's seed set demo/seeds/ (slice M5/12 B1, B1h): the layout of every seed
-# (B1a), the question rules a regular expression can decide (B1c), a pronoun in every query
-# (B1d), the seven variants (B1e), the dev set (B1f), the caps (B1g), the README rows and the
-# end-of-file-fixer exclusion. The checker runs on the committed seeds, then on throwaway copies
+# Tests for the sweep's seed set demo/seeds/ (slice M5/12 B1, B1h; 12 to 16 seeds since M5/13
+# B1a): the layout of every seed (B1a), the question rules a regular expression can decide
+# (B1c), a pronoun in every query (B1d), the seven variants (B1e), the dev set (B1f), the caps
+# (B1g), the README rows and the end-of-file-fixer exclusion. The checker runs on the committed seeds, then on throwaway copies
 # with one defect each, which it must refuse (so a check that stopped checking fails here).
 # Then `scripts/showcase --check --demo-dir demo/seeds/<name>` over every seed (B1h's other half, B2c).
 # Run: scripts/tests/seeds.test.sh
@@ -97,8 +97,8 @@ def tsv(where, path, header):
     return [r for r in rows[1:] if len(r) == len(header)]
 
 names = sorted(n for n in os.listdir(seeds) if n != "README.md")
-if not 12 <= len(names) <= 15:
-    bad(f"{len(names)} seeds; B1a wants 12 to 15")
+if not 12 <= len(names) <= 16:
+    bad(f"{len(names)} seeds; B1a wants 12 to 16")
 readme = open(os.path.join(seeds, "README.md"), encoding="utf-8").read() \
     if os.path.isfile(os.path.join(seeds, "README.md")) else ""
 if not readme:
@@ -247,8 +247,10 @@ refuses "a seed without its README row" "no row in README.md" eval \
 refuses "a seed name outside [a-z0-9-]" "not a directory named" eval 'mv "$s" "$c/Bad_Name"'
 refuses "the end-of-file-fixer without demo/seeds/" "does not exclude demo/seeds/" eval \
   'perl -i -pe "s#demo/seeds/\|##" "$t/pc.yaml"'
-refuses "too few seeds" "seeds; B1a wants 12 to 15" eval \
+refuses "too few seeds" "1 seeds; B1a wants 12 to 16" eval \
   'for d in "$c"/*/; do [[ "$d" == "$s/" ]] || rm -rf "$d"; done'
+refuses "too many seeds" "17 seeds; B1a wants 12 to 16" eval \
+  'cp -R "$s" "$c/zz-extra" && printf "| \`zz-extra\` | x | x | x |\n" >>"$c/README.md"'
 
 # --- B1h's other half: every committed seed passes scripts/showcase's input check (B2c) -------
 n=0

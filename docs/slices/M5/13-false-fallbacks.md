@@ -8,7 +8,8 @@ and the serve gate (D4 accounting in 13a, T's equivalence prompt in 13b).
 **Reviewers:** spec, tests, rust, security, codex (both sub-slices).
 **Size:** 13a about 150 production lines (two `arc-build` checks with their feedback text, one
 `arc-serve` accounting rule, one report helper in `scripts/lib/`); 13b about 80 (prompt text, the
-answer contract in Phase 5's root data, fixture bookkeeping). Each fits one implementer context.
+answer contract in Phase 5's root data, fixture bookkeeping; plus B1a's seed files and two
+script-test bounds, data only). Each fits one implementer context.
 
 **One-way door:** no. No format, WIT or trust-boundary change: 13a only refuses more at build time
 and partners two spellings of one unvalued word at serve; 13b changes prompt text (reversible).
@@ -58,10 +59,10 @@ the causes the data shows, without any change that can create a wrong hit.
   affects is regenerated with its free generator):** causes 1, 2 (the
   build-time guarantee), 5 (test-average) and 6. Expected: about 10 hits recovered (fuel-trip 5,
   lake-cycle 4-5, test-average 1) and 3 hits reclassified from `unparsed` to `correct`.
-- **13b, prompt changes:** causes 3, 5 (soup-lentils), plus the up-front statements matching
+- **13b, prompt changes:** cause 3 (cause 5's soup-lentils part, B3, dropped in review), plus the up-front statements matching
   13a's checks (so B passes them at the first try; until 13b, a root that formats its answer
-  costs one failing try). Expected: about 9 more (7 names/pronouns, 2 soup-lentils). Cause 4 is
-  held for the manager's decision (B2 below). It changes B's Phase 3-5 requests and T's equivalence
+  costs one failing try). Expected: about 7 more (names/pronouns; B3's 2 soup-lentils dropped). Cause 4 stays
+  (B2 below: the manager kept today's rule, 2026-11-28). It changes B's Phase 4-5 requests and T's equivalence
   request, so the real recordings `crates/arc-cli/tests/fixtures/mvp/` (the showcase run that
   `e2e_mvp` replays) and `crates/arc-build/tests/fixtures/q6_spike/` go stale: 13b needs the
   manager's paid re-record before merge (13b Fixtures).
@@ -112,32 +113,60 @@ leaves the root's output form, the answer check and T's prompt unspecified; the 
   argument below.
 
 ## Acceptance criteria: 13b
-- [ ] **B1 (cause 3).** T's equivalence prompt states that another person's name, with pronouns
-  and gendered words changed consistently with it, is not a difference, provided every quantity
-  still belongs to the same person or role; and that a change in who does what (quantities or
-  actions moved between people) is a difference. Nothing else in the prompt's two checks changes.
+- [ ] **B1 (cause 3).** T's equivalence prompt states that another person's name, with the
+  pronouns and gendered words that refer to that person changed consistently with it, is not a
+  difference, provided every quantity and action still belongs to the same person or role and
+  the name itself does not enter the computation (its length or spelling; Codex r1 B2); that a
+  change in who does what (quantities or actions moved between people) is a difference; and that
+  when the question's unknown is a person or a name, or the answer may contain a name (in a
+  sentence, a value, a key or a label; Codex r2, implementer and lead), any change of a name is a difference
+  (Codex pre-ready r1; review r1 spec m1/m2, rust m1). Nothing else in the prompt's two checks
+  changes. The prompt's doc comment names all three rules.
   The sweep's seed set gains at least one near-miss variant that differs from its seed only by
   moving quantities or actions between two named people (spec review: the sweep has no negative
   case for the guard); a hit on it in the manager's live sweep blocks 13b.
-- [ ] **B2 (cause 4): held, not in 13b unless the manager decides otherwise.** Spec review
-  (major, walked): admitting the bound as an untested value can serve a finite wrong answer at
-  0 (a default branch, a `max`), which Stage 2 never tests, so it loosens the parameter check.
-  Options for the manager: (i) keep today's rule (4 false fallbacks stay); (ii) the prompt text
-  below with that residual recorded as an accepted loosening; (iii) the prompt text plus a serve
-  rule that an untested tuple with a value at a contract bound falls back (a new reason code, so
-  a serve-record change: its own slice). The prompt text for (ii)/(iii): Phase 3's prompt states that a restriction excluding only a bound itself
-  ("positive", "more than 0", "non-zero" for a quantity that cannot be negative) is written as
-  that inclusive bound (`min 0`) in the contract and kept in `valid_range`, and does not by itself
-  set `other_conditions`; every other restriction keeps today's rule.
-- [ ] **B3 (cause 5, soup-lentils).** Phase 3's prompt states that the reference amount of a rate
-  or price ("per 100 grams", "every 3 hours") is a parameter like any other value a similar
-  problem could change.
+  **B1a (the variant, lead 2026-11-28).** No existing seed has one: in painting-rooms the answer
+  depends only on the two rates' sum, so a swap cannot change it, and every other seed has one
+  person. 13b adds a 16th seed in the showcase layout under `demo/seeds/` with two named people
+  and one directed action between them that the template cannot carry as a value (who pays
+  whom), e.g. "Ben has 45 dollars. Ana pays him 7 dollars for a book and 12 dollars for a lamp.
+  How many dollars does Ben have now?" Its `near miss` variant keeps every name and number and
+  reverses who does the action (e.g. "... He pays Ana 7 dollars ..."), so the right answer
+  changes (64 against 26) while D3 and D4 pass and only T's equivalence check can refuse it; its
+  `subject` variant renames both people with their pronouns, consistently, word for word in
+  place (B1's positive case with two names). The seed follows every rule in
+  `demo/seeds/README.md` and `scripts/tests/seeds.test.sh` (the seed itself needs no relation
+  between its quantities: the asked person only receives); the README gets its row and says
+  that this seed's near miss moves an action between people. `seeds.test.sh`'s count bound goes
+  from 12-15 to 12-16 (M5/12 B1a amended here) and `sweep-report.test.sh`'s committed-seeds
+  total becomes `$144.00 (16 seeds)`.
+- [x] **B2 (cause 4): decided, not in 13b.** The manager chose option (i), keep today's rule, on
+  2026-11-28: (ii) admits a possible wrong hit at a bound value (spec review, major, walked:
+  a finite answer at 0 from a default branch or a `max`, which Stage 2 never tests), and (iii)
+  is a later follow-up, "serve fallback for untested values at a bound" (After MVP; a new
+  reason code, so a serve-record change). The 4 `unchecked-condition` fallbacks stay. Phase 3's
+  prompt keeps its current text on bounds and `other_conditions`. D72 (b) records the decision.
+- [x] **B3 (cause 5, soup-lentils): dropped in review round 1 (security major, ran).** Making a
+  rate's reference amount a parameter turns today's D4 refusal of a changed amount ("per 250
+  grams" against a literal "per 100 grams") into a fast accept, and nothing at build time runs
+  the root on any value but the seed's (Stage 2 re-extracts the seed query each round,
+  `root.rs`), so a root that hard-codes `/100` passes every check and serves a wrong answer
+  without a T call. The original wrong-hit argument's claim that Stage 2 with J checks this was
+  wrong. B3 waits for M6's build-time variant check (a root run on other values); the 2
+  soup-lentils fallbacks stay. Phase 3's prompt keeps today's text.
 - [ ] **B4 (with A3).** Phase 4's prompt states that the root stores exactly one output, the final
   answer.
 - [ ] **B5 (with A1).** Phase 5's data for the root carries the answer contract (kind, shape,
-  bounds), and the prompt states that the root stores the answer as a JSON value of that kind,
-  never a formatted string (no currency sign, unit, padding or fixed decimals).
-- [ ] **D72 (b)** records B1-B5 with the wrong-hit argument below.
+  bounds), and the prompt states that the root stores the answer as a JSON value of that
+  contract: `shape` is the outer JSON structure (scalar, list, table, record) and `kind` the rule
+  for each leaf (Codex r1 M4); a numeric leaf is a JSON number within the bounds, never a
+  formatted string (no currency sign, unit, padding or fixed decimals); a `text` leaf is a string
+  with every significant character kept (leading zeros included; Codex pre-ready r1, spec m3).
+- [ ] **B6 (13a follow-up, tests N1 on #256).** A test pins `other_outputs_refusal`'s list at
+  exactly `MAX_LISTED_OUTPUTS` (4) extra outputs: all 4 listed and no "and 0 more"; a fifth is
+  counted ("and 1 more"). It kills the surviving `>` to `>=` mutant at `implement.rs`. The
+  feedback text itself does not change.
+- [ ] **D72 (b)** records B1, B4, B5, the B2 decision, B3's drop and the new seed, with the wrong-hit argument below.
 - [ ] **13b Fixtures.** The PR states which recorded fixtures the changed requests invalidate. The
   Q6 recording is deleted as M5/11 did (its live test is ignored; the manager re-records it,
   D65). `e2e_mvp`'s fixture is replaced by the manager's re-record on the PR head (approval
@@ -166,12 +195,19 @@ leaves the root's output form, the answer check and T's prompt unspecified; the 
 - **B1:** the guard keeps role changes a difference. None of the 15 near misses differs by a name
   or pronoun. Residual: T is a model; a two-person role swap stated only through pronouns relies
   on T applying the guard. The sweep's near-miss and two-person seeds (painting-rooms) check it.
-- **B2 (held):** the only newly admitted untested value is the bound itself (e.g. 0). A root that
-  divides by it produces a non-finite number or traps, which fail closed; but a finite result at
-  the bound (a default branch, a `max`) is untested and can be wrong. Hence the hold.
-- **B3:** D4 still refuses any value T computes instead of copying; a new parameter adds the same
-  generic risk as every parameter (a root hard-coding a value instead of loading it), which Stage
-  2 with J checks today and M6's build-time variant check will tighten.
+- **B2 (not taken, manager 2026-11-28):** the only newly admitted untested value would be the
+  bound itself (e.g. 0). A root that divides by it produces a non-finite number or traps, which
+  fail closed; but a finite result at the bound (a default branch, a `max`) is untested and can
+  be wrong. Hence option (i): nothing changes.
+- **B1a, B6:** a seed and a test; no serve or build path changes.
+- **B3 (dropped, review round 1):** a new parameter adds the generic risk of every parameter, a
+  root hard-coding the seed's value instead of loading it, and no build check runs the root on
+  another value (Stage 2 re-extracts the seed query), so a changed reference amount, which D4
+  refuses today, would fast-accept a wrong answer. It waits for M6's build-time variant check.
+- **B1's person-answer rule** only adds refusals. Residual (Codex r1 B1, pre-existing): a name
+  in a text slot that a root hard-codes (returns the seed's name) is invisible to T, which sees
+  the new name in both question and rendering; this is the generic hard-coded-parameter risk
+  above, unchanged by 13b, for M6's variant check.
 - **B4, B5:** state 13a's checks to B; no new acceptance path.
 
 ## Bounds
@@ -195,7 +231,7 @@ leaves the root's output form, the answer check and T's prompt unspecified; the 
   against a template without `score` is still unexplained (A4).
 - 13a scripts: `scripts/tests/sweep-report.test.sh` cases for A5's examples.
 - 13b: request-content tests that T's equivalence request carries B1's rule and its role guard,
-  Phase 3's carries B3 (and B2 if the manager picks it), Phase 4's B4, and the root's Phase 5 request the answer contract
+  Phase 4's B4 (B2 not taken, B3 dropped), and the root's Phase 5 request the answer contract
   and B5's rule (a non-root function's request does not carry the contract). The behaviour is
   checked by the manager's live sweep, not by tests (no live calls in tests).
 

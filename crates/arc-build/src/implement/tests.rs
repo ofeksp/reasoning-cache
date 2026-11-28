@@ -445,6 +445,106 @@ async fn root_runs_with_parameters() {
     assert_eq!(d["parameters"][0]["description"], json!(MORNING));
 }
 
+/// M5/13 B5 (D72 b): the root's Phase 5 data carries Phase 3's answer contract (kind, shape,
+/// bounds) as `answer_contract`, inside the data section, and the system prompt says the root
+/// stores the answer as a JSON value of that contract: `shape` the outer structure, `kind` the
+/// rule for each leaf; numeric leaves are JSON numbers within the bounds, text leaves keep
+/// every character. A `text`/`list` root gets its own contract. A helper's data has no
+/// contract (serve returns only the root's output).
+#[tokio::test]
+async fn root_data_carries_the_answer_contract_and_a_helpers_does_not() {
+    const B5: [&str; 6] = [
+        "The root stores the answer as a JSON value of that contract",
+        // Review r1 Codex M4: shape is the outer structure, kind the leaf rule.
+        "\"shape\" is the outer JSON structure (\"scalar\" one value, \"list\" an array, \
+         \"table\" an array of arrays, \"record\" an object) and \"kind\" the rule for each leaf",
+        // Review r2 (Codex m2, tests m1): the numeric clause as one string, so its subject
+        // ("A numeric leaf", not "Every leaf"), its four kinds and the JSON-number rule are
+        // all pinned together (this contains the tests reviewer's first added needle).
+        "A numeric leaf (\"integer\", \"number\", \"money\" as 2.5 for \"$2.50\", \"percent\" \
+         as 25 for \"25%\") is a JSON number within the bounds, never a formatted string (no \
+         currency sign, unit, padding or fixed decimals)",
+        // Codex pre-ready r1 #3: a text leaf keeps its characters.
+        "A \"text\" leaf is a string with every significant character kept (leading zeros \
+         included)",
+        // Review r2 (tests m1): boolean and mixed leaves.
+        "A \"boolean\" leaf is true or false; a \"mixed\" leaf is a numeric or a text leaf by \
+         these rules",
+        "\"answer_contract\"",
+    ];
+    let host = HostConfig::default();
+    let env = env_with(
+        &host,
+        &host,
+        &[(MULTIPLY_DESC, MULTIPLY_RS), (ADD_DESC, ADD_RS)],
+    );
+    // An answer contract no parameter shares (integer, 0 to 40; the seed answer is 36), so a
+    // parameter's contract sent in its place fails the test (Codex r1 minor).
+    let mut a = analysis();
+    a.contracts.answer = Contract {
+        kind: crate::artifacts::Kind::Integer,
+        shape: crate::artifacts::Shape::Scalar,
+        min: Some(0.into()),
+        max: Some(40.into()),
+    };
+    assert!(!a.contracts.parameters.contains(&a.contracts.answer));
+    let (b_fake, j_fake) = (
+        Arc::new(FakeTransport::new()),
+        Arc::new(FakeTransport::new()),
+    );
+    script(&b_fake, &[&json!({"source": ENTRY_RS}).to_string()]);
+    script(&j_fake, &[PASS]);
+    let b = builder_with(&b_fake, RoleConfigs::defaults(), cfg(5, 2));
+    let j = judge_with(&b, &j_fake, cfg(5, 2));
+    b.implement(&a, TRANSCRIPT, "total", &env, &j, &mut env.library())
+        .await
+        .unwrap();
+    let reqs = b_fake.requests();
+    let d = data(&reqs[0]);
+    assert_eq!(d["function"]["root"], json!(true));
+    assert_eq!(
+        d["answer_contract"],
+        json!({"kind": "integer", "shape": "scalar", "min": 0, "max": 40})
+    );
+    let system = system_text(&reqs[0]);
+    for needle in B5 {
+        assert!(system.contains(needle), "{needle} not in: {system}");
+    }
+
+    // A text list answer (review r1, Codex M4): its contract is sent as is, no bounds, and the
+    // same prompt states the shape and leaf rule. The integer root fails A1 on this contract,
+    // so only the first request matters here.
+    a.contracts.answer = Contract {
+        kind: crate::artifacts::Kind::Text,
+        shape: crate::artifacts::Shape::List,
+        min: None,
+        max: None,
+    };
+    let b_fake = Arc::new(FakeTransport::new());
+    script(&b_fake, &[&json!({"source": ENTRY_RS}).to_string()]);
+    let b = builder_with(&b_fake, RoleConfigs::defaults(), cfg(1, 0));
+    let j = judge_with(&b, &Arc::new(FakeTransport::new()), cfg(1, 0));
+    let _ = b
+        .implement(&a, TRANSCRIPT, "total", &env, &j, &mut env.library())
+        .await;
+    let reqs = b_fake.requests();
+    let d = data(&reqs[0]);
+    assert_eq!(
+        d["answer_contract"],
+        json!({"kind": "text", "shape": "list", "min": null, "max": null})
+    );
+    let system = system_text(&reqs[0]);
+    for needle in B5 {
+        assert!(system.contains(needle), "{needle} not in: {system}");
+    }
+
+    let (r, reqs) = implement("add", &[&add_reply()], cfg(5, 0), &self::env()).await;
+    r.unwrap();
+    let d = data(&reqs[0]);
+    assert_eq!(d["function"]["root"], json!(false));
+    assert!(d.get("answer_contract").is_none(), "{d}");
+}
+
 /// M5/13 A1 (D72 a, the sweep's fuel-trip): a root candidate whose answer on the seed values
 /// breaks the answer contract (here the string `"36.00"` for a `number` answer) is not sent to
 /// J; B's next try gets feedback naming the contract and the value, and a candidate storing
@@ -2608,6 +2708,39 @@ async fn the_build_cap_is_checked_before_each_build() {
         },
         other => panic!("expected the build cap, got {other:?}"),
     }
+}
+
+/// M5/13 B6 (#256 tests N1): exactly `MAX_LISTED_OUTPUTS` (4) extra outputs are all listed,
+/// with no "and 0 more"; a fifth is counted ("and 1 more") and not listed.
+#[test]
+fn other_outputs_feedback_lists_exactly_four_without_a_count() {
+    assert_eq!(MAX_LISTED_OUTPUTS, 4);
+    let mut function = analysis().plan.functions[0].clone();
+    function.outputs = vec!["the answer".into()];
+    let run = |n: usize| {
+        let mut m = serde_json::Map::new();
+        m.insert("the answer".into(), json!(1));
+        for i in 0..n {
+            m.insert(format!("extra {i}"), json!(i));
+        }
+        CandidateRun {
+            description: function.description.clone(),
+            inputs: json!({}),
+            outputs: Value::Object(m),
+            narration: vec![],
+        }
+    };
+    let four = other_outputs_feedback(&function, &run(4)).unwrap().message;
+    for i in 0..4 {
+        assert!(four.contains(&format!("extra {i}")), "{four}");
+    }
+    assert!(!four.contains("more"), "{four}");
+    let five = other_outputs_feedback(&function, &run(5)).unwrap().message;
+    for i in 0..4 {
+        assert!(five.contains(&format!("extra {i}")), "{five}");
+    }
+    assert!(five.contains("and 1 more"), "{five}");
+    assert!(!five.contains("extra 4"), "{five}");
 }
 
 mod prompt_cache;

@@ -21,7 +21,11 @@ were written; no answer is committed).
 The seven variants of every seed, in this order: `same` (byte-equal to the query), `new
 numbers` (every number changed, wording kept), `reworded`, `both`, `subject` (only the subject's
 pronoun, or its name and pronoun, changed), `near miss` (same numbers, a different quantity
-asked) and `unrelated` (another domain). `dev.tsv` has 6 `pass` rows (the seed's question type
+asked) and `unrelated` (another domain). One seed differs (M5/13 B1a): `book-payment`'s near
+miss keeps the same unknown and moves an action between people (Ben pays Ana instead of Ana
+paying Ben), the negative case for T's name rule and its role guard (D72 b), and its subject
+variant renames both people with their pronouns, word for word in place (the rule's positive
+case with two names). `dev.tsv` has 6 `pass` rows (the seed's question type
 with other numbers and wording) and 4 `miss` rows (other domains), none equal to a variant.
 
 | seed | shape | 3 or more functions expected (named intermediate quantities) | subject variant changes |
@@ -41,3 +45,4 @@ with other numbers and wording) and 4 `miss` rows (other domains), none equal to
 | `garden-fence` | multi-step arithmetic (a perimeter, fencing priced per metre, a gate) | yes: perimeter, fencing cost, total cost | he to she |
 | `nurse-shifts` | rates or work (pay for two kinds of shifts) | yes: weekday hours, weekday pay, weekend pay, total pay | she to he |
 | `coffee-blend` | percentages (the share of a mixture) | not claimed | her to his |
+| `book-payment` | multi-step arithmetic between two people (who pays whom); its near miss moves an action between people (M5/13 B1a) | not claimed | Ben, him and Ana to Rosa, her and Omar |

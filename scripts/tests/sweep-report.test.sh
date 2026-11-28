@@ -277,7 +277,7 @@ case "$out" in *'e0 $9.50'*) ok "B6a E = 0: \$9.50" ;; *) fail "B6a E = 0: $out"
 case "$out" in *'up $8.01'*) ok "B6a rounded up to the cent (\$8.000001 -> \$8.01)" ;; *) fail "B6a round up: $out" ;; esac
 case "$out" in *'total $26.51 (3 seeds)'*) ok "B6a the total" ;; *) fail "B6a total: $out" ;; esac
 out="$(cd "$root" && rep cost 2>&1)" || true
-case "$out" in *'total $135.00 (15 seeds)'*) ok "B6b the committed seeds: \$135.00 for 15 seeds" ;; *) fail "B6b committed seeds: $out" ;; esac
+case "$out" in *'total $144.00 (16 seeds)'*) ok "B6b the committed seeds: \$144.00 for 16 seeds" ;; *) fail "B6b committed seeds: $out" ;; esac
 mk_seed "$t/s/bad" "${std/SERVE_COUNT=7/SERVE_COUNT=13}" 1
 rc=0 && out="$(rep cost "$t/s/bad" 2>&1)" || rc=$?
 if ((rc == 2)); then ok "B6a a bad caps.env is refused (exit 2)"; else fail "B6a bad caps.env: exit $rc, $out"; fi

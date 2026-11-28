@@ -252,6 +252,33 @@ async fn request_uses_builder_role() {
     assert!(data_section(&texts(&reqs[1])[0].1).contains("\"expected_output\""));
 }
 
+/// M5/13 B4 (D72 b): Phase 4's request says the root stores exactly one output, the final
+/// answer (13a's A3 plan check, stated up front), in Phase 4's system prompt only. B3 was
+/// dropped in review round 1, so no phase's prompt makes a rate's reference amount a slot.
+#[tokio::test]
+async fn phase4_request_states_the_one_output_rule() {
+    const B4: &str = "The root stores exactly one output, the final answer: its \"outputs\" \
+                      lists that one value and nothing else";
+    let fake = Arc::new(FakeTransport::new());
+    script(&fake, &[ISO, DECOMP, PARAMS, PLAN]);
+    builder(&fake, retries(0))
+        .analyze(QUERY, TRANSCRIPT, &[])
+        .await
+        .unwrap();
+    let reqs = fake.requests();
+    assert_eq!(reqs.len(), 4);
+    let systems: Vec<String> = reqs.iter().map(system_text).collect();
+    assert!(systems[3].contains(B4), "B4 not in: {}", systems[3]);
+    for (i, s) in systems.iter().enumerate() {
+        assert_eq!(s.contains(B4), i == 3, "B4 in phase {}", i + 1);
+        assert!(
+            !s.contains("reference amount"),
+            "B3 is dropped: phase {}",
+            i + 1
+        );
+    }
+}
+
 #[tokio::test]
 async fn later_phases_receive_earlier_artifacts() {
     let fake = Arc::new(FakeTransport::new());

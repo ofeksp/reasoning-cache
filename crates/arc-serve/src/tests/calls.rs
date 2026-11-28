@@ -447,6 +447,49 @@ async fn only_same_with_no_differences_serves() {
     assert_eq!(req.messages[0].role, MessageRole::User);
 }
 
+/// M5/13 B1 (D72 b): T's equivalence request tells T that a renamed person (pronouns and
+/// gendered words following the name) is no difference while every quantity keeps its person
+/// or role, and keeps the guard: who does what (quantities or actions moved between people) is
+/// a difference. Both rules sit in the system prompt, outside the data section.
+#[tokio::test]
+async fn the_equivalence_request_carries_the_name_rule_and_its_role_guard() {
+    let (_, fake) = verdict(t_reply(
+        r#"{"same_question": true, "differences": []}"#,
+        "end_turn",
+    ))
+    .await;
+    let req = fake.last_request().unwrap();
+    let system = serde_json::to_string(&req.system).unwrap();
+    for needle in [
+        // The name rule.
+        "Another name for a person, with the pronouns and gendered words that refer to that \
+         person changed consistently with it, is not a difference",
+        "provided every quantity and action still belongs to the same person or role as before",
+        // The name must not be an input of the computation (review r1, Codex B2).
+        "and the name itself does not enter the computation (its length or spelling)",
+        // The role guard.
+        "A change in who does what is a difference",
+        "a quantity or an action moved from one person to another (who pays, gives, receives \
+         or owns what) changes the question",
+        // A person as the answer (Codex pre-ready r1; review r1 spec m2): a cached root may
+        // return the seed's name, so a rename is a difference there.
+        // Codex r2 B1 (spec B1 as amended): the answer may contain a name anywhere, a sentence
+        // included, so one contiguous needle pins the whole rule.
+        "When the question's unknown is a person or a name, or the answer may contain a name \
+         (in a sentence, a value, a key or a label), any change of a name is a difference",
+        // The two checks are still there.
+        "Each value is exactly the quantity or name its description names",
+        "ask for the same unknown",
+    ] {
+        assert!(system.contains(needle), "{needle} not in: {system}");
+    }
+    let user = serde_json::to_string(&req.messages).unwrap();
+    assert!(
+        !user.contains("who does what"),
+        "the rule is not data: {user}"
+    );
+}
+
 #[tokio::test]
 async fn equivalence_verdicts_map_to_reasons() {
     let long = "x".repeat(257);

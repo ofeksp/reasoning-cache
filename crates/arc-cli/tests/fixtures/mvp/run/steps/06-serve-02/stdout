@@ -1,35 +1,25 @@
 outcome hit
-entry Compute the total profit over the whole period by multiplying the daily profit by the number of days the stand is open
+entry Compute total profit over the period by multiplying daily profit by the number of days open
 template A lemonade stand is open for {{1}} days. Each day it sells {{2}} cups of lemonade at {{3}} dollars per cup and {{4}} cookies at {{5}} dollars per cookie, and it spends {{6}} dollars on supplies. How much profit, in dollars, does the stand make over the whole period?
 scores best=0.96527505 (entry 0) runner-up=none margin=n/a
 values [4,60,2.5,15,3,25]
 answer total profit over the whole period in dollars = 680
 coverage extrapolated
 result total profit over the whole period in dollars = 680
-narration Inputs: open 4 days; each day 60 cups of lemonade at $2.5, 15 cookies at $3, supply cost $25
-narration Inputs: 60 cups of lemonade at $2.5 each, 15 cookies at $3 each, daily supply cost $25
-narration Inputs: 60 cups of lemonade at $2.5 each, 15 cookies at $3 each
-narration Computing daily lemonade revenue from quantity 60 and price $2.5
+narration Open 4 days; lemonade: 60 cups per day at $2.5; cookies: 15 per day at $3; daily supply cost $25
+narration Lemonade: 60 cups per day at $2.5; cookies: 15 per day at $3; daily supply cost $25
+narration Lemonade: 60 cups per day at $2.5 each; cookies: 15 per day at $3 each
 narration Quantity sold per day: 60; price per unit: $2.5
 narration Daily revenue = 60 × $2.5 = $150
-narration The revenue 150 is a whole number, stored as an integer
-narration Storing daily revenue from the item: 150 dollars
+narration Stored daily revenue for the product: $150
 narration Daily lemonade revenue = 60 × $2.5 = $150
-narration Computing daily cookie revenue from quantity 15 and price $3
 narration Quantity sold per day: 15; price per unit: $3
 narration Daily revenue = 15 × $3 = $45
-narration The revenue 45 is a whole number, stored as an integer
-narration Storing daily revenue from the item: 45 dollars
+narration Stored daily revenue for the product: $45
 narration Daily cookie revenue = 15 × $3 = $45
 narration Total daily revenue = $150 + $45 = $195
-narration The total 195 is a whole number, stored as an integer
-narration Storing total daily revenue: 195 dollars
-narration Total daily revenue from the callee: $195
+narration Total daily revenue: $195
 narration Daily profit = $195 - $25 = $170
-narration The profit 170 is a whole number, stored as an integer
-narration Storing daily profit: 170 dollars
-narration Daily profit from the callee: $170
+narration Daily profit: $170
 narration Total profit = $170 × 4 days = $680
-narration The total 680 is a whole number, stored as an integer
-narration Storing total profit over the whole period: 680 dollars
-cost total=$0.000150 target=$0.000150
+cost total=$0.000149 target=$0.000149

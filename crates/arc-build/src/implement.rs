@@ -853,7 +853,10 @@ impl Target<'_> {
 
     /// B's data section (D39 e, D41 b): the function, its callees, the transcript, the
     /// template and parameters, the previous candidate (already bounded) and its feedback,
-    /// and the shown reuse candidates with the dropped count.
+    /// and the shown reuse candidates with the dropped count. For the root only, Phase 3's
+    /// answer contract (`answer_contract`: kind, shape, bounds; §2.2.1 Phase 5, M5/13 B5,
+    /// D72 b), the rule 13a's A1 checks its answer against; helpers get none, since serve
+    /// returns only the root's output.
     fn data(
         &self,
         previous: Option<&Value>,
@@ -864,7 +867,7 @@ impl Target<'_> {
         let mut function = spec(self.function);
         function["root"] = json!(self.root);
         let callees: Vec<Value> = self.callees().map(spec).collect();
-        json!({
+        let mut data = json!({
             "function": function,
             "callees": callees,
             "transcript": self.transcript,
@@ -874,7 +877,11 @@ impl Target<'_> {
             "feedback": problems,
             "reuse_candidates": reuse,
             "reuse_dropped": dropped,
-        })
+        });
+        if self.root {
+            data["answer_contract"] = json!(self.analysis.contracts.answer);
+        }
+        data
     }
 
     /// D39 (a), D41 (c): a non-blank source or the description of one of the `offered` reuse

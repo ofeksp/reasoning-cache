@@ -108,7 +108,8 @@ values in this input must meet them. A percent slot counts as its value / 100 (3
 parameter or between several, that the kinds, bounds and listed conditions cannot express \
 (e.g. \"a multiple of 5\").";
 
-/// Phase 4 task.
+/// Phase 4 task (§2.2.1 Phase 4). M5/13 B4 (D72 b) states 13a's plan check up front: the root
+/// stores exactly one output, the final answer.
 pub const PLANNING: &str = "\
 Phase 4, planning. Plan the functions that implement the computation, at the granularity given \
 in the data: \"fine\" is about one function per leaf operation, \"medium\" groups related \
@@ -122,10 +123,13 @@ the values it stores) and \"calls\" (array of strings: ids of the functions it c
 - \"order\" (array of strings): every id exactly once, bottom-up: each function after all the \
 functions it calls, ending with the root.
 - \"root\" (string): the id of the entry function; no function calls it, and every function \
-is reachable from it.";
+is reachable from it. The root stores exactly one output, the final answer: its \"outputs\" \
+lists that one value and nothing else.";
 
 /// Phase 5 task: B writes, or reuses, one planned function as one Rust file (§2.2.1 Phase 5,
-/// D39, D41; the contract is `docs/caches/README.md`).
+/// D39, D41; the contract is `docs/caches/README.md`). M5/13 B5 (D72 b): the root stores its
+/// answer as a JSON value of the answer contract, which its data carries: `shape` is the outer
+/// structure, `kind` the rule for each leaf (13a's A1 check, stated up front).
 pub const IMPLEMENT: &str = "\
 Phase 5, implementation. Write the function described in \"function\" of the data as one Rust \
 source file. The data also holds the functions it may call (\"callees\"), S's solution \
@@ -149,6 +153,15 @@ writeln, matches, assert family, panic, unreachable, json, concat, stringify. No
 extern, no macro definitions, no inner attributes, no include or env macros. There is no \
 filesystem, network, environment, clock or randomness.
 - Emit integral results as JSON integers.
+- When \"function\" has \"root\": true, the data also holds \"answer_contract\", the kind, shape \
+and bounds of the final answer. The root stores the answer as a JSON value of that contract: \
+\"shape\" is the outer JSON structure (\"scalar\" one value, \"list\" an array, \"table\" an \
+array of arrays, \"record\" an object) and \"kind\" the rule for each leaf. A numeric leaf \
+(\"integer\", \"number\", \"money\" as 2.5 for \"$2.50\", \"percent\" as 25 for \"25%\") is a \
+JSON number within the bounds, never a formatted string (no currency sign, unit, padding or \
+fixed decimals). A \"text\" leaf is a string with every significant character kept (leading \
+zeros included). A \"boolean\" leaf is true or false; a \"mixed\" leaf is a numeric or a text \
+leaf by these rules.
 Reuse: \"reuse_candidates\" lists the closest functions already accepted in this build \
 (description, inputs, outputs, source; a long source is cut, and \"reuse_dropped\" counts \
 candidates left out). If one already computes exactly what \"function\" describes, reply with \

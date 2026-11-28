@@ -1,31 +1,25 @@
 outcome hit
-entry Compute the total profit over the whole period by multiplying the daily profit by the number of days the stand is open
+entry Compute total profit over the period by multiplying daily profit by the number of days open
 template A lemonade stand is open for {{1}} days. Each day it sells {{2}} cups of lemonade at {{3}} dollars per cup and {{4}} cookies at {{5}} dollars per cookie, and it spends {{6}} dollars on supplies. How much profit, in dollars, does the stand make over the whole period?
 scores best=0.9426149 (entry 0) runner-up=none margin=n/a
 values [3,50,1.25,12,1.5,20]
 answer total profit over the whole period in dollars = 181.5
 coverage extrapolated
 result total profit over the whole period in dollars = 181.5
-narration Inputs: open 3 days; each day 50 cups of lemonade at $1.25, 12 cookies at $1.5, supply cost $20
-narration Inputs: 50 cups of lemonade at $1.25 each, 12 cookies at $1.5 each, daily supply cost $20
-narration Inputs: 50 cups of lemonade at $1.25 each, 12 cookies at $1.5 each
-narration Computing daily lemonade revenue from quantity 50 and price $1.25
+narration Open 3 days; lemonade: 50 cups per day at $1.25; cookies: 12 per day at $1.5; daily supply cost $20
+narration Lemonade: 50 cups per day at $1.25; cookies: 12 per day at $1.5; daily supply cost $20
+narration Lemonade: 50 cups per day at $1.25 each; cookies: 12 per day at $1.5 each
 narration Quantity sold per day: 50; price per unit: $1.25
 narration Daily revenue = 50 × $1.25 = $62.5
-narration Storing daily revenue from the item: 62.5 dollars
+narration Stored daily revenue for the product: $62.5
 narration Daily lemonade revenue = 50 × $1.25 = $62.5
-narration Computing daily cookie revenue from quantity 12 and price $1.5
 narration Quantity sold per day: 12; price per unit: $1.5
 narration Daily revenue = 12 × $1.5 = $18
-narration The revenue 18 is a whole number, stored as an integer
-narration Storing daily revenue from the item: 18 dollars
+narration Stored daily revenue for the product: $18
 narration Daily cookie revenue = 12 × $1.5 = $18
 narration Total daily revenue = $62.5 + $18 = $80.5
-narration Storing total daily revenue: 80.5 dollars
-narration Total daily revenue from the callee: $80.5
+narration Total daily revenue: $80.5
 narration Daily profit = $80.5 - $20 = $60.5
-narration Storing daily profit: 60.5 dollars
-narration Daily profit from the callee: $60.5
+narration Daily profit: $60.5
 narration Total profit = $60.5 × 3 days = $181.5
-narration Storing total profit over the whole period: 181.5 dollars
-cost total=$0.000252 target=$0.000252
+cost total=$0.000268 target=$0.000268
