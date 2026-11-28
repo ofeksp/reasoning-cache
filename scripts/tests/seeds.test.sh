@@ -182,6 +182,13 @@ for name in names:
                 bad(f"{name}: the near miss no longer reverses who gives through the pronouns alone")
             if not texts["near miss"].endswith("How many dollars does Leo have now?"):
                 bad(f"{name}: the near miss asks another unknown")
+            # and nothing else changes: each is the seed with only those words substituted
+            # (Codex 13c r2 #2)
+            swapped = query.replace("She gives him", "He gives her")
+            if texts["subject"] != swapped.replace("Leo", "Rosa").replace("Mia", "Omar"):
+                bad(f"{name}: the subject variant changes more than the names and pronouns")
+            if texts["near miss"] != swapped:
+                bad(f"{name}: the near miss changes more than the pronouns")
     dev = tsv(f"{name}/dev.tsv", os.path.join(d, "dev.tsv"), ["label", "question"])
     labels = [r[0] for r in dev]
     if len(dev) != 10 or labels.count("pass") != 6 or labels.count("miss") != 4:
@@ -271,6 +278,10 @@ refuses "a lunch-payment near miss that keeps who gives" "near miss no longer re
   'perl -pe "s/He gives her/She gives him/" "$lp/06-near-miss.txt" >"$c/lunch-payment/variants/06-near-miss.txt"'
 refuses "a lunch-payment near miss that asks another unknown" "near miss asks another unknown" eval \
   'perl -pe "s/does Leo have now/does Mia have now/" "$lp/06-near-miss.txt" >"$c/lunch-payment/variants/06-near-miss.txt"'
+refuses "a lunch-payment subject variant changed in the middle" "subject variant changes more than the names" eval \
+  'perl -pe "s/for lunch and/but takes back/" "$lp/05-subject.txt" >"$c/lunch-payment/variants/05-subject.txt"'
+refuses "a lunch-payment near miss changed in the middle" "near miss changes more than the pronouns" eval \
+  'perl -pe "s/for lunch and/but takes back/" "$lp/06-near-miss.txt" >"$c/lunch-payment/variants/06-near-miss.txt"'
 refuses "too few seeds" "1 seeds; B1a wants 12 to 17" eval \
   'for d in "$c"/*/; do [[ "$d" == "$s/" ]] || rm -rf "$d"; done'
 refuses "too many seeds" "18 seeds; B1a wants 12 to 17" eval \

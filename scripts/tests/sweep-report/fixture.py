@@ -195,7 +195,8 @@ NINE = "".join(f"difference d{i}{'w' * 78}\n" for i in range(9)) + "differences 
 make_run(e, "iota", "replay", "Ivy has 6 cups and 2 jugs. How many?", [
     (hit("8", "1", "$0.000500"), 0, None, None),
     (fallback("equivalence-uncertain", "0.9", "8", "$0.000500",
-              f"difference uses `x` | y &#x202E;\ndifference see {HOME}/notes \x1b[2J*bold*\n"
+              # an empty difference first: printed, so not `none printed` (Codex 13c r2 #3)
+              f"difference \ndifference uses `x` | y &#x202E;\ndifference see {HOME}/notes \x1b[2J*bold*\n"
               f"difference {'q' * 600}\ndifference {'r' * 1700}\n"), 0, "v02", None),
     (fallback("not-equivalent", "0.9", "9", "$0.000500", NINE), 0, "v03", None),
     # none printed (or pre-13c); a count over 6 digits is not a count line (review r1, tests m2)

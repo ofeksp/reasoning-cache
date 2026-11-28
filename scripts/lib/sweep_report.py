@@ -788,9 +788,10 @@ def differences_cell(v):
     if v["differences"] is None:
         return "-"
     count = f"{v['differences_omitted']} more omitted" if v["differences_omitted"] else ""
-    text = " / ".join(v["differences"])
-    if not text and not count:
+    if not v["differences"] and not count:
         return "none printed"
+    # an empty printed difference stays visible (Codex 13c r2 #3)
+    text = " / ".join(d or "(empty)" for d in v["differences"])
     if text:
         text = clean(text, cut=DIFFERENCES_CUT - (len(" / " + count) if count else 0))
     cell = " / ".join(part for part in (text, count) if part)
