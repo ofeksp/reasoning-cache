@@ -462,16 +462,19 @@ async fn the_equivalence_request_carries_the_name_rule_and_its_role_guard() {
     let system = serde_json::to_string(&req.system).unwrap();
     for needle in [
         // The name rule.
-        "Another name for a person, with pronouns and gendered words changed consistently \
-         with it, is not a difference",
-        "provided every quantity and action still belongs to the same person or role",
+        "Another name for a person, with the pronouns and gendered words that refer to that \
+         person changed consistently with it, is not a difference",
+        "provided every quantity and action still belongs to the same person or role as before",
+        // The name must not be an input of the computation (review r1, Codex B2).
+        "and the name itself does not enter the computation (its length or spelling)",
         // The role guard.
         "A change in who does what is a difference",
-        "a quantity or an action moved from one person to another",
-        // A person as the answer (Codex r1 blocker 1): a cached root may return the seed's
-        // name, so a rename is a difference there.
-        "When the question asks who or which person, or the answer could name a person, any \
-         change of a name is a difference",
+        "a quantity or an action moved from one person to another (who pays, gives, receives \
+         or owns what) changes the question",
+        // A person as the answer (Codex pre-ready r1; review r1 spec m2): a cached root may
+        // return the seed's name, so a rename is a difference there.
+        "When the question's unknown is a person or a name, any change of a name is a \
+         difference",
         // The two checks are still there.
         "Each value is exactly the quantity or name its description names",
         "ask for the same unknown",

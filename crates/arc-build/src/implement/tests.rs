@@ -447,15 +447,25 @@ async fn root_runs_with_parameters() {
 
 /// M5/13 B5 (D72 b): the root's Phase 5 data carries Phase 3's answer contract (kind, shape,
 /// bounds) as `answer_contract`, inside the data section, and the system prompt says the root
-/// stores the answer as a JSON value of that kind, never a formatted string. A helper's data
-/// has no contract (serve returns only the root's output).
+/// stores the answer as a JSON value of that contract: `shape` the outer structure, `kind` the
+/// rule for each leaf; numeric leaves are JSON numbers within the bounds, text leaves keep
+/// every character. A `text`/`list` root gets its own contract. A helper's data has no
+/// contract (serve returns only the root's output).
 #[tokio::test]
 async fn root_data_carries_the_answer_contract_and_a_helpers_does_not() {
-    const B5: &str = "for these numeric kinds never a formatted string (no currency sign, \
-                      unit, padding or fixed decimals)";
-    // Codex r1 major: the rule is scoped to numeric kinds; a text answer keeps its characters.
-    const B5_TEXT: &str = "A \"text\" answer is a string holding exactly the answer's text, \
-                           every significant character kept";
+    const B5: [&str; 6] = [
+        "The root stores the answer as a JSON value of that contract",
+        // Review r1 Codex M4: shape is the outer structure, kind the leaf rule.
+        "\"shape\" is the outer JSON structure (\"scalar\" one value, \"list\" an array, \
+         \"table\" an array of arrays, \"record\" an object) and \"kind\" the rule for each leaf",
+        "\"money\" as 2.5 for \"$2.50\", \"percent\" as 25 for \"25%\"",
+        "is a JSON number within the bounds, never a formatted string (no currency sign, unit, \
+         padding or fixed decimals)",
+        // Codex pre-ready r1 #3: a text leaf keeps its characters.
+        "A \"text\" leaf is a string with every significant character kept (leading zeros \
+         included)",
+        "\"answer_contract\"",
+    ];
     let host = HostConfig::default();
     let env = env_with(
         &host,
@@ -491,12 +501,36 @@ async fn root_data_carries_the_answer_contract_and_a_helpers_does_not() {
         json!({"kind": "integer", "shape": "scalar", "min": 0, "max": 40})
     );
     let system = system_text(&reqs[0]);
-    assert!(system.contains(B5), "{B5} not in: {system}");
-    assert!(system.contains(B5_TEXT), "{B5_TEXT} not in: {system}");
-    assert!(
-        system.contains("\"answer_contract\""),
-        "the prompt names the field: {system}"
+    for needle in B5 {
+        assert!(system.contains(needle), "{needle} not in: {system}");
+    }
+
+    // A text list answer (review r1, Codex M4): its contract is sent as is, no bounds, and the
+    // same prompt states the shape and leaf rule. The integer root fails A1 on this contract,
+    // so only the first request matters here.
+    a.contracts.answer = Contract {
+        kind: crate::artifacts::Kind::Text,
+        shape: crate::artifacts::Shape::List,
+        min: None,
+        max: None,
+    };
+    let b_fake = Arc::new(FakeTransport::new());
+    script(&b_fake, &[&json!({"source": ENTRY_RS}).to_string()]);
+    let b = builder_with(&b_fake, RoleConfigs::defaults(), cfg(1, 0));
+    let j = judge_with(&b, &Arc::new(FakeTransport::new()), cfg(1, 0));
+    let _ = b
+        .implement(&a, TRANSCRIPT, "total", &env, &j, &mut env.library())
+        .await;
+    let reqs = b_fake.requests();
+    let d = data(&reqs[0]);
+    assert_eq!(
+        d["answer_contract"],
+        json!({"kind": "text", "shape": "list", "min": null, "max": null})
     );
+    let system = system_text(&reqs[0]);
+    for needle in B5 {
+        assert!(system.contains(needle), "{needle} not in: {system}");
+    }
 
     let (r, reqs) = implement("add", &[&add_reply()], cfg(5, 0), &self::env()).await;
     r.unwrap();

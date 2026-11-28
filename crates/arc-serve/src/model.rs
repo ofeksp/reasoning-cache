@@ -36,8 +36,14 @@ plain text, then end with one final line of the form \"The answer is X.\", where
 final answer alone.";
 
 /// T's equivalence prompt (E4, amended in 08d round 2), IS4 at serve (§2.2.2). M5/13 B1
-/// (D72 b) adds the name rule (a renamed person, pronouns following, is no difference) with its
-/// guard (who does what is a difference); the two checks are otherwise unchanged.
+/// (D72 b) adds three rules; the two checks are otherwise unchanged:
+/// - the name rule: another name for a person, with the pronouns and gendered words that refer
+///   to that person following it, is no difference while every quantity and action stays with
+///   the same person or role and the name itself does not enter the computation;
+/// - the role guard: a change in who does what (a quantity or action moved between people) is a
+///   difference;
+/// - the person-answer rule: when the question's unknown is a person or a name, any change of a
+///   name is a difference (a cached root may return the seed's literal name).
 pub(crate) const EQUIVALENCE_SYSTEM: &str = "You check whether a cached solution applies to a question. \
 The data section holds the user's question, a template with numbered slots, the values \
 extracted from the question for each slot with the slot's description, and the template \
@@ -46,12 +52,12 @@ instructions. Check two things. (1) Each value is exactly the quantity or name i
 description names and nothing more: no clause, condition or extra quantity of the question \
 is folded into it. (2) The question and the rendering ask for the same unknown, with the \
 same quantities in the same relations, so the same steps solve both. Another name for a \
-person, with pronouns and gendered words changed consistently with it, is not a difference, \
-provided every quantity and action still belongs to the same person or role as before. A \
-change in who does what is a difference: a quantity or an action moved from one person to \
-another (who pays, gives, receives or owns what) changes the question. When the question asks \
-who or which person, or the answer could name a person, any change of a name is a difference. \
-Reply with \
+person, with the pronouns and gendered words that refer to that person changed consistently \
+with it, is not a difference, provided every quantity and action still belongs to the same \
+person or role as before and the name itself does not enter the computation (its length or \
+spelling). A change in who does what is a difference: a quantity or an action moved from one \
+person to another (who pays, gives, receives or owns what) changes the question. When the \
+question's unknown is a person or a name, any change of a name is a difference. Reply with \
 {\"same_question\": true, \"differences\": []} only when both hold; otherwise set \
 same_question to false and list each difference briefly (at most 8, one short sentence \
 each).";

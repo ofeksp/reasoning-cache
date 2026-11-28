@@ -68,16 +68,13 @@ Fields:
   - \"reusable\" (boolean: true if it is a sub-computation worth reusing on its own),
   - \"children\" (array of operation objects: its sub-operations, may be empty).";
 
-/// Phase 3 task (§2.2.1 Phase 3), with the parameter contracts of D67 a (kind, shape, bounds,
-/// conditions, the answer's contract). M5/13 B3 (D72 b): a rate's or price's reference amount
-/// is a parameter.
+/// Phase 3 task, with the parameter contracts of D67 a (kind, shape, bounds, conditions, the
+/// answer's contract).
 pub const PARAMETERS: &str = "\
 Phase 3, parameter recognition. Find the values in the input that a similar problem would \
 change, and write the input as a template. A parameter is such a value: a number, a quantity, \
 a name, a short phrase, or a list of such values; never the whole problem, a whole sentence of \
-its narrative or several sentences. The reference amount of a rate or price (the 100 in \
-\"per 100 grams\", the 3 in \"every 3 hours\") is a parameter like any other value a similar \
-problem could change: give it its own slot. Fields:
+its narrative or several sentences. Fields:
 - \"template\" (string): the input with the k-th parameter's value replaced by {{k}}, \
 numbered from 1. Every slot {{1}}..{{n}} must appear; use no other double braces.
 - \"parameters\" (array, in slot order: element k-1 fills {{k}}). Each has:
@@ -131,8 +128,8 @@ lists that one value and nothing else.";
 
 /// Phase 5 task: B writes, or reuses, one planned function as one Rust file (§2.2.1 Phase 5,
 /// D39, D41; the contract is `docs/caches/README.md`). M5/13 B5 (D72 b): the root stores its
-/// answer as a JSON value of the answer contract's kind, which its data carries (13a's A1
-/// check, stated up front).
+/// answer as a JSON value of the answer contract, which its data carries: `shape` is the outer
+/// structure, `kind` the rule for each leaf (13a's A1 check, stated up front).
 pub const IMPLEMENT: &str = "\
 Phase 5, implementation. Write the function described in \"function\" of the data as one Rust \
 source file. The data also holds the functions it may call (\"callees\"), S's solution \
@@ -157,11 +154,14 @@ extern, no macro definitions, no inner attributes, no include or env macros. The
 filesystem, network, environment, clock or randomness.
 - Emit integral results as JSON integers.
 - When \"function\" has \"root\": true, the data also holds \"answer_contract\", the kind, shape \
-and bounds of the final answer. The root stores the answer as a JSON value of that kind and \
-shape: a number for \"integer\", \"number\", \"money\" (2.5 for \"$2.50\") and \"percent\" (25 for \
-\"25%\"), within the bounds; for these numeric kinds never a formatted string (no currency sign, \
-unit, padding or fixed decimals). A \"text\" answer is a string holding exactly the answer's \
-text, every significant character kept.
+and bounds of the final answer. The root stores the answer as a JSON value of that contract: \
+\"shape\" is the outer JSON structure (\"scalar\" one value, \"list\" an array, \"table\" an \
+array of arrays, \"record\" an object) and \"kind\" the rule for each leaf. A numeric leaf \
+(\"integer\", \"number\", \"money\" as 2.5 for \"$2.50\", \"percent\" as 25 for \"25%\") is a \
+JSON number within the bounds, never a formatted string (no currency sign, unit, padding or \
+fixed decimals). A \"text\" leaf is a string with every significant character kept (leading \
+zeros included). A \"boolean\" leaf is true or false; a \"mixed\" leaf is a numeric or a text \
+leaf by these rules.
 Reuse: \"reuse_candidates\" lists the closest functions already accepted in this build \
 (description, inputs, outputs, source; a long source is cut, and \"reuse_dropped\" counts \
 candidates left out). If one already computes exactly what \"function\" describes, reply with \

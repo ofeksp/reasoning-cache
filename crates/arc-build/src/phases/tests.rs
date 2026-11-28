@@ -252,16 +252,13 @@ async fn request_uses_builder_role() {
     assert!(data_section(&texts(&reqs[1])[0].1).contains("\"expected_output\""));
 }
 
-/// M5/13 B3, B4 (D72 b): Phase 3's request says a rate's or price's reference amount is a
-/// parameter (the sweep's soup-lentils kept "per 100 grams" literal); Phase 4's says the root
-/// stores exactly one output, the final answer (13a's A3 plan check, stated up front). Each
-/// rule is in its own phase's system prompt only.
+/// M5/13 B4 (D72 b): Phase 4's request says the root stores exactly one output, the final
+/// answer (13a's A3 plan check, stated up front), in Phase 4's system prompt only. B3 was
+/// dropped in review round 1, so no phase's prompt makes a rate's reference amount a slot.
 #[tokio::test]
-async fn phase3_and_phase4_requests_state_their_rules() {
-    const B3: &str = "The reference amount of a rate or price (the 100 in \"per 100 grams\", \
-                      the 3 in \"every 3 hours\") is a parameter like any other value a similar \
-                      problem could change";
-    const B4: &str = "The root stores exactly one output, the final answer";
+async fn phase4_request_states_the_one_output_rule() {
+    const B4: &str = "The root stores exactly one output, the final answer: its \"outputs\" \
+                      lists that one value and nothing else";
     let fake = Arc::new(FakeTransport::new());
     script(&fake, &[ISO, DECOMP, PARAMS, PLAN]);
     builder(&fake, retries(0))
@@ -271,11 +268,14 @@ async fn phase3_and_phase4_requests_state_their_rules() {
     let reqs = fake.requests();
     assert_eq!(reqs.len(), 4);
     let systems: Vec<String> = reqs.iter().map(system_text).collect();
-    assert!(systems[2].contains(B3), "B3 not in: {}", systems[2]);
     assert!(systems[3].contains(B4), "B4 not in: {}", systems[3]);
     for (i, s) in systems.iter().enumerate() {
-        assert_eq!(s.contains(B3), i == 2, "B3 in phase {}", i + 1);
         assert_eq!(s.contains(B4), i == 3, "B4 in phase {}", i + 1);
+        assert!(
+            !s.contains("reference amount"),
+            "B3 is dropped: phase {}",
+            i + 1
+        );
     }
 }
 
