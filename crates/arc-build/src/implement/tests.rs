@@ -2924,6 +2924,7 @@ fn other_outputs_feedback_lists_exactly_four_without_a_count() {
     assert!(!five.contains("extra 4"), "{five}");
 }
 
+mod live_b;
 mod prompt_cache;
 mod pure_tests;
 mod staging;
