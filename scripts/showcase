@@ -336,6 +336,10 @@ discard_run() { # fix r3 (Codex r2 B1): a fresh run's directory, holding only it
     opendir(my $dh, ".") or exit 1;
     my @e = sort grep { $_ ne "." && $_ ne ".." } readdir $dh;
     exit 1 unless "@e" eq "arc lock";
+    # Codex r3 #3: nothing is removed unless all of it can be (arc a plain file, lock an empty directory)
+    exit 1 unless -f "arc" && !-l "arc" && -d "lock" && !-l "lock";
+    opendir(my $lh, "lock") or exit 1;
+    exit 1 if grep { $_ ne "." && $_ ne ".." } readdir $lh;
     unlink "arc" or exit 1;
     rmdir "lock" or exit 1;
     chdir ".." or exit 1;

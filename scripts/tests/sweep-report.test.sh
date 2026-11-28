@@ -180,7 +180,7 @@ import sys
 sys.path.insert(0, sys.argv[1])
 import sweep_report as r
 out = []
-for line in ('{"a":' * 1000000 + "1" + "}" * 1000000, "[" * 1000000):
+for line in ('{"a":' * 1000000 + "1" + "}" * 1000000, "[" * 1000000, "[]"):  # "[]": Codex r3 #5
     with open(sys.argv[2], "w") as f:
         f.write(line + "\n")
     try:
@@ -193,7 +193,7 @@ for line in ('{"a":' * 1000000 + "1" + "}" * 1000000, "[" * 1000000):
 print(" ".join(out))
 EOF
 )"
-if [[ "$deep_ledger" == "unreadable unreadable" ]]; then ok "r3 a deeply nested or non-object ledger line is unreadable (no RecursionError)"
+if [[ "$deep_ledger" == "unreadable unreadable unreadable" ]]; then ok "r3 a deeply nested or non-object ledger line is unreadable (no RecursionError)"
 else fail "r3 deeply nested ledger lines: $deep_ledger"; fi
 
 if rc=0 && rep report --out "$t/rdup" "$t/fx/a" "$t/fx/a" >"$t/rdup.out" 2>&1; then rc=0; else rc=$?; fi
@@ -214,8 +214,8 @@ check("15b r2 (Codex B5): a decoded \"none\" hit is kept as the answer", v("thet
 check("15b r2 (Codex B5): a hit without its answer line is unread (not null, unparsed even when S has none)", isinstance(v("theta","06")["answer"], str) and v("theta","06")["answer"].startswith("[missing]") and v("theta","06")["verdict"] == "unparsed")
 check("15b r2: a cut S answer never matches, even the same text from the cache", v("theta","07")["verdict"] == "unparsed")
 check("15b r2 (Codex B4): the seed solve answer is decoded too (one backslash each side)", v("theta","01")["verdict"] == "correct")
-check("15b r3 (Codex r2 M2): a seed solve without its answer line never matches the placeholder text from the cache", v("kappa","01")["verdict"] == "unparsed")
-check("15b r3 (Codex r2 M2): a variant solve without its answer line never matches the placeholder text from the cache", v("kappa","03")["verdict"] == "unparsed")
+check("15b r3 (Codex r2 M2): a seed solve without its answer line is unknown, never a match for the placeholder text from the cache (Codex r3 #2)", v("kappa","01")["verdict"] == "unknown")
+check("15b r3 (Codex r2 M2): a variant solve without its answer line is unknown, never a match for the placeholder text from the cache (Codex r3 #2)", v("kappa","03")["verdict"] == "unknown")
 check("15b r3 (Codex r2 minor 2): the cache text equal to S printed cut line is unparsed (only cut detection decides)", v("kappa","02")["verdict"] == "unparsed")
 '
 if [[ "$(python3 -I -B -c 'import sys; sys.path.insert(0, sys.argv[1]); import sweep_report as r; print(r.verdict("1", "0." + "0" * 39 + "1"))' "$root/scripts/lib")" == wrong ]]; then ok "B5c rounding at any precision: 1 against 0.(39 zeros)1 is wrong, no crash"; else fail "B5c rounding at any precision"; fi

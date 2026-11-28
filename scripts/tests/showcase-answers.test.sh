@@ -257,14 +257,26 @@ U = "/x/a" + chr(0x2028) + "b" + chr(0x85) + "c/release/arc"
 got = s.cargo_executable(msg("arc_cli", ["lib"], None) + "\n" + msg("arc", ["bin"], U, ascii=False) + "\n")
 if got != U:
     bad.append(f"cargo_executable with U+2028 in the path: {got!r}")
-# row 5 (Codex r2 M4): a line nested too deeply for Python is skipped, the artifact after it read
+# row 5 (Codex r2 M4): a deeply nested non-object line is skipped, the artifact after it read
 deep = '{"a":' * 1000000 + "1" + "}" * 1000000
 try:
-    got = s.cargo_executable(deep + "\n" + "[" * 1000000 + "\n" + msg("arc", ["bin"], P) + "\n")
+    got = s.cargo_executable("[" * 1000000 + "]" * 1000000 + "\n" + msg("arc", ["bin"], P) + "\n")
     if got != P:
-        bad.append(f"cargo_executable after a deeply nested line: {got!r}")
+        bad.append(f"cargo_executable after a deeply nested array line: {got!r}")
 except RecursionError:
-    bad.append("RecursionError escaped cargo_executable")
+    bad.append("RecursionError escaped cargo_executable (array line)")
+# Codex r3 #1: an object line that does not decode (too deep) could be a second arc record:
+# ambiguous, None; so is a second arc record whose extra field is nested too deeply
+second = msg("arc", ["bin"], P + "2")[:-1] + ', "x": ' + "[" * 1000000 + "]" * 1000000 + "}"
+for name, text in (("a deep object line", msg("arc", ["bin"], P) + "\n" + deep + "\n"),
+                   ("a second arc record with a deep field", msg("arc", ["bin"], P) + "\n" + second + "\n"),
+                   ("a broken object line", msg("arc", ["bin"], P) + '\n{"reason": "compiler-artifact", \n')):
+    try:
+        got = s.cargo_executable(text)
+        if got is not None:
+            bad.append(f"cargo_executable ignores {name}: {got!r}")
+    except RecursionError:
+        bad.append(f"RecursionError escaped cargo_executable ({name})")
 # the shared helper: a ValueError for deep nesting, the value otherwise
 try:
     s.json_value(deep)

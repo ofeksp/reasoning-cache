@@ -674,10 +674,11 @@ def cargo_executable(messages):
     """D75 b, fix r2 (Codex B2): the path of the `arc` binary that `cargo build
     --message-format=json-render-diagnostics` reports (its `compiler-artifact` message for the bin
     target `arc`, `executable`), or None unless exactly one such path is reported (two different
-    paths are ambiguous) and it is absolute. Lines that are not JSON objects are skipped. Fix r3:
-    records are split on `\n` only (Codex r2 M3: `splitlines` also splits at a U+2028 inside a
-    path); a line not starting with `{` is skipped before decoding, and one nested too deeply for
-    Python is skipped like any other non-object (Codex r2 M4, `json_value`)."""
+    paths are ambiguous) and it is absolute. Fix r3: records are split on `\n` only (Codex r2 M3:
+    `splitlines` also splits at a U+2028 inside a path); a line not starting with `{` is not a
+    message and is skipped before decoding (Codex r2 M4); a line starting with `{` that does not
+    decode (nested too deeply for Python included, `json_value`) could be a second `arc` record,
+    so the output is ambiguous: None (Codex r3 #1)."""
     found = set()
     for line in messages.split("\n"):
         if not line.lstrip(" \t\r").startswith("{"):
@@ -685,7 +686,7 @@ def cargo_executable(messages):
         try:
             m = json_value(line)
         except ValueError:
-            continue
+            return None
         if not isinstance(m, dict) or m.get("reason") != "compiler-artifact":
             continue
         target, exe = m.get("target"), m.get("executable")

@@ -129,8 +129,10 @@ td=""; while [ $# -gt 0 ]; do [ "$1" = --target-dir ] && td="$2"; shift; done
 # build.target); the binary is reported on stdout as cargo's compiler-artifact message
 out="$td/release"; [ -e "$T/ctl/cargo-triple" ] && out="$td/aarch64-test-triple/release"
 mkdir -p "$out" && cp "$T/bin/arc" "$out/arc" || exit 1
-# fix r3 row 5: ctl/cargo-deep first prints a message nested too deeply for Python's decoder
-[ -e "$T/ctl/cargo-deep" ] && python3 -I -c 'print("{\"a\":" * 1000000 + "1" + "}" * 1000000)'
+# fix r3 row 5: ctl/cargo-deep first prints a line (an array, not a message) nested too deeply for
+# Python's decoder; ctl/cargo-deep-object an object line nested that deeply (Codex r3 #1)
+[ -e "$T/ctl/cargo-deep" ] && python3 -I -c 'print("[" * 1000000 + "]" * 1000000)'
+[ -e "$T/ctl/cargo-deep-object" ] && python3 -I -c 'print("{\"a\":" * 1000000 + "1" + "}" * 1000000)'
 echo '{"reason":"compiler-artifact","target":{"name":"arc_cli","kind":["lib"]},"executable":null}'
 printf '{"reason":"compiler-artifact","target":{"name":"arc","kind":["bin"]},"executable":"%s"}\n' "$out/arc"
 echo '{"reason":"build-finished","success":true}'
@@ -703,18 +705,18 @@ done
 live_watched() { # SECS FIFO, then live's arguments; sets rc, n, sw and late (1: the deadline passed)
   local secs="$1" fifo="$2" p i=0; shift 2
   late=0
-  rm -f "$t/rc.watched"
-  (live "$@"; echo "$rc" >"$t/rc.watched") & p=$!
+  bg_live "$@"; p=$pid # Codex r3 #4: the sweep itself, not a wrapper subshell
   while kill -0 "$p" 2>/dev/null && ((i < secs * 10)); do sleep 0.1; i=$((i + 1)); done
   if kill -0 "$p" 2>/dev/null; then
     late=1
     if [[ -p "$fifo" ]]; then exec 5<>"$fifo"; exec 5>&-; fi
     i=0; while kill -0 "$p" 2>/dev/null && ((i < 50)); do sleep 0.1; i=$((i + 1)); done
-    kill "$p" 2>/dev/null || true
+    kill "$p" 2>/dev/null || true # SIGTERM: the sweep stops its own children and writes its record
+    i=0; while kill -0 "$p" 2>/dev/null && ((i < 100)); do sleep 0.1; i=$((i + 1)); done
+    kill -KILL "$p" 2>/dev/null || true
   fi
-  wait "$p" 2>/dev/null || true
-  n=$((n + 1))
-  sw="$t/sw/$n" rc="$(cat "$t/rc.watched" 2>/dev/null || echo killed)"
+  rc=0; wait "$p" 2>/dev/null || rc=$?
+  n=$((n + 1)); sw="$t/sw/$n"
 }
 reset; printf '%s\n' "rm -f '$t/sw/$((n + 1))/arc.bin'; mkfifo '$t/sw/$((n + 1))/arc.bin'" >"$t/ctl/$A.serve-07.hook"
 live_watched 20 "$t/sw/$((n + 1))/arc.bin" --budget 50 "${seeds[@]}"
@@ -739,6 +741,13 @@ live --budget 50 "${seeds[@]}"
 check "r3 a deeply nested cargo output line before the artifact: the sweep uses the artifact (exit 0, identity recorded)" bash -c \
   '[[ $1 == 0 ]] && cmp -s "$2/arc.bin" "$3" && ! grep -q Traceback "$4"' _ "$rc" "$sw" "$t/bin/arc" "$t/out" &&
   check "r3 ... and records its identity" test "$(js 'doc["arc"]["sha256"]')" = "$stub_sha"
+# Codex r3 #1: an object line that does not decode could hide a second arc record: the sweep stops
+reset; touch "$t/ctl/cargo-deep-object"
+live --budget 50 "${seeds[@]}"
+check "r3 a deeply nested cargo object line: the sweep stops before any arc call (exit 1, no identity, stop recorded)" bash -c \
+  '[[ $1 == 1 && ! -e "$2/log" && $4 == False ]] && grep -qF "no single arc executable" "$3" && ! grep -q Traceback "$3"' \
+  _ "$rc" "$t" "$t/out" "$(js '"arc" in doc')" &&
+  check "r3 ... sweep.json records the stop" test "$(js 'doc["stop"]["exit"]')" = 1
 # row 15 (tests m7): a sweep directory inside the repository typed in another case (a case-insensitive
 # filesystem) is refused like the exact path
 upper="$(dirname "$repo")/$(basename "$repo" | tr '[:lower:]' '[:upper:]')"

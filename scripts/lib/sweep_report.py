@@ -612,8 +612,9 @@ def verdict(answer, s_answer):
     bare symbols `$` against `€`, or `$a` against `€a`, are unparsed)."""
     if isinstance(answer, Unread):  # M5/15b C2: a cut or unparsed hit line is never correct
         return "unparsed"
-    if isinstance(s_answer, Unread):  # fix r2 (Codex B4): a cut S answer is not one to match
-        return "unparsed"
+    if isinstance(s_answer, Unread):  # fix r2 (Codex B4): a cut S answer is not one to match;
+        # fix r3 (Codex r3 #2): S printed no answer line at all: S's answer is missing (unknown)
+        return "unknown" if s_answer.why == "missing" else "unparsed"
     if s_answer is None:
         return "unknown"
     if answer is not None and bare(answer) == bare(s_answer) and finite(bare(answer)):

@@ -1328,20 +1328,24 @@ check "r2 the build environment is an allowlist (no RUSTFLAGS, RUSTC_WRAPPER, CA
 # fix r3 row 10 (tests n1, Codex r2 minor 1): under a watchdog, so a blocking open fails the case
 # instead of hanging the suite. On the deadline the FIFO is opened read-write (a reader stuck in
 # open() then goes on) and only the PID this test started is ever killed, never by name.
-sc_watched() { # SECS FIFO, then sc's arguments; sets rc and late (1: the deadline passed)
-  local secs="$1" fifo="$2" p i=0; shift 2
+sc_watched() { # SECS FIFO, then sc's arguments (live, own --out); sets rc and late (1: the deadline passed)
+  local secs="$1" fifo="$2" envs=() p i=0; shift 2
+  while [[ "$1" != -- ]]; do envs+=("$1"); shift; done
+  shift
   late=0
-  rm -f "$t/rc.watched"
-  (sc "$@"; echo "$rc" >"$t/rc.watched") & p=$!
+  # Codex r3 #4: $p is the script itself (env execs it), not a wrapper subshell
+  env -i PATH="$t/cbin:$PATH" HOME="$t/home" TMPDIR="$t/tmp" SHOWCASE_UNRELATED="$sentinel" \
+    ${envs[@]+"${envs[@]}"} "$repo/scripts/showcase" "$@" >"$t/out" 2>&1 & p=$!
   while kill -0 "$p" 2>/dev/null && ((i < secs * 10)); do sleep 0.1; i=$((i + 1)); done
   if kill -0 "$p" 2>/dev/null; then
     late=1
     if [[ -p "$fifo" ]]; then exec 5<>"$fifo"; exec 5>&-; fi
     i=0; while kill -0 "$p" 2>/dev/null && ((i < 50)); do sleep 0.1; i=$((i + 1)); done
     kill "$p" 2>/dev/null || true
+    i=0; while kill -0 "$p" 2>/dev/null && ((i < 50)); do sleep 0.1; i=$((i + 1)); done
+    kill -KILL "$p" 2>/dev/null || true
   fi
-  wait "$p" 2>/dev/null || true
-  rc="$(cat "$t/rc.watched" 2>/dev/null || echo killed)"
+  rc=0; wait "$p" 2>/dev/null || rc=$?
 }
 reset; printf '%s\n' "rm -f '$t/runs/r2f/arc'; mkfifo '$t/runs/r2f/arc'" >"$t/ctl/hook-solve"
 sc_watched 20 "$t/runs/r2f/arc" "${live_env[@]}" -- --live --out "$t/runs/r2f"
@@ -1361,6 +1365,12 @@ printf '%s\n' "echo extra >'$t/runs/r3x/extra'" >"$t/ctl/help.hook"
 sc "${live_env[@]}" -- --live --out "$t/runs/r3x"
 check "r3 a run directory holding more than its arc and lock is left whole, and named (exit 2)" bash -c \
   '[[ $1 == 2 && -f "$2/extra" && -f "$2/arc" ]] && grep -qF "left in place" "$3"' _ "$rc" "$t/runs/r3x" "$t/out"
+# Codex r3 #3: a file inside the lock: nothing is removed (the arc copy is not unlinked first)
+reset; touch "$t/ctl/no-calibrate"
+printf '%s\n' "echo keep >'$t/runs/r3k/lock/keep'" >"$t/ctl/help.hook"
+sc "${live_env[@]}" -- --live --out "$t/runs/r3k"
+check "r3 a run directory whose lock is not empty is left whole, its arc copy kept, and named (exit 2)" bash -c \
+  '[[ $1 == 2 && -f "$2/lock/keep" && -f "$2/arc" ]] && grep -qF "left in place" "$3"' _ "$rc" "$t/runs/r3k" "$t/out"
 # fix r3 row 6 (security m1): an --out inside the repository typed in another case (a
 # case-insensitive filesystem) is refused like the exact path
 upper="$(dirname "$repo")/$(basename "$repo" | tr '[:lower:]' '[:upper:]')"
