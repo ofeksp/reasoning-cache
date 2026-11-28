@@ -42,6 +42,7 @@ import os
 import re
 import stat
 import sys
+import unicodedata
 from decimal import Decimal
 
 STEP_RE = re.compile(r"^[0-9]{2}-(solve|build|show|calibrate|serve-[0-9]{2})\Z")
@@ -262,6 +263,16 @@ def unescape_line(text):
         i = m.end()
 
 
+def printed_text(line):
+    """fix r2 (Codex B4): an `escaped_cut` free-text answer line (S's, from `arc solve`) as the
+    text it stands for, so it compares with a decoded hit value on equal terms: a cut line is
+    `Unread("cut")`, one whose escaping does not reverse `Unread("unparsed")`."""
+    if line.endswith(CUT_MARKER):
+        return Unread("cut", line)
+    text = unescape_line(line)
+    return Unread("unparsed", line) if text is None else text
+
+
 def _no_constant(name):
     raise ValueError(f"{name} is not JSON arc serve prints")
 
@@ -271,29 +282,31 @@ JSON = json.JSONDecoder(parse_constant=_no_constant)
 
 def hit_value(body):
     r"""C1: the value of a hit's `answer` line (`body`, the text after `answer `): the text after
-    the leftmost ` = ` whose remainder, with `escaped_cut`'s escaping reversed, is one complete
+    the leftmost ` = ` of the printed line (a literal one, never one an escape spells) whose remainder, with `escaped_cut`'s escaping reversed, is one complete
     JSON value (`<output>` is B's free text and may hold ` = ` itself; a JSON text value cannot
     hold an unescaped `"`). A text value is its decoded string; any other value its JSON text.
     C2: a cut line, a line longer than MAX_LINE_BYTES (not one arc serve prints uncut), one whose
-    escaping cannot be reversed, and one with no qualifying split are `Unread`. The search is
-    bounded by MAX_LINE_BYTES (Bounds): at most one JSON decode of at most 1 KiB per ` = `."""
+    escaping cannot be reversed, and one with no qualifying split (a decode too deeply nested for
+    Python counts as not qualifying) are `Unread`. The search is bounded by MAX_LINE_BYTES
+    (Bounds): at most one unescape and one JSON decode of at most 1 KiB per ` = `."""
     if body.endswith(CUT_MARKER):
         return Unread("cut", body)
     if len(body.encode("utf-8", "surrogateescape")) > MAX_LINE_BYTES:
         return Unread("unparsed", body)
-    raw = unescape_line(body)
-    if raw is None:
+    if unescape_line(body) is None:
         return Unread("unparsed", body)
-    k = raw.find(" = ")
+    # fix r2 (Codex M5): the delimiter is a literal ` = ` of the printed line (escaped_cut never
+    # escapes a space or `=`, so `x\u{20}=\u{20}4` holds none); only the remainder is unescaped.
+    k = body.find(" = ")
     while k >= 0:
-        rest = raw[k + 3:]
+        rest = unescape_line(body[k + 3:]) or ""
         try:
             value, end = JSON.raw_decode(rest)
-        except ValueError:
+        except (ValueError, RecursionError):  # fix r2 (Codex M3): too deep is a rejected split
             value, end = None, -1
         if end == len(rest):
             return value if isinstance(value, str) else rest
-        k = raw.find(" = ", k + 1)
+        k = body.find(" = ", k + 1)
     return Unread("unparsed", body)
 
 
@@ -305,7 +318,9 @@ def answer_of(stdout):
     Without an outcome line (`arc solve`) the answer line is returned as printed."""
     lines = stdout.split("\n")
     outcome = lines[0][len("outcome "):] if lines and lines[0].startswith("outcome ") else "none"
-    answer = "none"
+    # fix r2 (Codex B5): a hit without its answer line is `Unread` (never matches), so the sentinel
+    # `none` below never stands for a hit's answer and a decoded `"none"` stays an answer.
+    answer = Unread("missing", "(no answer line)") if outcome == "hit" else "none"
     for line in lines:
         if line.startswith("answer "):
             answer = line[len("answer "):]
@@ -348,8 +363,10 @@ def bare(answer):
     return answer.strip()
 
 
-UNIT_WORD = r"[A-Za-z/]*[A-Za-z][A-Za-z/]*"
-FALLBACK_RE = re.compile(r"(-?[0-9]+(?:\.[0-9]+)?)(?: " + UNIT_WORD + r"(?: " + UNIT_WORD + r"){0,2})?\Z")
+# fix r2 (rust m1, Codex M4): unambiguous (one way to split a word run), so the match is linear;
+# the "at least one letter" check is done per word after the match.
+FALLBACK_RE = re.compile(r"(-?[0-9]+(?:\.[0-9]+)?)((?: [A-Za-z/]+){0,3})\Z")
+LETTER_RE = re.compile(r"[A-Za-z]")
 
 
 def fallback_matches(answer, expected):
@@ -357,7 +374,8 @@ def fallback_matches(answer, expected):
     `answer_of`'s fallback answer) matches the expected answer of variants.tsv. Used only for
     fallbacks; hits, the golden checks and the sweep's verdicts keep `same_answer`.
 
-    The line must not end with CUT_MARKER and its `escaped_cut` escaping must reverse
+    The line must not end with CUT_MARKER, must fit MAX_LINE_BYTES (a longer one is not a line arc
+    serve prints; the check also bounds the work on a foreign recording) and its `escaped_cut` escaping must reverse
     (`unescape_line`), else it is a mismatch. Against an expected plain decimal
     (`-?[0-9]+(\.[0-9]+)?`): after `bare` (at most one leading currency symbol, also after a
     leading `-`, at most one trailing `%`, then trimmed) the answer must be exactly a plain decimal
@@ -368,13 +386,29 @@ def fallback_matches(answer, expected):
     expectation: `same_answer` on the line as printed (as before this rule)."""
     if answer.endswith(CUT_MARKER):
         return False
+    if len(answer.encode("utf-8", "surrogateescape")) > MAX_LINE_BYTES:  # fix r2: not arc serve's
+        return False
     text = unescape_line(answer)
     if text is None:
         return False
     if not NUM_RE.match(expected):
         return same_answer(answer, expected)
     m = FALLBACK_RE.match(bare(text))
-    return bool(m) and Decimal(m.group(1)) == Decimal(expected)
+    if not m or not all(LETTER_RE.search(w) for w in m.group(2).split()):
+        return False
+    return Decimal(m.group(1)) == Decimal(expected)
+
+
+def terminal_safe(text):
+    r"""fix r2 (security M1, Codex B3): `text` for the terminal, with every control character (C0
+    including the line breaks, DEL, C1), format character (category Cf, U+2028, U+2029: escape.rs's
+    set) and lone surrogate shown as `\u{..}`, so a decoded hit value cannot move the cursor,
+    retitle the window or split one summary line into several. Display only: scoring keeps the
+    decoded value."""
+    return "".join(
+        "\\u{%x}" % ord(c) if ord(c) < 32 or 127 <= ord(c) < 160 or 0xD800 <= ord(c) < 0xE000
+        or c in "  " or unicodedata.category(c) == "Cf" else c
+        for c in text)
 
 
 def summary_lines(rec):
@@ -408,7 +442,8 @@ def summary_lines(rec):
         line = f"variant {vid} {row.get('kind', '?')}: expected {exp}, got {outcome}, answer {shown}"
         if not checked:
             line += " (answer checked by the sweep)"
-        out.append((step, f"{line} mismatch ({'; '.join(why)})" if why else line, not why))
+        line = f"{line} mismatch ({'; '.join(why)})" if why else line
+        out.append((step, terminal_safe(line), not why))
     return out
 
 

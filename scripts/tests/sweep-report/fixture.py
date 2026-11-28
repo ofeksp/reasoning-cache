@@ -185,6 +185,17 @@ d = os.path.join(OUT, "d")  # verdicts on raw answers: equal for 120 characters,
 make_run(d, "theta", "replay", "Lee has 2 cats and 3 dogs. How many pets?", [
     (hit("2", "1", "$0.000500"), 0, None, None),
     (hit(json.dumps("t" * 130 + "a"), "0.9", "$0.000500"), 0, "v02", (0, "answer " + "t" * 130 + "b\n")),
+    # M5/15b fix r2 (Codex B4): S's answer is compared decoded (arc solve doubles `\`): one
+    # backslash on both sides is correct; two in the cache against S's one is not
+    (hit(json.dumps("a\\b"), "0.9", "$0.000500"), 0, "v03", (0, "answer a\\\\b\n")),
+    (hit(json.dumps("a\\\\b"), "0.9", "$0.000500"), 0, "v04", (0, "answer a\\\\b\n")),
+    # fix r2 (Codex B5): a decoded "none" is the cache's answer; a hit without its answer line is
+    # unread, never S's missing answer
+    (hit(json.dumps("none"), "0.9", "$0.000500"), 0, "v05", (0, "answer 5\n")),
+    ("outcome hit\nentry the total\ncoverage witnessed\ncost total=$0.000500 target=$0.000500\n", 0, "v06",
+     (0, "answer none\n")),
+    # fix r2: a cut S answer never matches, even the same text from the cache
+    (hit(json.dumps("abc…[cut]"), "0.9", "$0.000500"), 0, "v07", (0, "answer abc…[cut]\n")),
 ], solve=dict(stdout="answer 2\n", run_id="sw-theta-solve"),
    build=dict(stdout=OUTCOME.format("$0.140000"), stderr=D66_SMALL, run_id="sw-theta-build"),
    calibrate=dict(stdout="pass 0.75 a\nmiss 0.25 b\nmin_score 0.5\n"))

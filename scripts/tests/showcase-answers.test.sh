@@ -82,6 +82,28 @@ unread("an escape of a surrogate", "outcome hit\nanswer x = \"\\u{d800}\"\n", "u
 unread("an unescaped lone backslash at the end", "outcome hit\nanswer x = 4\\\n", "unparsed")
 unread("NaN is not JSON arc serve prints", "outcome hit\nanswer x = NaN\n", "unparsed")
 unread("a line over MAX_LINE_BYTES (not arc serve's)", "outcome hit\nanswer x = \"" + "a" * 1100 + "\"\n", "unparsed")
+# fix r2 (tests m1-m3, Codex M5, Codex B5, Codex M3)
+body = 'x = "' + "a" * (s.MAX_LINE_BYTES - 6) + '"'  # exactly 1024 escaped bytes, uncut
+want("exactly MAX_LINE_BYTES", "outcome hit\nanswer " + body + "\n", "a" * (s.MAX_LINE_BYTES - 6))
+want("overlapping splits (description ends in ' =')", "outcome hit\nanswer x = = 5\n", "5")
+unread("an escape above U+10FFFF", 'outcome hit\nanswer x = "\\u{110000}"\n', "unparsed")
+unread("an escaped delimiter is not a delimiter", "outcome hit\nanswer x\\u{20}=\\u{20}4\n", "unparsed")
+unread("a hit without its answer line", "outcome hit\ncoverage witnessed\n", "missing")
+want('a decoded "none" is the answer', 'outcome hit\nanswer x = "none"\n', "none")
+if s.answer_of("outcome fallback reason=below-threshold\nanswer none\n")[1] != "none":
+    bad.append("a fallback without an answer keeps the sentinel none")
+# a decode too deep for the pure-Python scanner (an interpreter without the C speedups) is a
+# rejected split, not a RecursionError out of the parser
+import json.scanner
+fast = s.JSON.scan_once
+s.JSON.scan_once = json.scanner.py_make_scanner(s.JSON)
+try:
+    want("a too-deep split is skipped, the next one wins", "outcome hit\nanswer x = " + "[" * 900 + " = 5\n", "5")
+    unread("a too-deep value is unparsed", "outcome hit\nanswer x = " + "[" * 900 + "\n", "unparsed")
+except RecursionError:
+    bad.append("RecursionError escaped the hit parser")
+finally:
+    s.JSON.scan_once = fast
 # a fallback's line is returned as printed (its rule is fallback_matches)
 if s.answer_of("outcome fallback reason=below-threshold\nanswer 90 km/h\n") != ("fallback reason=below-threshold", "90 km/h"):
     bad.append("a fallback's answer is its line as printed")
@@ -135,6 +157,19 @@ if s.fallback_matches("90 km/h", "km/h"):
     bad.append("a non-number expectation is compared as before (byte for byte)")
 if not s.fallback_matches("blue", "blue") or s.fallback_matches("blue" + CUT, "blue" + CUT):
     bad.append("a non-number expectation: equal lines match, a cut line never")
+# fix r2 (tests m4): an invalid escape is a mismatch, not a crash
+if s.fallback_matches("90 km\\q", "90"):
+    bad.append("a fallback line with an invalid escape is a mismatch")
+# fix r2 (rust m1, Codex M4): an overlong line is a mismatch, and the unit match is linear
+import time
+for name, f in (("a 1 MiB fallback line", lambda: s.fallback_matches("90 " + "a" * (1 << 20) + "1", "90")),
+                ("the unit pattern on a 200 KB word", lambda: s.FALLBACK_RE.match("90 " + "a" * 200000 + "1"))):
+    t0 = time.monotonic()
+    r = f()
+    if r or time.monotonic() - t0 > 1.0:
+        bad.append(f"{name}: {r!r} in {time.monotonic() - t0:.2f}s")
+if s.fallback_matches("90 " + "a" * 1100, "90"):
+    bad.append("a fallback line over MAX_LINE_BYTES is a mismatch")
 # same_answer (the hit comparison) is unchanged: no unit, no currency
 if s.same_answer("90 km/h", "90") or s.same_answer("$90", "90") or not s.same_answer("680.0", "680"):
     bad.append("same_answer changed")

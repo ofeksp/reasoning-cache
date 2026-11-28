@@ -31,7 +31,7 @@ from decimal import ROUND_CEILING, ROUND_HALF_EVEN, ROUND_HALF_UP, Decimal, Inva
 
 sys.dont_write_bytecode = True  # no __pycache__ next to the scripts
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from showcase_report import (NUM_RE, Record, Refused, Unread, answer_of, bare, open_owned, path_of,  # noqa: E402
+from showcase_report import (NUM_RE, Record, Refused, Unread, answer_of, bare, open_owned, path_of, printed_text,  # noqa: E402
                              same_answer, write_new)
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -438,7 +438,7 @@ class Seed:
             if self.solve["status"] == 0 and out is not None:
                 a = answer_of(out)[1]
                 self.solve["answer"] = None if a == "none" else clean(a, self.subs)
-                self.solve_raw = None if a == "none" else a
+                self.solve_raw = None if a == "none" else printed_text(a)
             self.cost["solve"] = self.micro(f"run/steps/{solve}")
         build = self.step_of("build")
         if build:
@@ -549,8 +549,11 @@ class Seed:
                 v["differences"], v["differences_omitted"] = self.differences(out)
         b = re.search(r"^scores best=(\S+) ", out or "", re.M)
         v["best"] = score(b.group(1)) if b else None
-        v["answer"] = None if answer == "none" else clean(answer, self.subs)
-        raw = None if answer == "none" else answer
+        # fix r2 (Codex B5): `none` is the no-answer sentinel of a fallback only; a hit's missing
+        # line is an Unread and a decoded `"none"` is the cache's answer
+        missing = outcome != "hit" and answer == "none"
+        v["answer"] = None if missing else clean(answer, self.subs)
+        raw = None if missing else answer
         c = self.micro(f"run/steps/{step}", re.search(r"^cost total=\S+", out or "", re.M) and
                        re.search(r"^cost total=\S+", out or "", re.M).group(0))
         v["cost"] = usd(c)
@@ -573,7 +576,7 @@ class Seed:
             if st is not None and st.strip() == "0" and so is not None:
                 a = answer_of(so)[1]
                 s_answer = None if a == "none" else clean(a, self.subs)
-                s_raw = None if a == "none" else a
+                s_raw = None if a == "none" else printed_text(a)
             if st is not None:
                 sc = self.micro(f"solve-{vid}")
                 v["solve_cost"] = usd(sc)
@@ -606,6 +609,8 @@ def verdict(answer, s_answer):
     are compared through `bare` only when both bare forms are plain decimals, else as given (the
     bare symbols `$` against `€`, or `$a` against `€a`, are unparsed)."""
     if isinstance(answer, Unread):  # M5/15b C2: a cut or unparsed hit line is never correct
+        return "unparsed"
+    if isinstance(s_answer, Unread):  # fix r2 (Codex B4): a cut S answer is not one to match
         return "unparsed"
     if s_answer is None:
         return "unknown"

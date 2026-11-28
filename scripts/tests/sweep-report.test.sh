@@ -186,6 +186,11 @@ if rep report --out "$t/r4" "$t/fx/d" >"$t/r4.out" 2>&1; then ok "report on swee
   fail "report on sweep d:"; sed 's/^/     /' "$t/r4.out"; fi
 asserts "$t/r4" '
 check("B5c verdicts compare the raw answers: equal for 120 characters, then different, is unparsed", v("theta","02")["verdict"] == "unparsed")
+check("15b r2 (Codex B4): one backslash in the cache and in S (printed doubled) is correct", v("theta","03")["verdict"] == "correct")
+check("15b r2 (Codex B4): two backslashes in the cache against S one is not correct", v("theta","04")["verdict"] == "unparsed")
+check("15b r2 (Codex B5): a decoded \"none\" hit is kept as the answer", v("theta","05")["answer"] == "none" and v("theta","05")["verdict"] == "unparsed")
+check("15b r2 (Codex B5): a hit without its answer line is unread (not null, unparsed even when S has none)", isinstance(v("theta","06")["answer"], str) and v("theta","06")["answer"].startswith("[missing]") and v("theta","06")["verdict"] == "unparsed")
+check("15b r2: a cut S answer never matches, even the same text from the cache", v("theta","07")["verdict"] == "unparsed")
 '
 if [[ "$(python3 -I -B -c 'import sys; sys.path.insert(0, sys.argv[1]); import sweep_report as r; print(r.verdict("1", "0." + "0" * 39 + "1"))' "$root/scripts/lib")" == wrong ]]; then ok "B5c rounding at any precision: 1 against 0.(39 zeros)1 is wrong, no crash"; else fail "B5c rounding at any precision"; fi
 # M5/14 P7 (D73): `rounding` only when S shows a precision and the cache answer is more precise
@@ -318,6 +323,14 @@ case "$out" in *'total $153.00 (17 seeds)'*) ok "B6b the committed seeds: \$153.
 mk_seed "$t/s/bad" "${std/SERVE_COUNT=7/SERVE_COUNT=13}" 1
 rc=0 && out="$(rep cost "$t/s/bad" 2>&1)" || rc=$?
 if ((rc == 2)); then ok "B6a a bad caps.env is refused (exit 2)"; else fail "B6a bad caps.env: exit $rc, $out"; fi
+
+# --- M5/15b fix r2 (security M1, Codex B3): the showcase summary of a run whose decoded hit value
+# holds ESC and a newline (alpha's variant 06) prints one line per variant and no raw control byte
+if env -i PATH="/usr/bin:/bin" HOME="$home" python3 -I -B "$root/scripts/lib/showcase_report.py" summary "$t/fx/a/alpha/run" >"$t/sum.out" 2>"$t/sum.err" &&
+  [[ "$(grep -c '' "$t/sum.out")" == 7 && "$(grep -c '^variant ' "$t/sum.out")" == 7 ]] &&
+  ! LC_ALL=C grep -q $'[\x01-\x1f\x7f]' "$t/sum.out" && grep -qF 'answer 58|7`.5\u{1b}[2J\u{a}X' "$t/sum.out"; then
+  ok "15b r2 the showcase summary escapes control characters in a decoded hit (one line per variant)"
+else fail "15b r2 the showcase summary leaks control characters:"; cat -v "$t/sum.out" "$t/sum.err" | sed 's/^/     /'; fi
 
 # fix r2 row 26: no bytecode in git, none written next to the scripts by these tests
 if ((had_pycache)) || [[ ! -e "$root/scripts/lib/__pycache__" ]]; then ok "no __pycache__ written under scripts/lib"
