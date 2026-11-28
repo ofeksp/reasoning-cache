@@ -417,8 +417,8 @@ impl Decimal {
 
     /// A JSON number's text, read exactly. `None` when the text is not a plain JSON number
     /// (a mantissa with a character other than digits and one `.`), when its exponent does
-    /// not fit an `i64`, or when the exponent after moving the point past the fraction and the
-    /// trailing zeros overflows an `i64`. `serde_json`'s default `Number` text (an `i64`, a
+    /// not fit an `i64`, or when the final exponent (after moving the point past the fraction
+    /// and dropping the trailing zeros) of a non-zero value does not fit an `i64`. `serde_json`'s default `Number` text (an `i64`, a
     /// `u64`, or a float's shortest round trip, exponent within ±324) always parses; the
     /// failures are reachable only with `arbitrary_precision`, and the caller then breaks the
     /// condition ([`decide`]).
@@ -437,14 +437,15 @@ impl Decimal {
         }
         let digits = format!("{int}{frac}");
         let kept = digits.trim_end_matches('0');
-        let shift = i64::try_from(digits.len() - kept.len()).ok()?;
-        let exponent = exponent
-            .checked_sub(i64::try_from(frac.len()).ok()?)?
-            .checked_add(shift)?;
         let significant = kept.trim_start_matches('0');
         if significant.is_empty() {
             return Some(Self::zero());
         }
+        // In `i128` (lengths are far below 2^64), narrowed once: only the final exponent
+        // must fit, not a step (`1.0e-9223372036854775808` is `1e-9223372036854775808`).
+        let shift = i128::try_from(digits.len() - kept.len()).ok()?;
+        let frac_len = i128::try_from(frac.len()).ok()?;
+        let exponent = i64::try_from(i128::from(exponent) - frac_len + shift).ok()?;
         Some(Self {
             negative,
             digits: significant.to_owned(),

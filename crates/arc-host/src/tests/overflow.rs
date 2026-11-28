@@ -195,6 +195,21 @@ fn every_guest_release_profile_checks_overflow() {
             "entry.sh's cargo invocation must not override the profile: {override_:?}"
         );
     }
+    // Nor does any other command (comments aside) set a profile some other way, e.g. by
+    // writing a `[profile.release]` into the private `CARGO_HOME` config the invocation reads.
+    for line in entry.lines().filter(|l| !l.trim_start().starts_with('#')) {
+        for override_ in [
+            "overflow-checks",
+            "CARGO_PROFILE",
+            "[profile",
+            "profile.release",
+        ] {
+            assert!(
+                !line.contains(override_),
+                "entry.sh must not set a profile ({override_:?}): {line}"
+            );
+        }
+    }
     assert!(
         release_checks_overflow(&workspace_toml("guests/Cargo.toml"), "guests/Cargo.toml"),
         "the hand-written guests' release profile must set overflow-checks = true"

@@ -179,6 +179,20 @@ fn an_operand_that_cannot_be_read_exactly_breaks_the_condition() {
     for text in ["1e99999999999999999999", "-5e-99999999999999999999", "1x"] {
         assert_eq!(Decimal::from_text(text), None, "{text}");
     }
+    // Codex r2 #1: only the final exponent must fit, so equal texts at the `i64` edge are
+    // read (and equal), and a zero is zero at any exponent.
+    let edge = Decimal::from_text("1e-9223372036854775808");
+    assert!(edge.is_some());
+    assert_eq!(Decimal::from_text("1.0e-9223372036854775808"), edge);
+    assert_eq!(
+        Decimal::from_text("10e9223372036854775806"),
+        Decimal::from_text("1e9223372036854775807")
+    );
+    assert_eq!(Decimal::from_text("1.5e-9223372036854775808"), None);
+    assert_eq!(
+        Decimal::from_text("0.0e-9223372036854775808"),
+        Some(Decimal::zero())
+    );
     let one = || operand(&number(), &json!(1));
     assert!(one().is_some());
     for relation in [
