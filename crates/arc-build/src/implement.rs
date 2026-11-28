@@ -583,9 +583,12 @@ impl Builder {
         }
         // The root is judged against Phase 1's expected output, helpers against the transcript
         // alone (D41 d, D57 k); J's caps are checked now, so J never refuses it after a paid call.
+        // Only the root's run says whether the question asks for a precision (D73, P5).
+        let template = &analysis.parameters.template;
         let reference = Reference {
             transcript: transcript.to_owned(),
             expected_answer: (target.root).then(|| analysis.isolation.expected_output.clone()),
+            states_precision: target.root && precision::states_precision(template),
         };
         judge
             .check_reference(&reference)

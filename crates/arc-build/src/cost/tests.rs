@@ -320,6 +320,7 @@ fn reference() -> Reference {
     Reference {
         transcript: TRANSCRIPT.to_owned(),
         expected_answer: None,
+        states_precision: false,
     }
 }
 

@@ -468,12 +468,25 @@ fn p2_implement_states_the_precision_rule_and_check() {
         "Compute at full precision: never round to cents or to a number of decimals to match how \
          S displayed a value",
         "Precision rule (checked before the function runs; a file that fails it is not run)",
-        "`round` or `round_ties_even`",
-        "`floor`, `ceil` or `trunc` of an expression that multiplies or divides by a power of ten",
-        "a format precision such as `{:.2}` whose text is parsed back to a number",
+        "rounding in any form, anywhere in the file",
+        "by whatever means",
+        "A file too large or too intricate to check fully is refused too",
         "stage \"precision\"",
     ]) {
         assert!(text.contains(needle), "{needle:?} not in: {text}");
+    }
+    // Round-1 amendment (security m3): the rule is stated generally, never as the check's list
+    // of patterns, which would steer B toward the unlisted forms.
+    let rule = folded(super::PRECISION_RULE);
+    for pattern in [
+        "round_ties_even",
+        "floor",
+        "trunc",
+        "{:.2}",
+        "power of ten",
+        "rem_euclid",
+    ] {
+        assert!(!rule.contains(pattern), "{pattern:?} listed in: {rule}");
     }
 }
 
@@ -488,8 +501,12 @@ fn p5_judge_states_the_precision_agreement_rule() {
          numerically",
         "Any other difference is a disagreement",
         "fewer decimal places than S's value never agrees by this rule",
-        "The exception never applies to a final answer that the problem asks for at a precision \
-         (decimal places, nearest unit): that answer must already be rounded as asked.",
+        // Round-1 amendment (security m1): J recomputes the step at full precision.
+        "and the output equals the value the step gives at full precision when you recompute it \
+         from the inputs S used",
+        // Round-1 amendment (Codex r1 B1): the host's flag, not J's guess, ends the exception.
+        "\"question_states_precision\": true",
+        "the exception does not apply to the function's final answer",
     ] {
         assert!(text.contains(needle), "{needle:?} not in: {text}");
     }

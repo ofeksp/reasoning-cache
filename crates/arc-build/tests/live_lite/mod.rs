@@ -231,6 +231,7 @@ pub(crate) fn judge_case() -> (CandidateRun, Reference) {
     let reference = Reference {
         transcript: TRANSCRIPT.to_owned(),
         expected_answer: Some(GOLDEN.to_owned()),
+        states_precision: false,
     };
     (run, reference)
 }

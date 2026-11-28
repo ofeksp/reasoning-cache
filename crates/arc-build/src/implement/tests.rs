@@ -2122,6 +2122,138 @@ async fn reused_rounding_entry_is_checked_as_helper() {
     let fb = feedback_of(&o.b[1]);
     assert_eq!(fb.len(), 1, "{fb:?}");
     assert_eq!(fb[0].0, "precision", "{fb:?}");
+
+    // Fail closed (round-1 amendment, Codex r1 M3): a clean entry the check cannot fully check
+    // (over this build's size cap) is refused too, before it is run or judged.
+    let env = env_with_add_again();
+    let mut small = cfg(1, 0);
+    small.max_narration_source_bytes = ADD_RS.len() - 1;
+    let reuse = reuse_reply(ADD_AGAIN, &json!(3), &json!(4));
+    let o = run("add", &[&reuse], &[], small, &env).await;
+    let fb = exhausted_feedback_of(o.result);
+    assert_eq!(fb.len(), 1, "{fb:?}");
+    assert_eq!(fb[0].stage, Stage::Precision, "{fb:?}");
+    assert!(
+        fb[0].message.contains("could not be fully checked"),
+        "{fb:?}"
+    );
+    assert!(o.j.is_empty(), "not judged");
+}
+
+/// The loop's last feedback, when it ran out of tries.
+#[track_caller]
+fn exhausted_feedback_of(r: Result<Candidate, ImplementError>) -> Vec<Feedback> {
+    match r {
+        Err(ImplementError::Exhausted { feedback, .. }) => feedback,
+        other => panic!("expected Exhausted, got {other:?}"),
+    }
+}
+
+/// D73 P4 (row 17 of the round-1 triage): a rounding library entry reused as the root is
+/// accepted without a precision check when the root is exempt (the template asks for a
+/// precision), and refused with `precision` feedback when it is not.
+#[tokio::test]
+async fn reused_rounding_entry_as_the_root_is_checked_unless_exempt() {
+    let rounding = format!("{ENTRY_RS}\nfn unreached(x: f64) -> f64 {{ x.round() }}\n");
+    let multiply_io: &[&str] = &["quantity to multiply", "fraction to multiply by"];
+    let mut env = env_lib(&[
+        (MULTIPLY_DESC, MULTIPLY_RS, multiply_io, &["the product"]),
+        (ADD_DESC, ADD_RS, &[FIRST, SECOND], &["the sum"]),
+        (
+            ROOT_AGAIN,
+            &rounding,
+            &[MORNING, FRACTION],
+            &["total apples picked"],
+        ),
+    ]);
+    env.build_fn = no_build;
+    let reuse = json!({"reuse": ROOT_AGAIN}).to_string();
+    let attempt = |a: Analysis| {
+        let (env, reuse) = (&env, &reuse);
+        async move {
+            let (b_fake, j_fake) = (
+                Arc::new(FakeTransport::new()),
+                Arc::new(FakeTransport::new()),
+            );
+            script(&b_fake, &[reuse]);
+            script(&j_fake, &[PASS]);
+            let b = builder_with(&b_fake, RoleConfigs::defaults(), cfg(1, 0));
+            let j = judge_with(&b, &j_fake, cfg(1, 0));
+            let mut library = env.library();
+            let r = b
+                .implement(&a, TRANSCRIPT, "total", env, &j, &mut library)
+                .await;
+            (r, j_fake.requests())
+        }
+    };
+    let mut exempt = analysis();
+    exempt
+        .parameters
+        .template
+        .push_str(" Round the answer to the nearest apple.");
+    let (r, j) = attempt(exempt).await;
+    assert_eq!(r.unwrap().reused.as_deref(), Some(ROOT_AGAIN));
+    // The root's run tells J the question asks for a precision (P5).
+    assert_eq!(
+        data(&j[0])["reference"]["question_states_precision"],
+        json!(true)
+    );
+    let (r, j) = attempt(analysis()).await;
+    let fb = exhausted_feedback_of(r);
+    assert_eq!(fb.len(), 1, "{fb:?}");
+    assert_eq!(fb[0].stage, Stage::Precision, "{fb:?}");
+    assert!(j.is_empty(), "not judged");
+}
+
+/// D73 P5 (round-1 amendment, Codex r1 B1): only a root run carries the host's precision flag,
+/// and only when the template states a precision; a helper's run never does.
+#[tokio::test]
+async fn root_judge_distinguishes_requested_precision() {
+    let host = HostConfig::default();
+    let env = env_with(
+        &host,
+        &host,
+        &[(MULTIPLY_DESC, MULTIPLY_RS), (ADD_DESC, ADD_RS)],
+    );
+    let empty = self::env();
+    let judged = |function: &'static str, reply: String, phrase: bool| {
+        let env = if function == "add" { &empty } else { &env };
+        async move {
+            let (b_fake, j_fake) = (
+                Arc::new(FakeTransport::new()),
+                Arc::new(FakeTransport::new()),
+            );
+            script(&b_fake, &[&reply]);
+            script(&j_fake, &[PASS]);
+            let mut a = analysis();
+            if phrase {
+                a.parameters
+                    .template
+                    .push_str(" Give it to 2 decimal places.");
+            }
+            let b = builder_with(&b_fake, RoleConfigs::defaults(), cfg(5, 0));
+            let j = judge_with(&b, &j_fake, cfg(5, 0));
+            let mut library = env.library();
+            b.implement(&a, TRANSCRIPT, function, env, &j, &mut library)
+                .await
+                .unwrap();
+            data(&j_fake.requests()[0])["reference"].clone()
+        }
+    };
+    let root = || json!({"source": ENTRY_RS}).to_string();
+    let with = judged("total", root(), true).await;
+    let without = judged("total", root(), false).await;
+    assert_eq!(with["question_states_precision"], json!(true));
+    assert!(
+        without.get("question_states_precision").is_none(),
+        "{without}"
+    );
+    assert_eq!(with["expected_answer"], without["expected_answer"]);
+    let helper = judged("add", add_reply(), true).await;
+    assert!(
+        helper.get("question_states_precision").is_none(),
+        "{helper}"
+    );
 }
 
 #[tokio::test]

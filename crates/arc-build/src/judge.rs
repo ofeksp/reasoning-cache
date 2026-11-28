@@ -48,6 +48,11 @@ pub struct Reference {
     /// The expected answer, when known: Phase 1's expected output for the root in Phase 5
     /// (D41 d), the golden label in root validation (D44 c); `None` for a helper.
     pub expected_answer: Option<String>,
+    /// Whether the question asks for a precision, by the host's phrase rule on the template
+    /// (D73, M5/14 P5, `precision::states_precision`): set only for a root run (Phase 5's root,
+    /// root validation). When set, J's request says so (`"question_states_precision": true`
+    /// in `"reference"`) and J's one-way precision exception does not apply to the answer.
+    pub states_precision: bool,
 }
 
 /// The committee's verdict.
@@ -132,13 +137,19 @@ impl Judge {
             let phase = Phase::Judge {
                 member: Some(member),
             };
+            let mut refs = json!({
+                "transcript": reference.transcript,
+                "expected_answer": reference.expected_answer,
+            });
+            // Only a root run whose question asks for a precision carries the flag, so every
+            // other request is unchanged (D73).
+            if reference.states_precision {
+                refs["question_states_precision"] = Value::Bool(true);
+            }
             let data = json!({
                 "member": member,
                 "function": run,
-                "reference": {
-                    "transcript": reference.transcript,
-                    "expected_answer": reference.expected_answer,
-                },
+                "reference": refs,
             });
             let (client, budget) = (&self.client, &self.budget);
             let asker = Asker::new(client, &self.config, budget, Role::Judge, phase)

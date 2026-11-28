@@ -4,10 +4,27 @@
 use super::*;
 use crate::artifacts::Shape;
 
-/// The rules found in `src`, by line (host faults fail the test).
+/// The sites `src` has under `c` (host faults and an unchecked source fail the test).
+#[track_caller]
+fn sites_in(src: &str, c: &BuilderConfig) -> Vec<Site> {
+    match sites(src, c).unwrap() {
+        Found::Sites(s) => s,
+        Found::Unchecked(why) => panic!("unchecked ({why:?}): {src}"),
+    }
+}
+
+/// Why `src` could not be checked under `c`, if it could not.
+fn unchecked(src: &str, c: &BuilderConfig) -> Option<Unchecked> {
+    match sites(src, c).unwrap() {
+        Found::Sites(_) => None,
+        Found::Unchecked(why) => Some(why),
+    }
+}
+
+/// The rules found in `src`, by line.
+#[track_caller]
 fn found(src: &str) -> Vec<(usize, Rule)> {
-    sites(src, &BuilderConfig::default())
-        .unwrap()
+    sites_in(src, &BuilderConfig::default())
         .into_iter()
         .map(|s| (s.line, s.rule))
         .collect()
@@ -109,13 +126,27 @@ fn a_every_form_of_round_is_flagged() {
     }
 }
 
+/// (a) a function or method the file defines as `round`: a local `fn round` passed as a value
+/// is caught at its definition (Codex r1 M6); a variable named `round` is not.
+#[test]
+fn a_a_round_the_file_defines_is_flagged() {
+    let local = "fn round(x: f64) -> f64 { (x + 0.5).floor() }\n\
+                 fn h(x: f64) -> f64 { [x].into_iter().map(round).sum::<f64>() }\n";
+    assert_eq!(found(local), [(1, Rule::Round)]);
+    let method = "struct S;\nimpl S {\n    fn round_ties_even(&self) -> f64 { 1.0 }\n}\n";
+    assert_eq!(found(method), [(3, Rule::Round)]);
+    let in_trait = "trait T { fn round(&self) -> f64; }\n";
+    assert_eq!(found(in_trait), [(1, Rule::Round)]);
+    clean("{ let round = |y: f64| y; [x].into_iter().map(round).sum::<f64>() }");
+}
+
 #[test]
 fn b_a_scaled_cut_is_flagged() {
     for body in [
         "(x * 100.0).floor() / 100.0",
         "(x * 100.0 + 0.5).floor() / 100.0",
         "(x / 0.01).trunc()",
-        "(x / 100.0).floor()",
+        "(x / -0.01).trunc()",
         "vec![x * 100.0][0].floor()",
         "(x * 100.0).r#floor()",
         "(1000 as f64 * x).ceil()",
@@ -126,8 +157,110 @@ fn b_a_scaled_cut_is_flagged() {
         "f64::floor(x * 100.0)",
         "x.mul_add(1.0, 0.0).max((x * 100.0).abs()).floor()",
         "{ let mut y = x; y *= 1_000.0; y }.trunc()",
+        // Codex r1 M4, M5 and the test reviewer's misses (row 6): negative scales, `pow`, and
+        // a `powi` inside a macro in the cut's operand.
+        "(x * -100.0).floor() / -100.0",
+        "(-100.0 * x).floor()",
+        "(x * 10i32.pow(2) as f64).floor()",
+        "(x * i32::pow(10, 2) as f64).floor()",
+        "vec![x * f64::powi(10.0, 2)][0].floor() / 100.0",
+        "{ let mut y = x; y /= 0.001; y }.floor()",
+        // K6 of the test review: a power of ten before `*` scales too.
+        "(100.0 * x).floor()",
     ] {
         flagged(body, Rule::ScaledCut);
+    }
+}
+
+/// (b) flags only a scale-up: a division by a power of ten above 1, or a multiplication by one
+/// below 1, is a count or a unit change, not a rounding to decimals (round-1 amendment, row 10).
+#[test]
+fn b_a_scale_down_is_not_flagged() {
+    for body in [
+        "(n / 10.0).ceil()",
+        "(n * size / 100.0).floor()",
+        "(x / 1000.0).floor()",
+        "(x / 100.0).floor()",
+        "(x * 0.01).floor()",
+        "{ let mut y = x; y /= 100.0; y }.floor()",
+        "{ let mut y = x; y *= 0.1; y }.floor()",
+    ] {
+        clean(body);
+    }
+}
+
+/// Kill tests for the round-1 surviving mutants (test review K1-K3, K5-K8; K4 is in (c)).
+#[test]
+fn surviving_mutants_are_killed() {
+    // K1: an unscaled path-called cut, and a non-cut call with a scaled argument.
+    clean("f64::floor(x) + f64::max(x, x * 100.0)");
+    // K2, K3: a pow of something other than 10 is no scale.
+    clean("(x * n.powi(2)).floor()");
+    clean("(x * f64::powi(n, 2)).floor()");
+    // K5: an empty placeholder is no precision (and no fault).
+    clean("format!(\"{}\", x).parse().unwrap_or(0.0)");
+    // K7: raw tokens, a literal after a plain `=` is no scale.
+    clean("vec![@ n = 100.0 => x.floor()]; 0.0");
+    // K8: a lone `:` after a joint punct still splits the piece.
+    clean("vec![@ (x * 2.0).floor() =: x * 100.0 =>]; 0.0");
+    // K6, raw: a power of ten before `*`.
+    assert_eq!(
+        rules("vec![@ (100.0 * x).floor() =>]; 0.0"),
+        [Rule::ScaledCut]
+    );
+}
+
+/// (b2) a remainder or Euclidean step by a power of ten below 1 (security m2, row 2).
+#[test]
+fn b2_a_decimal_remainder_is_flagged() {
+    for body in [
+        "x - x % 0.01",
+        "x - x % -0.01",
+        "x.div_euclid(0.01) * 0.01",
+        "x - x.rem_euclid(0.001)",
+        "x - f64::rem_euclid(x, 0.01)",
+        "f64::div_euclid(x, 1e-2) / 100.0",
+        "{ let mut r = x; r %= 0.01; x - r }",
+    ] {
+        flagged(body, Rule::Remainder);
+    }
+    for body in [
+        "x % 10.0",
+        "x % 2.0",
+        "x % 1.0",
+        "x.rem_euclid(7.0)",
+        "n.div_euclid(100.0)",
+        "f64::rem_euclid(0.01, x)",
+    ] {
+        clean(body);
+    }
+    for (src, want) in [
+        (
+            "fn m(x: f64) { vec![@ x % 0.01 =>]; }",
+            vec![Rule::Remainder],
+        ),
+        (
+            "fn m(x: f64) { vec![@ x %= 0.001 =>]; }",
+            vec![Rule::Remainder],
+        ),
+        (
+            "fn m(x: f64) { vec![@ x % -0.01 =>]; }",
+            vec![Rule::Remainder],
+        ),
+        (
+            "fn m(x: f64) { vec![@ x.div_euclid(0.01) =>]; }",
+            vec![Rule::Remainder],
+        ),
+        (
+            "fn m(x: f64) { vec![@ f64::rem_euclid(x, 0.01) =>]; }",
+            vec![Rule::Remainder],
+        ),
+        ("fn m(x: f64) { vec![@ x % 10.0 =>]; }", vec![]),
+        ("fn m(x: f64) { vec![@ x.rem_euclid(7.0) =>]; }", vec![]),
+        ("fn m(x: f64) { vec![@ rem_euclid(x, 0.01) =>]; }", vec![]),
+    ] {
+        let rules: Vec<Rule> = found(src).into_iter().map(|(_, r)| r).collect();
+        assert_eq!(rules, want, "{src}");
     }
 }
 
@@ -141,8 +274,26 @@ fn c_rounding_through_text_is_flagged() {
         "format!(\"{x:.>1.2}\").parse().unwrap_or(0.0)",
         "format!(\"{x:0^8.2}\").parse().unwrap_or(0.0)",
         "format!(\"{:<.2}\", x).parse().unwrap_or(0.0)",
+        // Codex r1 M5, test review K4 and misses (row 6): `concat!`, a reference, indexing,
+        // and a parse by path.
+        "format!(concat!(\"{:\", \".2}\"), x).parse::<f64>().unwrap_or(0.0)",
+        "format!(concat!(\"{:\", concat!(\".\", 2), \"}\"), x).parse().unwrap_or(0.0)",
+        "(&format!(\"{:.2}\", x)).parse().unwrap_or(0.0)",
+        "format!(\"{:.2}\", x)[..].parse().unwrap_or(0.0)",
+        "str::parse::<f64>(&format!(\"{:.2}\", x)).unwrap_or(0.0)",
+        "f64::from_str(&format!(\"{:.2}\", x)).unwrap_or(0.0)",
+        "<f64 as FromStr>::from_str(format!(\"{:.2}\", x).as_str()).unwrap_or(0.0)",
+        "FromStr::from_str(&format!(\"{x:.3}\")).unwrap_or(0.0)",
     ] {
         flagged(body, Rule::TextRound);
+    }
+    for body in [
+        "str::parse::<f64>(&format!(\"{}\", x)).unwrap_or(0.0)",
+        "format!(concat!(\"{\", \"}\"), x).parse().unwrap_or(0.0)",
+        "format!(concat!(\"{:\", stringify!(x), \"}\"), x).parse().unwrap_or(0.0)",
+        "f64::from_str(\"1.5\").unwrap_or(x)",
+    ] {
+        clean(body);
     }
 }
 
@@ -213,7 +364,24 @@ fn macro_tokens_that_do_not_parse_are_scanned() {
             Rule::ScaledCut,
         ),
         (
-            "fn m(mut y: f64) { vec![@ { y /= 100.0; y }.floor() =>]; }",
+            "fn m(mut y: f64) { vec![@ { y /= 0.01; y }.floor() =>]; }",
+            Rule::ScaledCut,
+        ),
+        // Row 6: a one-segment cut call, a negative scale and a `powi` of 10, in raw tokens.
+        (
+            "fn m(x: f64) { vec![@ floor(x * 100.0) =>]; }",
+            Rule::ScaledCut,
+        ),
+        (
+            "fn m(x: f64) { vec![@ (x * -100.0).floor() =>]; }",
+            Rule::ScaledCut,
+        ),
+        (
+            "fn m(x: f64) { vec![@ (x * 10f64.powi(2)).floor() =>]; }",
+            Rule::ScaledCut,
+        ),
+        (
+            "fn m(x: f64) { vec![@ (x * f64::powi(10.0, 2)).floor() =>]; }",
             Rule::ScaledCut,
         ),
     ] {
@@ -225,6 +393,10 @@ fn macro_tokens_that_do_not_parse_are_scanned() {
         "fn m(round: f64) { vec![@ round + 1.0 =>]; }",
         "fn m(x: f64) { vec![@ (x * 2.0).floor() =>]; }",
         "fn m(x: f64) { vec![@ (x * 1.0).floor() =>]; }",
+        "fn m(x: f64) { vec![@ (x / 100.0).floor() =>]; }",
+        "fn m(x: f64) { vec![@ (x * 0.01).floor() =>]; }",
+        "fn m(x: f64) { vec![@ (x * 2f64.powi(2)).floor() =>]; }",
+        "fn m(x: f64) { vec![@ (x * f64::powi(2.0, 2)).floor() =>]; }",
     ] {
         assert_eq!(found(clean), [], "{clean}");
     }
@@ -296,6 +468,9 @@ fn precision_phrases() {
         "to 3 significant figures",
         "to two significant digits",
         "round trip and then round the answer",
+        "Give the answer to 2 decimals.",
+        "Answer to 2 d.p.",
+        "How much is it, to the cent?",
     ] {
         assert!(states_precision(yes), "{yes}");
     }
@@ -306,6 +481,10 @@ fn precision_phrases() {
         "significant savings",
         "Maya picks {{1}} apples",
         "groundwork and surrounding fields",
+        "How much do 3 round trips cost?",
+        "a round-trips fare",
+        "she spent ten cents to the store",
+        "a dp of 3",
     ] {
         assert!(!states_precision(no), "{no}");
     }
@@ -380,32 +559,106 @@ fn a_long_line_quotes_each_site() {
     );
 }
 
-/// Bounds: a source at the size cap is checked without fault; one byte over (or too deep, or
-/// unparsable) has no precision problems: the narration check reports it.
+/// Bounds and fail closed (round-1 amendment, Codex r1 M3): a source at the size cap is
+/// checked; one byte over, too deep or unparsable fails with one entry saying so.
 #[test]
-fn limits_are_the_narration_checks() {
+fn limits_are_the_narration_checks_and_fail_closed() {
     let mut c = BuilderConfig::default();
     let src = in_helper("x.round()");
     c.max_narration_source_bytes = 4096;
     let padded = format!("{src}{}", "/".repeat(4096 - src.len()));
     assert_eq!(padded.len(), 4096);
-    assert_eq!(sites(&padded, &c).unwrap().len(), 1);
+    assert_eq!(sites_in(&padded, &c).len(), 1);
     let over = format!("{padded}/");
-    assert_eq!(sites(&over, &c).unwrap(), []);
-    assert_eq!(check(&over, &c).unwrap(), Vec::<String>::new());
+    assert_eq!(unchecked(&over, &c), Some(Unchecked::TooLarge));
+    let one = |src: &str, c: &BuilderConfig, want: &str| {
+        let p = check(src, c).unwrap();
+        assert_eq!(p.len(), 1, "{p:?}");
+        assert!(
+            p[0].starts_with("the file could not be fully checked"),
+            "{p:?}"
+        );
+        assert!(p[0].contains(want), "{p:?}");
+    };
+    one(&over, &c, "size limit");
+    let clean_over = format!("{}{}", in_helper("x"), "/".repeat(4096));
+    one(&clean_over, &c, "size limit");
     c.max_narration_source_depth = 2;
-    assert_eq!(sites(&in_helper("((x)).round()"), &c).unwrap(), []);
-    assert_eq!(found("fn f( { x.round() }"), []);
+    let deep = in_helper("((x)).floor()");
+    assert_eq!(unchecked(&deep, &c), Some(Unchecked::Unparsable));
+    one(&deep, &c, "does not parse");
+    let d = BuilderConfig::default();
+    assert_eq!(unchecked("fn f( { x }", &d), Some(Unchecked::Unparsable));
+    one("fn f( { x }", &d, "does not parse");
 }
 
-/// Bounds: a large file of macro tokens at the default cap is checked in reasonable time.
+/// The work budget (round-1 amendment, rust m1, Codex r1 M7, row 8): every walk spends it and
+/// a source that spends it fails closed. A tiny budget is spent by a small file that passes
+/// with the default budget.
+#[test]
+fn the_work_budget_fails_closed() {
+    let depth = BuilderConfig::default().max_narration_source_depth;
+    let src = in_helper("vec![@ (x * 2.0).floor(), json!({\"a\": [x, x]}) => ]; x");
+    assert_eq!(find(&src, depth, WORK_BUDGET), Found::Sites(vec![]));
+    assert_eq!(
+        find(&src, depth, 10),
+        Found::Unchecked(Unchecked::OverBudget)
+    );
+    // Sites found before the budget ran out do not make it pass or list partial sites.
+    let rounds = in_helper("x.round() + vec![@ (x * 2.0).floor() => ][0]");
+    assert_eq!(
+        find(&rounds, depth, 3),
+        Found::Unchecked(Unchecked::OverBudget)
+    );
+    // Cut chains spend it through the receivers walked (`scaled`).
+    let chain = in_helper(&format!("x{}", ".floor()".repeat(20)));
+    assert_eq!(
+        find(&chain, depth, 150),
+        Found::Unchecked(Unchecked::OverBudget)
+    );
+    assert_eq!(find(&chain, depth, 300), Found::Sites(vec![]));
+}
+
+/// Bounds: a large file of ordinary macro use at the default size cap is checked within the
+/// work budget (no wall-clock assertion, test review nit, row 18).
 #[test]
 fn a_large_macro_heavy_source_is_checked() {
+    let cap = BuilderConfig::default().max_narration_source_bytes;
     let line = "    let _ = vec![@ (x * 2.0).floor(), json!({\"a\": [x, x]}) => ];\n";
-    let body = line.repeat(BuilderConfig::default().max_narration_source_bytes / line.len() - 2);
-    let src = in_helper(&format!("{body}x.round()"));
-    assert!(src.len() <= BuilderConfig::default().max_narration_source_bytes);
-    let start = std::time::Instant::now();
+    let src = in_helper(&format!("{}x.round()", line.repeat(cap / line.len() - 2)));
+    assert!(src.len() <= cap);
     assert_eq!(found(&src).len(), 1);
-    assert!(start.elapsed() < std::time::Duration::from_secs(20));
+    let line = "    let _ = vec![json!({\"a\": [x, x * 2.0]}), json!([x]), vec![vec![x]]];\n";
+    let src = in_helper(&format!("{}x", line.repeat(cap / line.len() - 2)));
+    assert!(src.len() <= cap);
+    assert_eq!(found(&src), []);
+}
+
+/// The worst shapes for the scan's repeated walks, at the default caps, fail closed rather
+/// than run long: nested macro groups that do not parse (the rust review's m1 proof), and chains of cuts
+/// whose receivers are each walked again (Codex r1 M7).
+#[test]
+fn the_worst_shapes_spend_the_budget() {
+    let c = BuilderConfig::default();
+    let cap = c.max_narration_source_bytes;
+    // `m!([a, a, ..., [a, ..., x.round() : b] : b])`, nested 100 deep, near the size cap.
+    let levels = 100;
+    let fill = "a, ".repeat((cap - 400 - levels * 8) / (3 * levels));
+    let mut inner = "x.round()".to_owned();
+    for _ in 0..levels {
+        inner = format!("[{fill}{inner} : b]");
+    }
+    let nested = format!("fn h(x: f64) {{ m!({inner}); }}\n");
+    assert!(nested.len() <= cap, "{}", nested.len());
+    assert_eq!(unchecked(&nested, &c), Some(Unchecked::OverBudget));
+    let p = check(&nested, &c).unwrap();
+    assert!(
+        p.len() == 1 && p[0].contains("more work than the limit"),
+        "{p:?}"
+    );
+    // Many long cut chains inside macro arguments.
+    let chain = format!("vec![x{}];\n", ".floor()".repeat(120));
+    let chains = in_helper(&chain.repeat((cap - 200) / chain.len()));
+    assert!(chains.len() <= cap);
+    assert_eq!(unchecked(&chains, &c), Some(Unchecked::OverBudget));
 }

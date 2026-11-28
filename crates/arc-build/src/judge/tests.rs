@@ -33,6 +33,7 @@ fn reference() -> Reference {
     Reference {
         transcript: "TRANSCRIPT-SENTINEL 3 + 4 = 7".to_owned(),
         expected_answer: Some("EXPECTED-SENTINEL 7".to_owned()),
+        states_precision: false,
     }
 }
 
@@ -126,6 +127,25 @@ async fn expected_answer_is_optional() {
     assert_eq!(v, Verdict::Pass);
     let user = &texts(&fake.requests()[0])[0].1;
     assert!(!user.contains("EXPECTED-SENTINEL"));
+}
+
+/// D73, M5/14 P5 (round-1 amendment, Codex r1 B1): the host's precision flag reaches J's
+/// data only when set, so two requests that differ only by it differ.
+#[tokio::test]
+async fn the_precision_flag_is_in_the_reference_only_when_set() {
+    let reference_sent = |states_precision: bool| async move {
+        let fake = Arc::new(FakeTransport::new());
+        script(&fake, &[PASS]);
+        let mut r = reference();
+        r.states_precision = states_precision;
+        judge(&fake, cfg(1, 0)).judge(&run(), &r).await.unwrap();
+        crate::test_support::data(&fake.requests()[0])["reference"].clone()
+    };
+    let unset = reference_sent(false).await;
+    assert!(unset.get("question_states_precision").is_none(), "{unset}");
+    let set = reference_sent(true).await;
+    assert_eq!(set["question_states_precision"], json!(true));
+    assert_eq!(set["transcript"], unset["transcript"]);
 }
 
 #[tokio::test]
@@ -316,6 +336,7 @@ async fn text_caps_and_the_run_cap_are_as_sent() {
     let at_cap = Reference {
         transcript: MIXED.to_owned(),
         expected_answer: Some(MIXED.to_owned()),
+        states_precision: false,
     };
     assert_eq!(j.judge(&small_run, &at_cap).await.unwrap(), Verdict::Pass);
     let mut over = at_cap.clone();
@@ -515,6 +536,7 @@ async fn oversized_case_makes_no_call() {
     let ok = Reference {
         transcript: "x".repeat(16),
         expected_answer: Some("y".repeat(8)),
+        states_precision: false,
     };
     // At every cap: accepted.
     assert_eq!(j.judge(&run(), &ok).await.unwrap(), Verdict::Pass);

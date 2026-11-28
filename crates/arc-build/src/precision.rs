@@ -8,46 +8,60 @@
 //!   macro's tokens are parsed as comma-separated expressions; when they do not parse, they are
 //!   split at their top-level `,`, `;` and lone `:` and each piece is parsed alone; a piece that
 //!   still does not parse is scanned token by token (and its bracketed groups as macro tokens
-//!   again).
+//!   again). The token scan applies (a), (b) and (b2), not (c) (a known miss, D73).
 //! - **(a)** any reference to a method or function named `round` or `round_ties_even`: a method
-//!   call, a call by a path ending in that name (`f64::round(x)`, `round(x)`), or a path of two
-//!   or more segments ending in it used as a value (`.map(f64::round)`).
+//!   call, a call by a path ending in that name (`f64::round(x)`, `round(x)`), a path of two or
+//!   more segments ending in it used as a value (`.map(f64::round)`), or a function or method
+//!   the file itself defines under that name (so `.map(round)` of a local `fn round` is caught).
 //! - **(b)** a `floor`, `ceil` or `trunc` call (method or path) whose receiver or an argument
-//!   contains, anywhere inside it, a multiplication or division (`*`, `/`, `*=`, `/=`) by a
-//!   power of ten: a literal power of ten other than 1 (`10.0`, `100`, `1e2`, `0.01`) or a
-//!   `powi`/`powf` of a literal 10. The scale-and-cut form of rounding to decimals.
-//! - **(c)** a `.parse` whose receiver chain (method calls, parentheses, references) starts at a
-//!   `format!`, `write!` or `writeln!` whose format string has a precision (`{:.2}`, `{x:.3}`,
-//!   `{:.*}`): rounding through text.
+//!   contains, anywhere inside it, a scale-up by a power of ten: a multiplication (`*`, `*=`) by
+//!   a power of ten above 1 (`10.0`, `100`, `1e2`, `-100.0`, or a `powi`/`powf`/`pow` of a
+//!   literal 10) or a division (`/`, `/=`) by one below 1 (`0.01`). A division by a power of
+//!   ten above 1 (`(n / 10.0).ceil()`, boxes of 10) is a count, not flagged.
+//! - **(b2)** a remainder or Euclidean step by a power of ten below 1 (`x % 0.01`, `%=`,
+//!   `rem_euclid(0.001)`, `div_euclid(0.01)`): cutting decimals without a cut call.
+//! - **(c)** a parse (`.parse`, `str::parse(..)`, `f64::from_str(..)`, `FromStr::from_str(..)`)
+//!   of a chain (method calls, parentheses, references, indexing) that starts at a `format!`,
+//!   `write!` or `writeln!` whose format string, also one built by `concat!` from literals, has
+//!   a precision (`{:.2}`, `{x:.3}`, `{:.*}`): rounding through text.
 //!
 //! Not flagged: `floor`, `ceil` and `trunc` of anything else, integer division, casts, and a
 //! precision format that is only displayed. Known misses (D73; left to the Phase 5 prompt and to
 //! M6): a scaled value bound to a variable and cut later, `as` casts, text parsed in another
-//! statement, a power of ten held in a named constant.
+//! statement, a power of ten held in a named constant or split into factors, `mul_add`,
+//! `ops::Mul::mul`, `fract` arithmetic, a cut named as a value (`.map(f64::floor)`).
 //!
-//! The root is exempt exactly when [`root_exempt`] holds (P4); the caller decides. The source
-//! shares the narration check's input limits (size cap, nesting depth, the parse thread): a
-//! source those limits refuse, or that does not parse, has no precision problems here, since
-//! the narration check already reports it.
+//! **Fail closed.** A source the check cannot fully check fails it with one entry
+//! ([`Unchecked`]): over the narration check's size or nesting limits (it shares them, and its
+//! parse thread), unparseable, or over [`WORK_BUDGET`], a fixed budget for the scan's repeated
+//! walks (nested macro groups that do not parse, chains of cuts). The root is exempt exactly
+//! when [`root_exempt`] holds (P4); the caller decides.
 
+use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::str::FromStr;
 
 use arc_host::parse_limits::{
     MAX_RUN_CEILING, ParseThread, ParseThreadError, check_nesting, on_parse_thread,
 };
-use proc_macro2::{Delimiter, Spacing, TokenStream, TokenTree};
+use proc_macro2::{Delimiter, Spacing, Span, TokenStream, TokenTree};
 use syn::ext::IdentExt as _;
 use syn::parse::Parser as _;
 use syn::punctuated::Punctuated;
 use syn::visit::{self, Visit};
-use syn::{BinOp, Expr, Ident, Lit, Token};
+use syn::{BinOp, Expr, Ident, Lit, Token, UnOp};
 
 use crate::BuilderConfig;
 use crate::artifacts::{Contract, Kind};
 
 /// Sites listed one by one in the feedback; the rest are counted in one more entry (P3).
 pub const MAX_LISTED_SITES: usize = 8;
+
+/// The scan's work budget, in units of one token walked or parsed or one expression visited
+/// outside the single pass over the file. A source at the default size cap with ordinary
+/// macro use spends a small fraction of it; nested macro groups that do not parse, or long
+/// chains of cuts, spend it, and the source then fails closed ([`Unchecked::OverBudget`]).
+pub const WORK_BUDGET: u64 = 2_000_000;
 
 /// A fault of the host, not of B's source: the check could not run.
 #[derive(Debug, thiserror::Error)]
@@ -65,8 +79,10 @@ pub enum PrecisionError {
 pub enum Rule {
     /// (a) `round` or `round_ties_even`.
     Round,
-    /// (b) `floor`, `ceil` or `trunc` of a value scaled by a power of ten.
+    /// (b) `floor`, `ceil` or `trunc` of a value scaled up by a power of ten.
     ScaledCut,
+    /// (b2) a remainder or Euclidean step by a power of ten below 1.
+    Remainder,
     /// (c) a precision format parsed back to a number.
     TextRound,
 }
@@ -76,8 +92,9 @@ impl Rule {
         match self {
             Self::Round => "(a) rounds with `round` or `round_ties_even`",
             Self::ScaledCut => {
-                "(b) cuts with `floor`, `ceil` or `trunc` a value scaled by a power of ten"
+                "(b) cuts with `floor`, `ceil` or `trunc` a value scaled up by a power of ten"
             }
+            Self::Remainder => "(b2) cuts decimals with a remainder by a power of ten below 1",
             Self::TextRound => "(c) rounds through text: a format precision parsed back",
         }
     }
@@ -94,23 +111,56 @@ pub struct Site {
     pub rule: Rule,
 }
 
-/// Every site of P3's patterns in `source`, ordered by position, each once. Empty when the
-/// source is over the narration check's size or nesting limits or does not parse (that check
-/// reports those).
+/// Why a source could not be fully checked (it then fails the check, P3 fail closed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unchecked {
+    /// Over the narration check's size limit.
+    TooLarge,
+    /// Over its nesting limits, or not parseable as a Rust file.
+    Unparsable,
+    /// The scan spent [`WORK_BUDGET`].
+    OverBudget,
+}
+
+impl Unchecked {
+    fn describe(self) -> &'static str {
+        match self {
+            Self::TooLarge => "the file is over the size limit",
+            Self::Unparsable => "the file does not parse or nests too deeply",
+            Self::OverBudget => {
+                "checking the file needs more work than the limit allows (deeply nested macro \
+                 tokens or long chains of cuts)"
+            }
+        }
+    }
+}
+
+/// What the check found in a source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Found {
+    /// Every site of P3's patterns, ordered by position, each once (empty: it passes).
+    Sites(Vec<Site>),
+    /// The source could not be fully checked, so it fails.
+    Unchecked(Unchecked),
+}
+
+/// What [`check`] found in `source`, before it is worded for B.
 ///
 /// **Blocks**: parsing runs on a scoped thread with a large stack that this call joins; from
 /// async code call it through `spawn_blocking` (D25).
 ///
 /// # Errors
 /// [`PrecisionError`] when the check could not run.
-pub fn sites(source: &str, config: &BuilderConfig) -> Result<Vec<Site>, PrecisionError> {
+pub fn sites(source: &str, config: &BuilderConfig) -> Result<Found, PrecisionError> {
     if source.len() > config.max_narration_source_bytes {
-        return Ok(Vec::new());
+        return Ok(Found::Unchecked(Unchecked::TooLarge));
     }
     let depth = config.max_narration_source_depth;
     // The narration check's thread: the two checks share its stack and limits.
-    match on_parse_thread(ParseThread::NarrationCheck, || find(source, depth)) {
-        Ok(found) => Ok(found.into_iter().collect()),
+    match on_parse_thread(ParseThread::NarrationCheck, || {
+        find(source, depth, WORK_BUDGET)
+    }) {
+        Ok(found) => Ok(found),
         Err(ParseThreadError::Spawn(e)) => Err(PrecisionError::Spawn(e)),
         Err(ParseThreadError::Panicked) => Err(PrecisionError::Internal),
     }
@@ -118,14 +168,23 @@ pub fn sites(source: &str, config: &BuilderConfig) -> Result<Vec<Site>, Precisio
 
 /// What is wrong with the precision of `source`, for B (empty: it passes): one message per
 /// site, at most [`MAX_LISTED_SITES`], then one message counting the rest. Each names the
-/// line, the rule and the site's source line (Debug-quoted, cut to 80 characters).
+/// line, the rule and the site's source line (Debug-quoted, cut to 80 characters). A source
+/// that could not be fully checked gets one message saying why.
 ///
 /// **Blocks** as [`sites`] does.
 ///
 /// # Errors
 /// [`PrecisionError`] when the check could not run.
 pub fn check(source: &str, config: &BuilderConfig) -> Result<Vec<String>, PrecisionError> {
-    let found = sites(source, config)?;
+    let found = match sites(source, config)? {
+        Found::Sites(found) => found,
+        Found::Unchecked(why) => {
+            return Ok(vec![format!(
+                "the file could not be fully checked for rounding, so it is refused: {}",
+                why.describe()
+            )]);
+        }
+    };
     if found.is_empty() {
         return Ok(Vec::new());
     }
@@ -169,9 +228,9 @@ const QUOTE_CUT: usize = 80;
 const EXCERPT_LEAD: usize = 24;
 
 /// Whether the problem template states a precision (P4 i, D73): case-insensitive, on words of
-/// letters: `round`, `rounded` or `rounding` not followed by the word `trip` (`round trip`,
-/// `round-trip`), `nearest`, `decimal place(s)`, `significant figure(s)` or
-/// `significant digit(s)`.
+/// letters: `round`, `rounded` or `rounding` not followed by the word `trip` or `trips`
+/// (`round trip`, `round-trips`), `nearest`, `decimal place(s)`, `decimals`, `d.p.`,
+/// `to the cent`, `significant figure(s)` or `significant digit(s)`.
 pub fn states_precision(template: &str) -> bool {
     let lower = template.to_lowercase();
     let words: Vec<&str> = lower
@@ -181,10 +240,12 @@ pub fn states_precision(template: &str) -> bool {
     words.iter().enumerate().any(|(i, word)| {
         let next = words.get(i + 1).copied();
         match *word {
-            "round" | "rounded" | "rounding" => next != Some("trip"),
-            "nearest" => true,
+            "round" | "rounded" | "rounding" => !matches!(next, Some("trip" | "trips")),
+            "nearest" | "decimals" => true,
             "decimal" => matches!(next, Some("place" | "places")),
             "significant" => matches!(next, Some("figure" | "figures" | "digit" | "digits")),
+            "d" => next == Some("p"),
+            "to" => next == Some("the") && words.get(i + 2).copied() == Some("cent"),
             _ => false,
         }
     })
@@ -197,20 +258,64 @@ pub fn root_exempt(template: &str, answer: &Contract) -> bool {
     answer.kind == Kind::Integer || states_precision(template)
 }
 
-/// The sites, or none when the source is refused by the limits or does not parse.
-fn find(source: &str, depth: usize) -> BTreeSet<Site> {
+/// What the check finds in `source` with `budget` units of work.
+fn find(source: &str, depth: usize, budget: u64) -> Found {
     let Ok(tokens) = TokenStream::from_str(source) else {
-        return BTreeSet::new();
+        return Found::Unchecked(Unchecked::Unparsable);
     };
     if check_nesting(&tokens, depth, MAX_RUN_CEILING).is_err() {
-        return BTreeSet::new();
+        return Found::Unchecked(Unchecked::Unparsable);
     }
     let Ok(file) = syn::parse2::<syn::File>(tokens) else {
-        return BTreeSet::new();
+        return Found::Unchecked(Unchecked::Unparsable);
     };
-    let mut finder = Finder::default();
+    let mut finder = Finder {
+        sites: BTreeSet::new(),
+        work: Work::new(budget),
+    };
     finder.visit_file(&file);
-    finder.sites
+    if finder.work.out {
+        return Found::Unchecked(Unchecked::OverBudget);
+    }
+    Found::Sites(finder.sites.into_iter().collect())
+}
+
+/// The scan's remaining work ([`WORK_BUDGET`]); once spent, every walk stops at once.
+struct Work {
+    left: u64,
+    out: bool,
+}
+
+impl Work {
+    fn new(budget: u64) -> Self {
+        Self {
+            left: budget,
+            out: false,
+        }
+    }
+
+    /// Spends `n` (at least 1) units; false, and nothing left for good, when fewer are left.
+    fn spend(&mut self, n: u64) -> bool {
+        if let Some(left) = self.left.checked_sub(n) {
+            self.left = left;
+            true
+        } else {
+            self.left = 0;
+            self.out = true;
+            false
+        }
+    }
+
+    /// Spends one unit per token of `tokens`, groups included; false once spent.
+    fn spend_tokens(&mut self, tokens: &TokenStream) -> bool {
+        tokens.clone().into_iter().all(|t| {
+            self.spend(1)
+                && match &t {
+                    TokenTree::Group(g) => self.spend_tokens(&g.stream()),
+                    _ => true,
+                }
+        })
+    }
 }
 
 /// `name` without a raw prefix (`r#round` is `round`).
@@ -218,25 +323,57 @@ fn plain(name: &Ident) -> Ident {
     name.unraw()
 }
 
-fn is_round(name: &Ident) -> bool {
+fn named(name: &Ident, names: &[&str]) -> bool {
     let name = plain(name);
-    name == "round" || name == "round_ties_even"
+    names.iter().any(|n| name == n)
+}
+
+fn is_round(name: &Ident) -> bool {
+    named(name, &["round", "round_ties_even"])
 }
 
 fn is_cut(name: &Ident) -> bool {
-    let name = plain(name);
-    name == "floor" || name == "ceil" || name == "trunc"
+    named(name, &["floor", "ceil", "trunc"])
+}
+
+fn is_euclid(name: &Ident) -> bool {
+    named(name, &["rem_euclid", "div_euclid"])
+}
+
+/// A macro's tokens as expressions: all of them comma-separated, else each top-level piece
+/// that parses alone. `Err` holds the pieces that do not parse. Every parse attempt spends one
+/// unit per token parsed.
+fn macro_exprs(tokens: &TokenStream, work: &mut Work) -> (Vec<Expr>, Vec<Vec<TokenTree>>) {
+    if !work.spend_tokens(tokens) {
+        return (Vec::new(), Vec::new());
+    }
+    let parser = Punctuated::<Expr, Token![,]>::parse_terminated;
+    if let Ok(exprs) = parser.parse2(tokens.clone()) {
+        return (exprs.into_iter().collect(), Vec::new());
+    }
+    let (mut exprs, mut raw) = (Vec::new(), Vec::new());
+    for piece in pieces(tokens.clone()) {
+        let stream: TokenStream = piece.iter().cloned().collect();
+        if !work.spend_tokens(&stream) {
+            break;
+        }
+        match syn::parse2::<Expr>(stream) {
+            Ok(e) => exprs.push(e),
+            Err(_) => raw.push(piece),
+        }
+    }
+    (exprs, raw)
 }
 
 /// Collects the sites of everything it visits, macro tokens included.
-#[derive(Default)]
 struct Finder {
     sites: BTreeSet<Site>,
+    work: Work,
 }
 
 impl Finder {
-    fn push(&mut self, name: &Ident, rule: Rule) {
-        let start = name.span().start();
+    fn push_at(&mut self, span: Span, rule: Rule) {
+        let start = span.start();
         self.sites.insert(Site {
             line: start.line,
             column: start.column,
@@ -244,45 +381,69 @@ impl Finder {
         });
     }
 
+    fn push(&mut self, name: &Ident, rule: Rule) {
+        self.push_at(name.span(), rule);
+    }
+
     /// A macro's tokens: as expressions, else piece by piece, else token by token.
-    fn scan(&mut self, tokens: TokenStream) {
-        let parser = Punctuated::<Expr, Token![,]>::parse_terminated;
-        if let Ok(exprs) = parser.parse2(tokens.clone()) {
-            exprs.iter().for_each(|e| self.visit_expr(e));
-            return;
+    fn scan(&mut self, tokens: &TokenStream) {
+        let (exprs, raw) = macro_exprs(tokens, &mut self.work);
+        for e in &exprs {
+            self.visit_expr(e);
         }
-        for piece in pieces(tokens) {
-            let stream: TokenStream = piece.iter().cloned().collect();
-            match syn::parse2::<Expr>(stream) {
-                Ok(e) => self.visit_expr(&e),
-                Err(_) => self.scan_raw(&piece),
-            }
+        for piece in &raw {
+            self.scan_raw(piece);
         }
     }
 
-    /// Tokens that parse as nothing: (a) a `round` name after `.` or `::` or before `(..)`,
-    /// (b) a `floor`/`ceil`/`trunc` after `.` or `::` in a piece that scales by a power of ten
+    /// Tokens that parse as nothing: (a) a `round` name after `.` or `::` or before `(..)`;
+    /// (b) a `floor`/`ceil`/`trunc` likewise in a piece that scales up by a power of ten
     /// anywhere (coarser than the parsed form: it may refuse an unscaled cut beside a scale,
-    /// never the other way); groups
-    /// are macro tokens again.
+    /// never the other way); (b2) a `%` or `%=` by a power of ten below 1, or a
+    /// `rem_euclid`/`div_euclid` after `.` or `::` whose parentheses hold one. Groups are macro
+    /// tokens again.
     fn scan_raw(&mut self, piece: &[TokenTree]) {
-        let scaled = raw_scaled(piece);
+        let scaled = raw_scaled(piece, &mut self.work);
         for (i, token) in piece.iter().enumerate() {
+            if !self.work.spend(1) {
+                return;
+            }
             let before = i.checked_sub(1).and_then(|j| piece.get(j));
-            let after_dot = matches!(before, Some(TokenTree::Punct(p)) if p.as_char() == '.');
-            let after_path = matches!(before, Some(TokenTree::Punct(p)) if p.as_char() == ':');
-            let before_call = matches!(piece.get(i + 1),
-                Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis);
+            let after_dot = is_punct(before, &['.']);
+            let after_path = is_punct(before, &[':']);
+            let call = match piece.get(i + 1) {
+                Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis => Some(g),
+                _ => None,
+            };
             match token {
                 TokenTree::Ident(id)
-                    if is_round(id) && (after_dot || after_path || before_call) =>
+                    if is_round(id) && (after_dot || after_path || call.is_some()) =>
                 {
                     self.push(id, Rule::Round);
                 }
-                TokenTree::Ident(id) if is_cut(id) && (after_dot || after_path) && scaled => {
+                TokenTree::Ident(id)
+                    if is_cut(id) && (after_dot || after_path || call.is_some()) && scaled =>
+                {
                     self.push(id, Rule::ScaledCut);
                 }
-                TokenTree::Group(g) => self.scan(g.stream()),
+                TokenTree::Ident(id)
+                    if is_euclid(id)
+                        && (after_dot || after_path)
+                        && call.is_some_and(|g| {
+                            let inner: Vec<TokenTree> = g.stream().into_iter().collect();
+                            (0..inner.len()).any(|j| raw_power(&inner, j) == Some(Ordering::Less))
+                        }) =>
+                {
+                    self.push(id, Rule::Remainder);
+                }
+                TokenTree::Punct(p) if p.as_char() == '%' => {
+                    // `% 0.01`, `% -0.01` or `%= 0.01`.
+                    let skip = usize::from(is_punct(piece.get(i + 1), &['=']));
+                    if raw_power_after(piece, i + skip) == Some(Ordering::Less) {
+                        self.push_at(p.span(), Rule::Remainder);
+                    }
+                }
+                TokenTree::Group(g) => self.scan(&g.stream()),
                 _ => {}
             }
         }
@@ -290,30 +451,69 @@ impl Finder {
 }
 
 impl<'ast> Visit<'ast> for Finder {
+    fn visit_expr(&mut self, e: &'ast Expr) {
+        if !self.work.out {
+            visit::visit_expr(self, e);
+        }
+    }
+
     fn visit_expr_method_call(&mut self, m: &'ast syn::ExprMethodCall) {
         if is_round(&m.method) {
             self.push(&m.method, Rule::Round);
-        } else if is_cut(&m.method) && (scaled(&m.receiver) || m.args.iter().any(scaled)) {
+        } else if is_cut(&m.method)
+            && (scaled(&m.receiver, &mut self.work)
+                || m.args.iter().any(|a| scaled(a, &mut self.work)))
+        {
             self.push(&m.method, Rule::ScaledCut);
-        } else if plain(&m.method) == "parse" && formats_with_precision(&m.receiver) {
+        } else if is_euclid(&m.method) && m.args.first().and_then(power) == Some(Ordering::Less) {
+            self.push(&m.method, Rule::Remainder);
+        } else if plain(&m.method) == "parse" && formats_with_precision(&m.receiver, &mut self.work)
+        {
             self.push(&m.method, Rule::TextRound);
         }
         visit::visit_expr_method_call(self, m);
     }
 
-    /// A call by a one-segment path (`round(x)`, `floor(x * 100.0)`), or a cut by any path.
+    /// A call by a one-segment path (`round(x)`), or a cut, Euclidean step or parse by any
+    /// path (`f64::floor(..)`, `f64::rem_euclid(x, 0.01)`, `str::parse(..)`, `f64::from_str(..)`).
     fn visit_expr_call(&mut self, c: &'ast syn::ExprCall) {
         if let Expr::Path(p) = &*c.func
             && let Some(last) = p.path.segments.last()
         {
+            let name = &last.ident;
             let single = p.path.segments.len() == 1 && p.qself.is_none();
-            if single && is_round(&last.ident) {
-                self.push(&last.ident, Rule::Round);
-            } else if is_cut(&last.ident) && c.args.iter().any(scaled) {
-                self.push(&last.ident, Rule::ScaledCut);
+            if single && is_round(name) {
+                self.push(name, Rule::Round);
+            } else if is_cut(name) && c.args.iter().any(|a| scaled(a, &mut self.work)) {
+                self.push(name, Rule::ScaledCut);
+            } else if is_euclid(name)
+                && c.args.iter().nth(1).and_then(power) == Some(Ordering::Less)
+            {
+                self.push(name, Rule::Remainder);
+            } else if named(name, &["parse", "from_str"])
+                && c.args
+                    .iter()
+                    .any(|a| formats_with_precision(a, &mut self.work))
+            {
+                self.push(name, Rule::TextRound);
             }
         }
         visit::visit_expr_call(self, c);
+    }
+
+    /// `x % 0.01` and `x %= 0.01` (b2).
+    fn visit_expr_binary(&mut self, b: &'ast syn::ExprBinary) {
+        let rem = match &b.op {
+            BinOp::Rem(t) => Some(t.spans[0]),
+            BinOp::RemAssign(t) => Some(t.spans[0]),
+            _ => None,
+        };
+        if let Some(span) = rem
+            && power(&b.right) == Some(Ordering::Less)
+        {
+            self.push_at(span, Rule::Remainder);
+        }
+        visit::visit_expr_binary(self, b);
     }
 
     /// A path of two or more segments (or a qualified one) ending in `round`, as a callee or a
@@ -328,8 +528,17 @@ impl<'ast> Visit<'ast> for Finder {
         visit::visit_expr_path(self, e);
     }
 
+    /// A function or method the file defines as `round` or `round_ties_even` (a), so a local
+    /// `fn round` passed as a value (`.map(round)`) is caught at its definition.
+    fn visit_signature(&mut self, s: &'ast syn::Signature) {
+        if is_round(&s.ident) {
+            self.push(&s.ident, Rule::Round);
+        }
+        visit::visit_signature(self, s);
+    }
+
     fn visit_macro(&mut self, mac: &'ast syn::Macro) {
-        self.scan(mac.tokens.clone());
+        self.scan(&mac.tokens);
         visit::visit_macro(self, mac);
     }
 }
@@ -356,61 +565,81 @@ fn pieces(tokens: TokenStream) -> Vec<Vec<TokenTree>> {
     out
 }
 
-/// Whether `expr` contains a multiplication or division by a power of ten (P3 b).
-fn scaled(expr: &Expr) -> bool {
-    struct Scale(bool);
-    impl<'ast> Visit<'ast> for Scale {
+/// Whether `expr` contains a scale-up by a power of ten (P3 b): a product with a factor above
+/// 1, or a quotient by a divisor below 1. Each expression visited spends one unit of `work`.
+fn scaled(expr: &Expr, work: &mut Work) -> bool {
+    struct Scale<'w> {
+        found: bool,
+        work: &'w mut Work,
+    }
+    impl<'ast> Visit<'ast> for Scale<'_> {
+        fn visit_expr(&mut self, e: &'ast Expr) {
+            if !self.found && self.work.spend(1) {
+                visit::visit_expr(self, e);
+            }
+        }
+
         fn visit_expr_binary(&mut self, b: &'ast syn::ExprBinary) {
-            // A product scales by either factor; a quotient only by its divisor (`100.0 / price`
-            // is a count, not a scale).
-            self.0 |= match b.op {
-                BinOp::Mul(_) | BinOp::MulAssign(_) => {
-                    power_of_ten(&b.left) || power_of_ten(&b.right)
-                }
-                BinOp::Div(_) | BinOp::DivAssign(_) => power_of_ten(&b.right),
+            let up = Some(Ordering::Greater);
+            self.found |= match b.op {
+                BinOp::Mul(_) => power(&b.left) == up || power(&b.right) == up,
+                BinOp::MulAssign(_) => power(&b.right) == up,
+                BinOp::Div(_) | BinOp::DivAssign(_) => power(&b.right) == Some(Ordering::Less),
                 _ => false,
             };
             visit::visit_expr_binary(self, b);
         }
 
-        /// A macro inside the cut's operand (`vec![x * 100.0][0].floor()`): its raw tokens.
+        /// A macro inside the cut's operand (`vec![x * 100.0][0].floor()`): its expressions,
+        /// else its raw tokens.
         fn visit_macro(&mut self, m: &'ast syn::Macro) {
-            self.0 |= raw_scaled(&m.tokens.clone().into_iter().collect::<Vec<_>>());
+            let (exprs, raw) = macro_exprs(&m.tokens, self.work);
+            for e in &exprs {
+                self.visit_expr(e);
+            }
+            for piece in &raw {
+                self.found = self.found || raw_scaled(piece, self.work);
+            }
         }
     }
-    let mut s = Scale(false);
+    let mut s = Scale { found: false, work };
     s.visit_expr(expr);
-    s.0
+    s.found
 }
 
-/// `expr` without parentheses, invisible groups and casts.
+/// `expr` without parentheses, invisible groups, casts and negation.
 fn bare(mut expr: &Expr) -> &Expr {
     loop {
         expr = match expr {
             Expr::Paren(p) => &p.expr,
             Expr::Group(g) => &g.expr,
             Expr::Cast(c) => &c.expr,
+            Expr::Unary(u) if matches!(u.op, UnOp::Neg(_)) => &u.expr,
             other => return other,
         };
     }
 }
 
-/// A literal power of ten other than 1, or `powi`/`powf` of a literal 10 (method or path call).
-fn power_of_ten(expr: &Expr) -> bool {
+/// Whether `expr` is a power of ten above 1 (`Greater`: a literal such as `100.0` or `-1e2`,
+/// or a `powi`/`powf`/`pow` of a literal 10, method or path call) or below 1 (`Less`: a literal
+/// such as `0.01`).
+fn power(expr: &Expr) -> Option<Ordering> {
     let ten = |e: &Expr| matches!(bare(e), Expr::Lit(l) if literal_power(&l.lit) == Some(1));
-    match bare(expr) {
-        Expr::Lit(l) => literal_power(&l.lit).is_some_and(|p| p != 0),
-        Expr::MethodCall(m) => {
-            let name = plain(&m.method);
-            (name == "powi" || name == "powf") && ten(&m.receiver)
+    let pow = |name: &Ident| named(name, &["powi", "powf", "pow"]);
+    let up = match bare(expr) {
+        Expr::Lit(l) => {
+            return literal_power(&l.lit)
+                .map(|p| p.cmp(&0))
+                .filter(|o| o.is_ne());
         }
+        Expr::MethodCall(m) => pow(&m.method) && ten(&m.receiver),
         Expr::Call(c) => {
-            matches!(&*c.func, Expr::Path(p) if p.path.segments.last()
-                .is_some_and(|s| { let n = plain(&s.ident); n == "powi" || n == "powf" }))
+            matches!(&*c.func, Expr::Path(p) if p.path.segments.last().is_some_and(|s| pow(&s.ident)))
                 && c.args.first().is_some_and(ten)
         }
         _ => false,
-    }
+    };
+    up.then_some(Ordering::Greater)
 }
 
 /// The power of ten a numeric literal is (`100.0` is 2, `0.01` is -2, `1` is 0), if it is one.
@@ -436,35 +665,79 @@ fn literal_power(lit: &Lit) -> Option<i64> {
     place.checked_add(exponent)
 }
 
-/// Whether `expr`'s method chain starts at a `format!`/`write!`/`writeln!` with a precision.
-fn formats_with_precision(mut expr: &Expr) -> bool {
+/// Whether `expr`'s chain (method receivers, parentheses, references, indexing) starts at a
+/// `format!`/`write!`/`writeln!` with a precision. Each step spends one unit of `work`.
+fn formats_with_precision(mut expr: &Expr, work: &mut Work) -> bool {
     loop {
+        if !work.spend(1) {
+            return false;
+        }
         expr = match expr {
             Expr::MethodCall(m) => &m.receiver,
             Expr::Paren(p) => &p.expr,
             Expr::Group(g) => &g.expr,
             Expr::Reference(r) => &r.expr,
+            Expr::Index(i) => &i.expr,
             Expr::Macro(m) => {
-                let named = m.mac.path.segments.last().is_some_and(|s| {
-                    let n = plain(&s.ident);
-                    n == "format" || n == "write" || n == "writeln"
-                });
-                return named && first_string(&m.mac.tokens).is_some_and(|f| has_precision(&f));
+                let formats = m
+                    .mac
+                    .path
+                    .segments
+                    .last()
+                    .is_some_and(|s| named(&s.ident, &["format", "write", "writeln"]));
+                return formats && format_string(&m.mac.tokens).is_some_and(|f| has_precision(&f));
             }
             _ => return false,
         };
     }
 }
 
-/// The first string literal among `tokens`' top-level tokens.
-fn first_string(tokens: &TokenStream) -> Option<String> {
-    tokens.clone().into_iter().find_map(|t| match t {
-        TokenTree::Literal(l) => match Lit::new(l) {
+/// A format macro's format string: the first top-level string literal, or the first
+/// `concat!(..)` of literals (resolved), whichever comes first.
+fn format_string(tokens: &TokenStream) -> Option<String> {
+    let tokens: Vec<TokenTree> = tokens.clone().into_iter().collect();
+    tokens.iter().enumerate().find_map(|(i, t)| match t {
+        TokenTree::Literal(l) => match Lit::new(l.clone()) {
             Lit::Str(s) => Some(s.value()),
             _ => None,
         },
+        TokenTree::Ident(id) => concat_at(&tokens, i, id),
         _ => None,
     })
+}
+
+/// The value of `concat!(..)` starting at ident `id` (index `i` of `tokens`), when every
+/// argument is a literal or another such `concat!`.
+fn concat_at(tokens: &[TokenTree], i: usize, id: &Ident) -> Option<String> {
+    if plain(id) != "concat" || !is_punct(tokens.get(i + 1), &['!']) {
+        return None;
+    }
+    let Some(TokenTree::Group(g)) = tokens.get(i + 2) else {
+        return None;
+    };
+    let inner: Vec<TokenTree> = g.stream().into_iter().collect();
+    let mut out = String::new();
+    let mut j = 0;
+    while let Some(t) = inner.get(j) {
+        match t {
+            TokenTree::Punct(p) if p.as_char() == ',' => {}
+            TokenTree::Punct(p) if p.as_char() == '-' => out.push('-'),
+            TokenTree::Literal(l) => match Lit::new(l.clone()) {
+                Lit::Str(text) => out.push_str(&text.value()),
+                Lit::Char(ch) => out.push(ch.value()),
+                Lit::Int(int) => out.push_str(int.base10_digits()),
+                Lit::Float(float) => out.push_str(float.base10_digits()),
+                _ => return None,
+            },
+            TokenTree::Ident(nested) => {
+                out.push_str(&concat_at(&inner, j, nested)?);
+                j += 2;
+            }
+            _ => return None,
+        }
+        j += 1;
+    }
+    Some(out)
 }
 
 /// Whether a format string has a placeholder with a precision (`{:.2}`, `{x:>8.3}`, `{:.*}`,
@@ -507,21 +780,67 @@ fn without_fill_align(options: &str) -> &str {
     }
 }
 
-/// Whether `piece` (raw tokens, groups included) scales by a literal power of ten: such a
-/// literal after a `*`, `/`, `*=` or `/=`, or before a `*` (a dividend is not a scale).
-fn raw_scaled(piece: &[TokenTree]) -> bool {
-    let punct = |t: Option<&TokenTree>, c: &[char]| matches!(t, Some(TokenTree::Punct(p)) if c.contains(&p.as_char()));
+fn is_punct(t: Option<&TokenTree>, c: &[char]) -> bool {
+    matches!(t, Some(TokenTree::Punct(p)) if c.contains(&p.as_char()))
+}
+
+/// The power of the literal at index `i` of `piece` (see [`power`]), when it is one.
+fn raw_power(piece: &[TokenTree], i: usize) -> Option<Ordering> {
+    match piece.get(i) {
+        Some(TokenTree::Literal(l)) => literal_power(&Lit::new(l.clone()))
+            .map(|p| p.cmp(&0))
+            .filter(|o| o.is_ne()),
+        _ => None,
+    }
+}
+
+/// The power of the literal right after index `i`, a `-` between them allowed.
+fn raw_power_after(piece: &[TokenTree], i: usize) -> Option<Ordering> {
+    let skip = usize::from(is_punct(piece.get(i + 1), &['-']));
+    raw_power(piece, i + 1 + skip)
+}
+
+/// Whether `piece` (raw tokens, groups included) scales up by a power of ten: a power above 1
+/// after a `*` or `*=` or before a `*`, one below 1 after a `/` or `/=` (a `-` before the
+/// literal allowed), or a `powi`/`powf`/`pow` of a literal 10 anywhere (coarse: in raw tokens
+/// it is not known which side it is on). Each token spends one unit of `work`.
+fn raw_scaled(piece: &[TokenTree], work: &mut Work) -> bool {
     let at = |i: usize, back: usize| i.checked_sub(back).and_then(|j| piece.get(j));
-    piece.iter().enumerate().any(|(i, token)| match token {
-        TokenTree::Literal(l) => {
-            let power = literal_power(&Lit::new(l.clone())).is_some_and(|p| p != 0);
-            let after_op = punct(at(i, 1), &['*', '/'])
-                || (punct(at(i, 1), &['=']) && punct(at(i, 2), &['*', '/']));
-            power && (after_op || punct(piece.get(i + 1), &['*']))
+    for (i, token) in piece.iter().enumerate() {
+        if !work.spend(1) {
+            return false;
         }
-        TokenTree::Group(g) => raw_scaled(&g.stream().into_iter().collect::<Vec<_>>()),
-        _ => false,
-    })
+        let found = match token {
+            TokenTree::Literal(_) => {
+                let neg = usize::from(is_punct(at(i, 1), &['-']));
+                let op = |c: char| {
+                    is_punct(at(i, 1 + neg), &[c])
+                        || (is_punct(at(i, 1 + neg), &['=']) && is_punct(at(i, 2 + neg), &[c]))
+                };
+                match raw_power(piece, i) {
+                    Some(Ordering::Greater) => op('*') || is_punct(piece.get(i + 1), &['*']),
+                    Some(Ordering::Less) => op('/'),
+                    _ => false,
+                }
+            }
+            TokenTree::Ident(id) if named(id, &["powi", "powf", "pow"]) => {
+                let receiver_ten = is_punct(at(i, 1), &['.'])
+                    && matches!(at(i, 2), Some(TokenTree::Literal(l))
+                        if literal_power(&Lit::new(l.clone())) == Some(1));
+                let argument_ten = matches!(piece.get(i + 1), Some(TokenTree::Group(g))
+                    if g.delimiter() == Delimiter::Parenthesis
+                        && matches!(g.stream().into_iter().next(), Some(TokenTree::Literal(l))
+                            if literal_power(&Lit::new(l.clone())) == Some(1)));
+                receiver_ten || argument_ten
+            }
+            TokenTree::Group(g) => raw_scaled(&g.stream().into_iter().collect::<Vec<_>>(), work),
+            _ => false,
+        };
+        if found {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]

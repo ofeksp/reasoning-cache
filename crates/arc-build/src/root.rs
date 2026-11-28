@@ -542,9 +542,11 @@ impl Builder {
         judge: &Judge,
         library: &FunctionLibrary,
     ) -> Result<RootValidation, RootError> {
+        // The root's run: J learns whether the question asks for a precision (D73, P5).
         let reference = Reference {
             transcript: texts.transcript.to_owned(),
             expected_answer: Some(texts.golden.to_owned()),
+            states_precision: crate::precision::states_precision(&analysis.parameters.template),
         };
         let (function, module, component) =
             self.root_inputs(analysis, texts, &reference, judge, library)?;

@@ -1532,6 +1532,7 @@ async fn reask_text_is_fixed_and_problems_are_in_the_data_section() {
     let reference = crate::judge::Reference {
         transcript: TRANSCRIPT.into(),
         expected_answer: None,
+        states_precision: false,
     };
     j.judge(&run, &reference).await.unwrap();
     let user = texts(&j_fake.requests()[1]).remove(2).1;
