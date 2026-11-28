@@ -119,7 +119,11 @@ this check misses (casts, formatting, a hidden helper), and every other hard-cod
   (i) the problem template states a precision, decided on the template text by a fixed,
   case-insensitive phrase rule: a word `round`, `rounded` or `rounding` not followed by `trip`
   or `trips` (`round trip`, `round-trips` do not count), `nearest`, `decimal place(s)`,
-  `decimals`, `d.p.`, `to the cent`, or `significant figure(s)` / `significant digit(s)`; or (ii) Phase 3's answer contract has kind
+  `decimals`, `d.p.`, `to the cent`, or `significant figure(s)` / `significant digit(s)`
+  (round-2 amendment, security r2-m1, tests: also the words `decimal`, `places`, `dp`/`d.p`
+  with a word boundary on both sides (not `d.p.m.`), `cent`, `cents`, `penny`, `pennies`,
+  `tenth(s)`, `hundredth(s)`, `thousandth(s)`, `closest`, `whole number`; over-matching is safe,
+  see the wrong-hit argument); or (ii) Phase 3's answer contract has kind
   `integer` (the root may round its float result to the whole number the contract requires).
   Helpers are never exempt. The rule and its phrases are in D73. Residuals, stated in D73: an
   exempt root may still round an intermediate (P1/P2 forbid it; M6 checks it); a problem that
@@ -135,7 +139,11 @@ this check misses (casts, formatting, a hidden helper), and every other hard-cod
   asks for a precision (round-1 amendment, Codex r1 B1):** J's request for a root run carries a
   host-set flag, from P4 (i)'s phrase rule on the template, that the question states a precision;
   with it set, the rule does not apply to the root's answer (it must match S's rounded value).
-  Helpers' runs never carry it.
+  Helpers' runs never carry it. Round-2 amendment (Codex r2 B1): J's request also carries a
+  host-set flag saying whether the run is the root's; J's precision clauses (the host flag, and
+  r2a's "the transcript shows a precision request in any wording") apply only to the root's
+  answer, never to a helper's output, so a correct unrounded helper is not failed because S was
+  asked to round the final answer.
 - [ ] **P6 (serve).** Unchanged, and D73 says so: serve compares no answers; it returns the root's
   value as computed (unrounded unless the question asked). Display rounding is the caller's.
 - [ ] **P7 (sweep report).** `sweep_report.py`'s `verdict` classes a numeric mismatch `rounding`
@@ -164,10 +172,17 @@ this check misses (casts, formatting, a hidden helper), and every other hard-cod
 
 ## Wrong-hit argument
 P3 and P4 only refuse candidates; a refused candidate is retried or the build fails, and serve
-falls back. P4's exemptions let the root round exactly as today's code may; the phrase rule can
-only be too generous (exempt a root that should not be), which is today's state. P1 and P2 are
-prompt text. P7 is report-only and moves cases from `rounding` to `wrong`, never the other way.
-P6 changes nothing.
+falls back. P4's exemptions let the root round exactly as today's code may. The phrase rule has
+two effects (round-2 amendment, security r2-m1): it exempts the root from P3, and it sets J's
+precision flag, which turns P5 off for the root's answer. Over-matching is safe on both (an
+exempt root is today's state; P5 off is stricter). Under-matching (a precision phrasing the rule
+misses) refuses the root's rounding (safe) but leaves P5 available for the root, so J could accept
+an unrounded answer to a question that asked for a precision; J's prompt still tells it to refuse
+that when the question asks in any wording, and the rule's phrase list is kept wide for this
+reason. The value served would be over-precise, not numerically wrong. P1 and P2 are prompt
+text. P7 is report-only; it moves cases from `rounding` to `wrong`, except one: a half-even tie
+(`6.145` against `$6.14`), which the old half-up rule called `wrong`, is now `rounding`, to match
+J's rule. P6 changes nothing.
 P5 is the only new acceptance path: J may now pass an output that differs from S's written value.
 Bounds: (i) only where S's value shows a precision (a nonzero decimal digit), so an S integer such
 as `565` never absorbs a `565.04`; (ii) only to S's shown places, and only an output with more
