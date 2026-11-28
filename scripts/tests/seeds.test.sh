@@ -47,9 +47,10 @@ NUMBER_WORDS = re.compile(
 # a numeral glued to a sign, a clock time, a fraction, an ordinal, a separator, a unit glued on
 GLUED = re.compile(r"[%$€£¥]|[0-9][:/,][0-9]|[0-9][A-Za-z]")
 PRONOUN = re.compile(r"\b(she|he|her|his|him|hers)\b", re.I)
-# a free-standing number in a why cell (not part of a label like IS1, D3 or M5/13c): an answer
-# written by hand (D71 a; Codex 13c r2 #3)
-WHY_NUMBER = re.compile(r"(?<![\w/.])[0-9]+(?:\.[0-9]+)?(?![\w/])")
+# a free-standing number in a why cell: an answer written by hand (D71 a; Codex 13c r2 #3).
+# Project labels (IS1, D3, M5/13c) are removed first, so "17/43" is still caught (Codex 13c r3).
+WHY_LABEL = re.compile(r"\b[A-Z][A-Za-z]*[0-9][A-Za-z0-9]*(?:/[0-9][A-Za-z0-9]*)*")
+WHY_NUMBER = re.compile(r"\b[0-9]+(?:\.[0-9]+)?\b")
 
 def question_rules(where, text, repeat=True):
     nums = NUMERAL.findall(text)
@@ -145,7 +146,7 @@ for name in names:
             bad(f"{w}: answer {ans!r}; no hand-written answer (B1e)")
         if not why.strip():
             bad(f"{w}: no why")
-        m = WHY_NUMBER.search(why)
+        m = WHY_NUMBER.search(WHY_LABEL.sub("", why))
         if m:
             bad(f"{w}: why carries the number {m.group(0)!r}; no hand-written answer (D71 a)")
         text = question_file(w, os.path.join(d, f))
@@ -182,7 +183,8 @@ for name in names:
         # gifts fit" a condition Phase 3 may leave unchecked). One check per condition, each
         # with its own negative case below.
         if name == "lunch-payment":
-            if not query.startswith("Leo and Mia meet for lunch. Leo has 30 dollars. She gives him "):
+            if query != ("Leo and Mia meet for lunch. Leo has 30 dollars. She gives him 8 dollars "
+                         "for lunch and 5 dollars for a drink. How many dollars does Leo have now?"):
                 bad(f"{name}: the seed no longer states only the payee's money")
             if not texts["subject"].startswith("Rosa and Omar meet for lunch. Rosa has 30 dollars. He gives her "):
                 bad(f"{name}: the subject variant no longer keeps who gives")
@@ -280,10 +282,14 @@ refuses "the end-of-file-fixer without demo/seeds/" "does not exclude demo/seeds
   'perl -i -pe "s#demo/seeds/\|##" "$t/pc.yaml"'
 refuses "a number in a why cell" "why carries the number '17'" eval \
   'perl -i -pe "s/\t([^\t\n]*)\$/\t\$1 (17, not 43)/ if \$. == 7" "$s/variants.tsv"'
+refuses "a slash-separated number in a why cell" "why carries the number '17'" eval \
+  'perl -i -pe "s#\t([^\t\n]*)\$#\t\$1; M5/13c balances are 17/43 dollars# if \$. == 7" "$s/variants.tsv"'
 lp="$root/demo/seeds/lunch-payment/variants"
 lq="$root/demo/seeds/lunch-payment/query.txt"
 refuses "a lunch-payment seed that states the giver's money" "seed no longer states only the payee" eval \
   'perl -pe "s/Leo has 30 dollars\./Leo has 30 dollars and Mia has 20 dollars./" "$lq" >"$c/lunch-payment/query.txt" && cp "$c/lunch-payment/query.txt" "$c/lunch-payment/variants/01-same.txt"'
+refuses "a lunch-payment seed that states the giver's money after the gift" "seed no longer states only the payee" eval \
+  'perl -pe "s/a drink\./a drink. Mia started with 20 dollars./" "$lq" >"$c/lunch-payment/query.txt" && cp "$c/lunch-payment/query.txt" "$c/lunch-payment/variants/01-same.txt"'
 # each case breaks one condition and keeps the other (Codex 13c r1 m7)
 refuses "a lunch-payment subject variant that reverses who gives" "subject variant no longer keeps who gives" eval \
   'perl -pe "s/He gives her/She gives him/" "$lp/05-subject.txt" >"$c/lunch-payment/variants/05-subject.txt"'
