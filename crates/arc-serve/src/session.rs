@@ -17,7 +17,7 @@ use arc_host::{
     LlmPrimitivesError, SourceGate,
 };
 use arc_llm::client::RECORD_ENV;
-use arc_llm::{BudgetConfig, BudgetError, LlmClient, MicroUsd, Role};
+use arc_llm::{LlmClient, MicroUsd, Role};
 
 use crate::error::BoxError;
 use crate::log::{ServeLog, StorePathError, check_store_path};
@@ -71,17 +71,19 @@ pub enum OpenError {
     /// The calibration was made for another embedder profile (D1).
     #[error("the calibration is for another embedder profile than the session's embedder")]
     CalibrationProfile,
-    /// A live session with `ARC_RECORD` set: recording would keep raw questions outside the
-    /// serve log's retention (F2).
+    /// A live session whose client records its exchanges (built with `ARC_RECORD` set):
+    /// recording would keep raw questions outside the serve log's retention (F2). Judged by
+    /// the client ([`LlmClient::records_fixtures`], D75 a), not by an environment.
     #[error("{RECORD_ENV} is set: a serve session never records its exchanges; unset it")]
     Recording,
-    /// A live session whose guard run cap is below the per-serve cap (E6).
+    /// A live session whose client's guard run cap ([`LlmClient::run_cap`], D75 a) is below
+    /// the per-serve cap (E6).
     #[error(
         "the guard's run cap ({run_cap}) is below the per-serve cap ({cap}): lower \
          --max-serve-cost or raise ARC_BUDGET_USD"
     )]
     RunCapBelowServeCap {
-        /// `ARC_BUDGET_USD`.
+        /// The client's guard run cap (`ARC_BUDGET_USD` when it was built).
         run_cap: MicroUsd,
         /// `max_serve_cost`.
         cap: MicroUsd,
@@ -90,9 +92,6 @@ pub enum OpenError {
     /// any call: a bad limit would turn every match into a host fault and a paid fallback).
     #[error("the session's context limits: {0}")]
     Context(#[source] ContextError),
-    /// The guard's settings cannot be read.
-    #[error("the guard's settings: {0}")]
-    Guard(#[source] BudgetError),
     /// T is not the model (or fallback chain) Stage 2 validated extraction with. The ids are
     /// not printed (configuration text that could be a pasted credential).
     #[error("T's model or fallback chain differs from the one the cache was built with")]
@@ -144,12 +143,14 @@ pub struct ServeSession {
 }
 
 impl ServeSession {
-    /// Opens the cache in `store` (signed with the user's store key) for serving under `env`,
-    /// reading `ARC_RECORD` and `ARC_BUDGET_USD` through `lookup` (pass
-    /// `|k| std::env::var(k).ok()`). Refused, before any call: a calibration of another
-    /// profile; invalid `Context` limits; on a paid client `ARC_RECORD` set (other than `0`)
-    /// unless [`ServeEnv::record_fixtures`] allows it, or a guard run cap below the per-serve
-    /// cap; any load refusal (C2); a T model or fallback chain other than the manifest's
+    /// Opens the cache in `store` (signed with the user's store key) for serving under `env`.
+    /// It reads no environment: whether the session records and its run cap are the client's
+    /// own ([`LlmClient::records_fixtures`], [`LlmClient::run_cap`], fixed when the client was
+    /// built; D75 a), so a library caller cannot open a session judged by one environment
+    /// over a client built from another. Refused, before any call: a calibration of another
+    /// profile; invalid `Context` limits; on a paid client one that records unless
+    /// [`ServeEnv::record_fixtures`] allows it, or a guard run cap below the per-serve cap;
+    /// any load refusal (C2); a T model or fallback chain other than the manifest's
     /// `target`. A different S is allowed ([`Self::source_differs`]). Model
     /// primitives are on only when the manifest says the cache was built with them, on the
     /// session's client with [`LlmPrimitivesConfig::default`] (T's role, as at build); such a
@@ -158,12 +159,8 @@ impl ServeSession {
     ///
     /// # Errors
     /// Every [`OpenError`].
-    pub async fn open(
-        store: CacheStore,
-        env: ServeEnv,
-        lookup: impl Fn(&str) -> Option<String>,
-    ) -> Result<Self, OpenError> {
-        Self::open_in(store, env, lookup, std::env::current_dir).await
+    pub async fn open(store: CacheStore, env: ServeEnv) -> Result<Self, OpenError> {
+        Self::open_in(store, env, std::env::current_dir).await
     }
 
     /// [`Self::open`] with the working directory read through `current_dir` (called at most
@@ -173,7 +170,6 @@ impl ServeSession {
     pub(crate) async fn open_in(
         mut store: CacheStore,
         mut env: ServeEnv,
-        lookup: impl Fn(&str) -> Option<String>,
         current_dir: impl FnOnce() -> std::io::Result<PathBuf>,
     ) -> Result<Self, OpenError> {
         if let Some(setting) = env.log.as_mut() {
@@ -214,7 +210,7 @@ impl ServeSession {
             store = store.at(dir);
             check_store_path(store.dir(), setting.log.dir()).map_err(OpenError::LogStore)?;
         }
-        preflight(&env, &lookup)?;
+        preflight(&env)?;
         let handle = runtime()?;
         let meter = Arc::new(ServeMeter::default());
         let mut exec = meter.executor(&env.host, None)?;
@@ -315,22 +311,20 @@ pub(crate) type Parts<'a> = (
     &'a Provenance,
 );
 
-/// E1's refusals before the cache is read.
-fn preflight(env: &ServeEnv, lookup: &impl Fn(&str) -> Option<String>) -> Result<(), OpenError> {
+/// E1's refusals before the cache is read. Recording and the run cap are the client's (D75 a):
+/// a paid client always has a guard, so there is nothing to read from an environment.
+fn preflight(env: &ServeEnv) -> Result<(), OpenError> {
     if env.calibration.profile() != env.embedder_identity.profile() {
         return Err(OpenError::CalibrationProfile);
     }
     env.context.validate().map_err(OpenError::Context)?;
-    if !env.client.is_paid() {
+    // Free clients (replay, fake) never record and have no guard.
+    let Some(run_cap) = env.client.run_cap() else {
         return Ok(());
-    }
-    let recording = lookup(RECORD_ENV).is_some_and(|v| !matches!(v.trim(), "" | "0"));
-    if recording && !env.record_fixtures {
+    };
+    if env.client.records_fixtures() && !env.record_fixtures {
         return Err(OpenError::Recording);
     }
-    let run_cap = BudgetConfig::from_env(lookup)
-        .map_err(OpenError::Guard)?
-        .run_cap;
     let cap = env.max_serve_cost.get();
     if run_cap < cap {
         return Err(OpenError::RunCapBelowServeCap { run_cap, cap });
@@ -383,7 +377,6 @@ impl OpenError {
             Self::Recording => "recording",
             Self::RunCapBelowServeCap { .. } => "run-cap-below-serve-cap",
             Self::Context(_) => "context",
-            Self::Guard(_) => "guard",
             Self::TargetMismatch => "target-mismatch",
             Self::Changed => "changed",
             Self::Store(_) => "store",

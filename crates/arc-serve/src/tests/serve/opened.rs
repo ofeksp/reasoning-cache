@@ -201,7 +201,7 @@ pub(super) async fn open_with(
     let signed = signed(f, &e, &built.unwrap());
     let tmp = logging(&mut e);
     let log = e.log.as_ref().map(|l| l.log.clone());
-    let r = ServeSession::open(signed.store.clone(), e, |_| None).await;
+    let r = ServeSession::open(signed.store.clone(), e).await;
     let r = r.map(|s| TestSession { s, keep: tmp, log });
     (signed, r)
 }
@@ -265,7 +265,7 @@ async fn a_cache_changed_between_the_two_loads_is_refused() {
         let swap =
             store.editor(|m| m["provenance"]["models"]["source"]["model"] = json!("other-s"));
         e.embedder = Arc::new(Keyed::with_hook(swap));
-        let r = ServeSession::open(store.store.clone(), e, |_| None).await;
+        let r = ServeSession::open(store.store.clone(), e).await;
         if primitives {
             assert!(matches!(r, Err(OpenError::Changed)), "{r:?}");
         } else {
@@ -286,7 +286,7 @@ async fn a_store_built_with_another_t_is_refused_after_the_load() {
     let e = opened_env(&client, roomy());
     let built = Provenance::new(Some(S_MODEL), &other_t, &other_t, &identity(), false);
     let store = signed(apples(), &e, &built.unwrap());
-    let r = ServeSession::open(store.store.clone(), e, |_| None).await;
+    let r = ServeSession::open(store.store.clone(), e).await;
     assert!(matches!(r, Err(OpenError::TargetMismatch)), "{r:?}");
     assert_eq!(fake.calls(), 0);
 }

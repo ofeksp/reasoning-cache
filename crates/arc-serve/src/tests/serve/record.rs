@@ -314,7 +314,7 @@ async fn a_session_that_logs_refuses_a_store_inside_its_log_directory() {
         tmp.path().to_owned(),
     ] {
         let store = CacheStore::new(&store_dir, key.clone());
-        let r = ServeSession::open(store, e.clone(), |_| None).await;
+        let r = ServeSession::open(store, e.clone()).await;
         assert!(
             matches!(r, Err(OpenError::LogStore(_))),
             "{store_dir:?}: {r:?}"
@@ -882,7 +882,7 @@ async fn a_relative_store_is_bound_absolute_at_open() {
     let store = CacheStore::new(&rel, signed.store.key().clone());
     let tmp = logging(&mut e);
     let cwd = root.path().to_owned();
-    let s = ServeSession::open_in(store, e, |_| None, move || Ok(cwd))
+    let s = ServeSession::open_in(store, e, move || Ok(cwd))
         .await
         .unwrap();
     assert_eq!(s.store_dir, child.path());
@@ -901,16 +901,14 @@ async fn open_rejects_empty_log_and_store_paths() {
     // Control: the same store and a real log open.
     let mut e = opened::opened_env(&client, roomy());
     let tmp = logging(&mut e);
-    ServeSession::open(signed.store.clone(), e, |_| None)
-        .await
-        .unwrap();
+    ServeSession::open(signed.store.clone(), e).await.unwrap();
     // An empty log directory.
     let mut e = opened::opened_env(&client, roomy());
     e.log = Some(LogSetting {
         log: ServeLog::in_dir(""),
         raw: false,
     });
-    let err = ServeSession::open(signed.store.clone(), e, |_| None)
+    let err = ServeSession::open(signed.store.clone(), e)
         .await
         .unwrap_err();
     assert!(
@@ -926,7 +924,7 @@ async fn open_rejects_empty_log_and_store_paths() {
     let mut e = opened::opened_env(&client, roomy());
     let tmp2 = logging(&mut e);
     let store = CacheStore::new("", signed.store.key().clone());
-    let err = ServeSession::open(store, e, |_| None).await.unwrap_err();
+    let err = ServeSession::open(store, e).await.unwrap_err();
     assert!(
         matches!(
             err,
@@ -1007,13 +1005,13 @@ async fn a_cwd_failure_names_the_relative_path() {
         log: ServeLog::in_dir("relative-serve-log"),
         raw: false,
     });
-    let r = ServeSession::open_in(signed.store.clone(), e, |_| None, gone).await;
+    let r = ServeSession::open_in(signed.store.clone(), e, gone).await;
     assert_eq!(unresolved(r), Path::new("relative-serve-log"));
     // A relative store, an absolute log directory.
     let mut e = opened::opened_env(&client, roomy());
     let tmp = logging(&mut e);
     let store = CacheStore::new("relative-store", signed.store.key().clone());
-    let r = ServeSession::open_in(store, e, |_| None, gone).await;
+    let r = ServeSession::open_in(store, e, gone).await;
     assert_eq!(unresolved(r), Path::new("relative-store"));
     drop(tmp);
 }

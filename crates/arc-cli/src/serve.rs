@@ -6,10 +6,9 @@
 //! store-path check and G5's serve-log check; then the embedder (D63), the calibration parsed
 //! against the embedder's profile (spec review M3), the client (the live gate, or the free
 //! replay client, where a miss is an error), the store key, D58 c's store-vs-key check,
-//! [`ServeSession::open`] and [`ServeSession::serve`]. The client and `open` read the same
-//! environment lookup (the environment `arc` received), so the `ARC_RECORD` and run cap that
-//! `open` checks are the ones the client was built from. Every refusal before the serve sends
-//! nothing.
+//! [`ServeSession::open`] and [`ServeSession::serve`]. `open` reads no environment: the
+//! recording and run cap it checks are the client's own (D75 a), the client built from the
+//! environment `arc` received. Every refusal before the serve sends nothing.
 //!
 //! G2: the answer goes to stdout ([`output`]); an error to stderr, exit 1; 130 after SIGINT or
 //! SIGTERM (D53's handlers; the serve future is dropped). G5's logging: the session logs every
@@ -247,7 +246,7 @@ pub(crate) fn run_with(
         key,
         first_signal,
     };
-    open_serve_print(args, lookup, opened, &errors, out)
+    open_serve_print(args, opened, &errors, out)
 }
 
 /// What the serve opens with once every check before `open` passed.
@@ -261,7 +260,6 @@ struct Opened {
 /// then G2's output or error.
 fn open_serve_print(
     args: &ServeArgs,
-    lookup: &dyn Fn(&str) -> Option<String>,
     opened: Opened,
     errors: &ErrorLog<'_>,
     out: &mut dyn Write,
@@ -289,7 +287,7 @@ fn open_serve_print(
                     Err(_) => std::future::pending().await,
                 }
             };
-            let serve = open_and_serve(store, env, lookup, errors.question, args.record_fixtures);
+            let serve = open_and_serve(store, env, errors.question, args.record_fixtures);
             until_stopped(Box::pin(serve), stop).await
         })
     });
@@ -318,15 +316,9 @@ fn open_serve_print(
 
 /// Opens the session and serves the question once (E1, E2). With `record` (B7), the client's
 /// run is ended once the session is dropped, so a fixture that could not be written is an error.
-async fn open_and_serve(
-    store: CacheStore,
-    env: ServeEnv,
-    lookup: &dyn Fn(&str) -> Option<String>,
-    question: &str,
-    record: bool,
-) -> Ran {
+async fn open_and_serve(store: CacheStore, env: ServeEnv, question: &str, record: bool) -> Ran {
     let client = record.then(|| Arc::clone(&env.client));
-    let session = match ServeSession::open(store, env, |k: &str| lookup(k)).await {
+    let session = match ServeSession::open(store, env).await {
         Ok(session) => session,
         Err(e) => return Ran::Refused(e),
     };

@@ -737,6 +737,44 @@ fn live_requires_explicit_opt_in() {
     assert!(!format!("{c:?}").contains(SENTINEL));
 }
 
+/// M5/15b A1 (D75 a): whether a client writes fixtures and the run cap its guard enforces are
+/// read from the client itself: true / `Some` only where the mode says so.
+#[test]
+fn records_fixtures_and_run_cap_come_from_the_client() {
+    let fixtures = crate::test_util::private_tempdir();
+    let dir = fixtures.path().to_str().unwrap().to_owned();
+    let key = ("ANTHROPIC_API_KEY", SENTINEL);
+    let budget = ("ARC_BUDGET_USD", "1.5");
+    let base = [("ARC_LIVE", "1"), key, budget];
+    let live = LlmClient::live_from_env(env(&base)).unwrap();
+    assert!(!live.records_fixtures());
+    assert_eq!(live.run_cap(), Some(MicroUsd(1_500_000)));
+    let mut vars = base.to_vec();
+    vars.extend([("ARC_RECORD", "1"), ("ARC_FIXTURES_DIR", dir.as_str())]);
+    let recording = LlmClient::live_from_env(env(&vars)).unwrap();
+    assert!(recording.records_fixtures());
+    assert_eq!(recording.run_cap(), Some(MicroUsd(1_500_000)));
+    vars.retain(|(k, _)| *k != "ARC_RECORD");
+    vars.push(("ARC_RECORD", "0"));
+    let off = LlmClient::live_from_env(env(&vars)).unwrap();
+    assert!(!off.records_fixtures());
+    // An in-crate paid fake: its guard's cap, never a recorder.
+    let (_d, path) = ledger();
+    let fake: Arc<dyn Transport> = Arc::new(FakeTransport::new());
+    let guarded = LlmClient::guarded(RoleConfigs::defaults(), fake, guard(&path, "r", 7, 100));
+    assert!(!guarded.records_fixtures());
+    assert_eq!(guarded.run_cap(), Some(MicroUsd(7)));
+    // Free clients: no guard, no recording.
+    let replay = LlmClient::replay(RoleConfigs::defaults(), fixtures.path());
+    let free = LlmClient::fake(RoleConfigs::defaults(), FakeTransport::new());
+    for c in [&replay, &free] {
+        assert!(!c.records_fixtures());
+        assert_eq!(c.run_cap(), None);
+    }
+    // Neither accessor's value carries the key.
+    assert!(!format!("{:?}", recording.run_cap()).contains(SENTINEL));
+}
+
 /// A paid in-crate transport: scripted replies, and it records whether its run was already
 /// latched when a send arrived. With `latch_on_send` it latches the run while sending.
 #[derive(Debug)]
