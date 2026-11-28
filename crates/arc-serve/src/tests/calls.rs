@@ -209,14 +209,20 @@ async fn a_cache_share_below_t_worst_case_is_cache_cap_with_no_call() {
 async fn t_and_the_equivalence_call_share_the_cache_path_budget() {
     let fake = Arc::new(FakeTransport::new());
     let client = free_client(&fake);
-    // The share is exactly the extraction's reservation.
+    // The share is exactly the larger of the two calls' reservations (since M5/13c the
+    // equivalence prompt is the longer request).
     let probe = budget_for(&client, roomy(), REWORDED);
+    let prices = PriceTable::bundled().unwrap();
     fake.push_raw(t_reply(r#"{"values": [7, 4]}"#, "end_turn"));
     extract(&probe, &apples(), REWORDED).await.unwrap().unwrap();
-    let one_call = PriceTable::bundled()
-        .unwrap()
-        .max_cost(&fake.last_request().unwrap())
-        .unwrap();
+    let extraction = prices.max_cost(&fake.last_request().unwrap()).unwrap();
+    fake.push_raw(t_reply(
+        r#"{"same_question": true, "differences": []}"#,
+        "end_turn",
+    ));
+    judge(&probe, &reworded()).await.unwrap().unwrap();
+    let equivalence = prices.max_cost(&fake.last_request().unwrap()).unwrap();
+    let one_call = extraction.max(equivalence);
     let cap = MaxServeCost::new(worst(&client, REWORDED).saturating_add(one_call)).unwrap();
     // Alone, the equivalence call fits in that share.
     let alone = budget_for(&client, cap, REWORDED);
@@ -486,6 +492,66 @@ async fn the_equivalence_request_carries_the_name_rule_and_its_role_guard() {
     let user = serde_json::to_string(&req.messages).unwrap();
     assert!(
         !user.contains("who does what"),
+        "the rule is not data: {user}"
+    );
+}
+
+/// M5/13c C3 (D72 c): T's request explains where the rendering's fixed words come from and when
+/// a pronoun or gendered word that differs between the question and the rendering is no
+/// difference, with its guards; each point is one contiguous needle, so removing its sentence
+/// fails here. The 13b rules above stay (that test is unchanged).
+#[tokio::test]
+async fn the_equivalence_request_carries_the_pronoun_rules() {
+    let (_, fake) = verdict(t_reply(
+        r#"{"same_question": true, "differences": []}"#,
+        "end_turn",
+    ))
+    .await;
+    let req = fake.last_request().unwrap();
+    let system = serde_json::to_string(&req.system).unwrap();
+    for needle in [
+        // The name rule's consistency is read against the question.
+        "That consistency is judged within the question, the user's own wording, not against \
+         the rendering.",
+        // C3 point 1: the template's fixed words are the original question's.
+        "The template is the original question with its values replaced by numbered slots, so \
+         its fixed words are the original question's: a pronoun or gendered word among them may \
+         not match the gender of a name put in a slot.",
+        "Only grammatical gender may mismatch this way: the fixed words still state who does \
+         what, and that is compared as before.",
+        // C3 point 2: when a differing pronoun or gendered word is no difference.
+        "A pronoun or gendered word that differs between the question and the rendering is not \
+         a difference only when all of these hold: it stands in the same place in both; it \
+         replaces a pronoun or gendered word, not a name or a value; it refers to the same \
+         person in both (the person named in the same place, or the same unnamed person \
+         described the same way), judged from the question's own wording; and every quantity \
+         and action stays with the same person or role.",
+        "A pronoun in one where the other has a name or a value, or the reverse, is compared by \
+         check (2) as before.",
+        // C3 point 3: who a pronoun refers to is part of the question.
+        "Who a pronoun refers to is part of the question: when a pronoun in the question refers \
+         to a different person than the corresponding word in the rendering, or could refer to \
+         more than one person, that is a difference.",
+        // C3 point 4: the person-answer rule widened to pronouns (the 13b needle precedes it).
+        "any change of a name is a difference; in those cases, and whenever the answer may be \
+         a sentence or text that names or refers to a person, any change of a pronoun or \
+         gendered word is a difference too.",
+    ] {
+        assert!(system.contains(needle), "{needle} not in: {system}");
+    }
+    // The pronoun rules come before the person-answer rule, which overrides them, and the
+    // reply instruction stays last.
+    let pronoun = system
+        .find("A pronoun or gendered word that differs")
+        .unwrap();
+    let person = system
+        .find("When the question's unknown is a person")
+        .unwrap();
+    let reply = system.find("Reply with").unwrap();
+    assert!(pronoun < person && person < reply, "{system}");
+    let user = serde_json::to_string(&req.messages).unwrap();
+    assert!(
+        !user.contains("gendered word"),
         "the rule is not data: {user}"
     );
 }

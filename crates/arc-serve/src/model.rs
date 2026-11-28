@@ -39,12 +39,25 @@ final answer alone.";
 /// (D72 b) adds three rules; the two checks are otherwise unchanged:
 /// - the name rule: another name for a person, with the pronouns and gendered words that refer
 ///   to that person following it, is no difference while every quantity and action stays with
-///   the same person or role and the name itself does not enter the computation;
+///   the same person or role and the name itself does not enter the computation; M5/13c C3
+///   (D72 c): that consistency is judged within the question (the user's own wording), not
+///   against the rendering;
 /// - the role guard: a change in who does what (a quantity or action moved between people) is a
 ///   difference;
+/// - M5/13c C3 (D72 c), the pronoun rules: the template's fixed words are the original
+///   question's, so a pronoun or gendered word among them may not match the gender of a name in
+///   a slot (grammatical gender only: who does what is still compared); a pronoun or gendered
+///   word that differs between the question and the rendering is no difference only when it
+///   stands in the same place in both, replaces a pronoun or gendered word (not a name or a
+///   value), refers to the same person in both (judged from the question's own wording) and
+///   every quantity and action stays with the same person or role; a pronoun against a name or
+///   a value is compared by check (2) as before; a pronoun that refers to a different person,
+///   or could refer to more than one, is a difference;
 /// - the person-answer rule: when the question's unknown is a person or a name, or the answer
 ///   may contain a name (in a sentence, a value, a key or a label), any change of a name is a
-///   difference (a cached root may return the seed's literal name).
+///   difference (a cached root may return the seed's literal name); M5/13c C3: in those cases,
+///   and whenever the answer may be a sentence or text that names or refers to a person, any
+///   change of a pronoun or gendered word is a difference too.
 pub(crate) const EQUIVALENCE_SYSTEM: &str = "You check whether a cached solution applies to a question. \
 The data section holds the user's question, a template with numbered slots, the values \
 extracted from the question for each slot with the slot's description, and the template \
@@ -56,13 +69,28 @@ same quantities in the same relations, so the same steps solve both. Another nam
 person, with the pronouns and gendered words that refer to that person changed consistently \
 with it, is not a difference, provided every quantity and action still belongs to the same \
 person or role as before and the name itself does not enter the computation (its length or \
-spelling). A change in who does what is a difference: a quantity or an action moved from one \
-person to another (who pays, gives, receives or owns what) changes the question. When the \
-question's unknown is a person or a name, or the answer may contain a name (in a sentence, a \
-value, a key or a label), any change of a name is a difference. Reply with \
-{\"same_question\": true, \"differences\": []} only when both hold; otherwise set \
-same_question to false and list each difference briefly (at most 8, one short sentence \
-each).";
+spelling). That consistency is judged within the question, the user's own wording, not \
+against the rendering. A change in who does what is a difference: a quantity or an action \
+moved from one person to another (who pays, gives, receives or owns what) changes the \
+question. The template is the original question with its values replaced by numbered slots, \
+so its fixed words are the original question's: a pronoun or gendered word among them may \
+not match the gender of a name put in a slot. Only grammatical gender may mismatch this way: \
+the fixed words still state who does what, and that is compared as before. A pronoun or \
+gendered word that differs between the question and the rendering is not a difference only \
+when all of these hold: it stands in the same place in both; it replaces a pronoun or \
+gendered word, not a name or a value; it refers to the same person in both (the person named \
+in the same place, or the same unnamed person described the same way), judged from the \
+question's own wording; and every quantity and action stays with the same person or role. A \
+pronoun in one where the other has a name or a value, or the reverse, is compared by check \
+(2) as before. Who a pronoun refers to is part of the question: when a pronoun in the \
+question refers to a different person than the corresponding word in the rendering, or could \
+refer to more than one person, that is a difference. When the question's unknown is a person \
+or a name, or the answer may contain a name (in a sentence, a value, a key or a label), any \
+change of a name is a difference; in those cases, and whenever the answer may be a sentence \
+or text that names or refers to a person, any change of a pronoun or gendered word is a \
+difference too. Reply with {\"same_question\": true, \"differences\": []} only when both \
+hold; otherwise set same_question to false and list each difference briefly (at most 8, one \
+short sentence each).";
 
 /// T's equivalence reply (E4).
 #[derive(Deserialize)]
