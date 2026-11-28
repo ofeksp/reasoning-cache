@@ -16,8 +16,9 @@
 //! - **(b)** a `floor`, `ceil` or `trunc` call (method or path) whose receiver or an argument
 //!   contains, anywhere inside it, a scale-up by a power of ten: a multiplication (`*`, `*=`) by
 //!   a power of ten above 1 (`10.0`, `100`, `1e2`, `-100.0`, or a `powi`/`powf`/`pow` of a
-//!   literal 10) or a division (`/`, `/=`) by one below 1 (`0.01`). A division by a power of
-//!   ten above 1 (`(n / 10.0).ceil()`, boxes of 10) is a count, not flagged.
+//!   literal 10 by a positive exponent) or a division (`/`, `/=`) by one below 1 (`0.01`,
+//!   `10f64.powi(-2)`; an exponent that is not a literal counts either way). A division by a
+//!   power of ten above 1 (`(n / 10.0).ceil()`, boxes of 10) is a count, not flagged.
 //! - **(b2)** a remainder or Euclidean step by a power of ten below 1 (`x % 0.01`, `%=`,
 //!   `rem_euclid(0.001)`, `div_euclid(0.01)`): cutting decimals without a cut call.
 //! - **(c)** a parse (`.parse`, `str::parse(..)`, `f64::from_str(..)`, `FromStr::from_str(..)`)
@@ -244,10 +245,20 @@ pub fn states_precision(template: &str) -> bool {
             "nearest" | "decimals" => true,
             "decimal" => matches!(next, Some("place" | "places")),
             "significant" => matches!(next, Some("figure" | "figures" | "digit" | "digits")),
-            "d" => next == Some("p"),
             "to" => next == Some("the") && words.get(i + 2).copied() == Some("cent"),
             _ => false,
         }
+    }) || states_dp(&lower)
+}
+
+/// Whether `lower` holds the abbreviation `d.p.` as written, dots included, not inside a word
+/// (Codex r2a 2: `d * p` is a product, not the abbreviation).
+fn states_dp(lower: &str) -> bool {
+    lower.match_indices("d.p.").any(|(at, _)| {
+        !lower[..at]
+            .chars()
+            .next_back()
+            .is_some_and(char::is_alphanumeric)
     })
 }
 
@@ -400,8 +411,8 @@ impl Finder {
     /// (b) a `floor`/`ceil`/`trunc` likewise in a piece that scales up by a power of ten
     /// anywhere (coarser than the parsed form: it may refuse an unscaled cut beside a scale,
     /// never the other way); (b2) a `%` or `%=` by a power of ten below 1, or a
-    /// `rem_euclid`/`div_euclid` after `.` or `::` whose parentheses hold one. Groups are macro
-    /// tokens again.
+    /// `rem_euclid`/`div_euclid` after `.` (first argument) or `::` (second) whose divisor is
+    /// one, parentheses peeled. Groups are macro tokens again.
     fn scan_raw(&mut self, piece: &[TokenTree]) {
         let scaled = raw_scaled(piece, &mut self.work);
         for (i, token) in piece.iter().enumerate() {
@@ -430,16 +441,21 @@ impl Finder {
                     if is_euclid(id)
                         && (after_dot || after_path)
                         && call.is_some_and(|g| {
-                            let inner: Vec<TokenTree> = g.stream().into_iter().collect();
-                            (0..inner.len()).any(|j| raw_power(&inner, j) == Some(Ordering::Less))
+                            // The divisor: a method's first argument, a path call's second,
+                            // and only when it is the whole argument (Codex r2a 5).
+                            let args = pieces_at_commas(g.stream());
+                            args.get(usize::from(after_path)).is_some_and(|arg| {
+                                raw_operand(arg) == Some((Ordering::Less, arg.len()))
+                            })
                         }) =>
                 {
                     self.push(id, Rule::Remainder);
                 }
                 TokenTree::Punct(p) if p.as_char() == '%' => {
-                    // `% 0.01`, `% -0.01` or `%= 0.01`.
+                    // `% 0.01`, `% -0.01`, `% (0.01)` or `%= 0.01`.
                     let skip = usize::from(is_punct(piece.get(i + 1), &['=']));
-                    if raw_power_after(piece, i + skip) == Some(Ordering::Less) {
+                    let rest = piece.get(i + 1 + skip..).unwrap_or_default();
+                    if raw_operand(rest).map(|(o, _)| o) == Some(Ordering::Less) {
                         self.push_at(p.span(), Rule::Remainder);
                     }
                 }
@@ -465,7 +481,8 @@ impl<'ast> Visit<'ast> for Finder {
                 || m.args.iter().any(|a| scaled(a, &mut self.work)))
         {
             self.push(&m.method, Rule::ScaledCut);
-        } else if is_euclid(&m.method) && m.args.first().and_then(power) == Some(Ordering::Less) {
+        } else if is_euclid(&m.method) && m.args.first().is_some_and(|a| scales(a, Ordering::Less))
+        {
             self.push(&m.method, Rule::Remainder);
         } else if plain(&m.method) == "parse" && formats_with_precision(&m.receiver, &mut self.work)
         {
@@ -487,7 +504,10 @@ impl<'ast> Visit<'ast> for Finder {
             } else if is_cut(name) && c.args.iter().any(|a| scaled(a, &mut self.work)) {
                 self.push(name, Rule::ScaledCut);
             } else if is_euclid(name)
-                && c.args.iter().nth(1).and_then(power) == Some(Ordering::Less)
+                && c.args
+                    .iter()
+                    .nth(1)
+                    .is_some_and(|a| scales(a, Ordering::Less))
             {
                 self.push(name, Rule::Remainder);
             } else if named(name, &["parse", "from_str"])
@@ -509,7 +529,7 @@ impl<'ast> Visit<'ast> for Finder {
             _ => None,
         };
         if let Some(span) = rem
-            && power(&b.right) == Some(Ordering::Less)
+            && scales(&b.right, Ordering::Less)
         {
             self.push_at(span, Rule::Remainder);
         }
@@ -580,11 +600,11 @@ fn scaled(expr: &Expr, work: &mut Work) -> bool {
         }
 
         fn visit_expr_binary(&mut self, b: &'ast syn::ExprBinary) {
-            let up = Some(Ordering::Greater);
+            let up = Ordering::Greater;
             self.found |= match b.op {
-                BinOp::Mul(_) => power(&b.left) == up || power(&b.right) == up,
-                BinOp::MulAssign(_) => power(&b.right) == up,
-                BinOp::Div(_) | BinOp::DivAssign(_) => power(&b.right) == Some(Ordering::Less),
+                BinOp::Mul(_) => scales(&b.left, up) || scales(&b.right, up),
+                BinOp::MulAssign(_) => scales(&b.right, up),
+                BinOp::Div(_) | BinOp::DivAssign(_) => scales(&b.right, Ordering::Less),
                 _ => false,
             };
             visit::visit_expr_binary(self, b);
@@ -620,26 +640,61 @@ fn bare(mut expr: &Expr) -> &Expr {
     }
 }
 
-/// Whether `expr` is a power of ten above 1 (`Greater`: a literal such as `100.0` or `-1e2`,
-/// or a `powi`/`powf`/`pow` of a literal 10, method or path call) or below 1 (`Less`: a literal
-/// such as `0.01`).
-fn power(expr: &Expr) -> Option<Ordering> {
+/// Whether `expr` is a power of ten above 1 (`Greater`) or below 1 (`Less`) in direction
+/// `want`: a literal (`100.0`, `-1e2`; `0.01`), or a `powi`/`powf`/`pow` of a literal 10
+/// (method or path call) by its exponent's sign (Codex r2a 1: `10f64.powi(-2)` is below 1;
+/// an exponent that is not a literal counts on either side).
+fn scales(expr: &Expr, want: Ordering) -> bool {
+    pow_of_ten_scales(expr, want).unwrap_or_else(|| {
+        matches!(bare(expr), Expr::Lit(l)
+            if literal_power(&l.lit).map(|p| p.cmp(&0)) == Some(want) && want.is_ne())
+    })
+}
+
+/// For a `powi`/`powf`/`pow` of a literal 10 (method or path call): whether its exponent has
+/// the sign `want` (a literal exponent) or is not a literal (either side); `None` for anything
+/// else.
+fn pow_of_ten_scales(expr: &Expr, want: Ordering) -> Option<bool> {
     let ten = |e: &Expr| matches!(bare(e), Expr::Lit(l) if literal_power(&l.lit) == Some(1));
     let pow = |name: &Ident| named(name, &["powi", "powf", "pow"]);
-    let up = match bare(expr) {
-        Expr::Lit(l) => {
-            return literal_power(&l.lit)
-                .map(|p| p.cmp(&0))
-                .filter(|o| o.is_ne());
+    let exponent = match bare(expr) {
+        Expr::MethodCall(m) if pow(&m.method) && ten(&m.receiver) => m.args.first(),
+        Expr::Call(c)
+            if matches!(&*c.func, Expr::Path(p) if p.path.segments.last().is_some_and(|s| pow(&s.ident)))
+                && c.args.first().is_some_and(ten) =>
+        {
+            c.args.iter().nth(1)
         }
-        Expr::MethodCall(m) => pow(&m.method) && ten(&m.receiver),
-        Expr::Call(c) => {
-            matches!(&*c.func, Expr::Path(p) if p.path.segments.last().is_some_and(|s| pow(&s.ident)))
-                && c.args.first().is_some_and(ten)
-        }
-        _ => false,
+        _ => return None,
     };
-    up.then_some(Ordering::Greater)
+    Some(exponent.and_then(sign).is_none_or(|e| e == want))
+}
+
+/// The sign of a numeric literal, through parentheses, groups, casts and negation.
+fn sign(expr: &Expr) -> Option<Ordering> {
+    match expr {
+        Expr::Paren(p) => sign(&p.expr),
+        Expr::Group(g) => sign(&g.expr),
+        Expr::Cast(c) => sign(&c.expr),
+        Expr::Unary(u) if matches!(u.op, UnOp::Neg(_)) => sign(&u.expr).map(Ordering::reverse),
+        Expr::Lit(l) => {
+            let digits = match &l.lit {
+                Lit::Int(i) => i.base10_digits(),
+                Lit::Float(f) => f.base10_digits(),
+                _ => return None,
+            };
+            let zero = digits
+                .split(['e', 'E'])
+                .next()
+                .is_some_and(|m| m.chars().all(|c| c == '0' || c == '.'));
+            Some(if zero {
+                Ordering::Equal
+            } else {
+                Ordering::Greater
+            })
+        }
+        _ => None,
+    }
 }
 
 /// The power of ten a numeric literal is (`100.0` is 2, `0.01` is -2, `1` is 0), if it is one.
@@ -685,7 +740,11 @@ fn formats_with_precision(mut expr: &Expr, work: &mut Work) -> bool {
                     .segments
                     .last()
                     .is_some_and(|s| named(&s.ident, &["format", "write", "writeln"]));
-                return formats && format_string(&m.mac.tokens).is_some_and(|f| has_precision(&f));
+                // Finding the format string walks the macro's tokens again for each parse of
+                // the chain, so it spends them (Codex r2a 4).
+                return formats
+                    && work.spend_tokens(&m.mac.tokens)
+                    && format_string(&m.mac.tokens).is_some_and(|f| has_precision(&f));
             }
             _ => return false,
         };
@@ -729,6 +788,10 @@ fn concat_at(tokens: &[TokenTree], i: usize, id: &Ident) -> Option<String> {
                 Lit::Float(float) => out.push_str(float.base10_digits()),
                 _ => return None,
             },
+            // `true` and `false` are literals to `concat!` (Codex r2a 6).
+            TokenTree::Ident(word) if plain(word) == "true" || plain(word) == "false" => {
+                out.push_str(&plain(word).to_string());
+            }
             TokenTree::Ident(nested) => {
                 out.push_str(&concat_at(&inner, j, nested)?);
                 j += 2;
@@ -784,7 +847,7 @@ fn is_punct(t: Option<&TokenTree>, c: &[char]) -> bool {
     matches!(t, Some(TokenTree::Punct(p)) if c.contains(&p.as_char()))
 }
 
-/// The power of the literal at index `i` of `piece` (see [`power`]), when it is one.
+/// The power of the literal at index `i` of `piece` (see [`scales`]), when it is one.
 fn raw_power(piece: &[TokenTree], i: usize) -> Option<Ordering> {
     match piece.get(i) {
         Some(TokenTree::Literal(l)) => literal_power(&Lit::new(l.clone()))
@@ -794,10 +857,36 @@ fn raw_power(piece: &[TokenTree], i: usize) -> Option<Ordering> {
     }
 }
 
-/// The power of the literal right after index `i`, a `-` between them allowed.
-fn raw_power_after(piece: &[TokenTree], i: usize) -> Option<Ordering> {
-    let skip = usize::from(is_punct(piece.get(i + 1), &['-']));
-    raw_power(piece, i + 1 + skip)
+/// The power of the operand that starts `tokens` and the tokens it takes: a power-of-ten
+/// literal, after an optional `-`, or a parenthesis group holding only such an operand
+/// (`(0.01)`, `((-0.01))`; Codex r2a 5).
+fn raw_operand(tokens: &[TokenTree]) -> Option<(Ordering, usize)> {
+    let neg = usize::from(is_punct(tokens.first(), &['-']));
+    let power = match tokens.get(neg)? {
+        TokenTree::Literal(_) => raw_power(tokens, neg)?,
+        TokenTree::Group(g) if g.delimiter() == Delimiter::Parenthesis => {
+            let inner: Vec<TokenTree> = g.stream().into_iter().collect();
+            match raw_operand(&inner) {
+                Some((power, taken)) if taken == inner.len() => power,
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    Some((power, neg + 1))
+}
+
+/// `stream` split at its top-level commas.
+fn pieces_at_commas(stream: TokenStream) -> Vec<Vec<TokenTree>> {
+    let mut out = vec![Vec::new()];
+    for token in stream {
+        if is_punct(Some(&token), &[',']) {
+            out.push(Vec::new());
+        } else if let Some(last) = out.last_mut() {
+            last.push(token);
+        }
+    }
+    out
 }
 
 /// Whether `piece` (raw tokens, groups included) scales up by a power of ten: a power above 1

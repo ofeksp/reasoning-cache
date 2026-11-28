@@ -507,6 +507,10 @@ fn p5_judge_states_the_precision_agreement_rule() {
         // Round-1 amendment (Codex r1 B1): the host's flag, not J's guess, ends the exception.
         "\"question_states_precision\": true",
         "the exception does not apply to the function's final answer",
+        // Codex r2a 3: the flag covers the phrase rule's wordings only; J still applies the
+        // rule to any wording the transcript shows.
+        "or the transcript shows that the problem asks for the final answer at a precision \
+         (decimal places, nearest unit, any wording)",
     ] {
         assert!(text.contains(needle), "{needle:?} not in: {text}");
     }

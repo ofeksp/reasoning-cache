@@ -167,6 +167,12 @@ fn b_a_scaled_cut_is_flagged() {
         "{ let mut y = x; y /= 0.001; y }.floor()",
         // K6 of the test review: a power of ten before `*` scales too.
         "(100.0 * x).floor()",
+        // Codex r2a 1: a division by a negative power of ten scales up; an unknown exponent
+        // counts on either side.
+        "(x / 10f64.powi(-2)).floor() / 100.0",
+        "(x / f64::powi(10.0, -2)).floor() / 100.0",
+        "(x / 10f64.powi(n)).floor()",
+        "(x * 10f64.powi(n)).floor()",
     ] {
         flagged(body, Rule::ScaledCut);
     }
@@ -248,6 +254,8 @@ fn b2_a_decimal_remainder_is_flagged() {
         "x - f64::rem_euclid(x, 0.01)",
         "f64::div_euclid(x, 1e-2) / 100.0",
         "{ let mut r = x; r %= 0.01; x - r }",
+        // Codex r2a 1: a power of ten below 1 by a negative exponent.
+        "x - x.rem_euclid(10f64.powi(-2))",
     ] {
         flagged(body, Rule::Remainder);
     }
@@ -285,6 +293,25 @@ fn b2_a_decimal_remainder_is_flagged() {
         ("fn m(x: f64) { vec![@ x % 10.0 =>]; }", vec![]),
         ("fn m(x: f64) { vec![@ x.rem_euclid(7.0) =>]; }", vec![]),
         ("fn m(x: f64) { vec![@ rem_euclid(x, 0.01) =>]; }", vec![]),
+        // Codex r2a 5: the divisor's position, parentheses peeled.
+        (
+            "fn m(x: f64) { vec![@ x % (0.01) =>]; }",
+            vec![Rule::Remainder],
+        ),
+        (
+            "fn m(x: f64) { vec![@ x % ((-0.01)) =>]; }",
+            vec![Rule::Remainder],
+        ),
+        (
+            "fn m(x: f64) { vec![@ x.rem_euclid((0.01)) =>]; }",
+            vec![Rule::Remainder],
+        ),
+        (
+            "fn m(x: f64) { vec![@ f64::rem_euclid(0.01, x) =>]; }",
+            vec![],
+        ),
+        ("fn m(x: f64) { vec![@ x.rem_euclid(y, 0.01) =>]; }", vec![]),
+        ("fn m(x: f64) { vec![@ x % (0.01 * y) =>]; }", vec![]),
     ] {
         let rules: Vec<Rule> = found(src).into_iter().map(|(_, r)| r).collect();
         assert_eq!(rules, want, "{src}");
@@ -311,6 +338,9 @@ fn c_rounding_through_text_is_flagged() {
         "f64::from_str(&format!(\"{:.2}\", x)).unwrap_or(0.0)",
         "<f64 as FromStr>::from_str(format!(\"{:.2}\", x).as_str()).unwrap_or(0.0)",
         "FromStr::from_str(&format!(\"{x:.3}\")).unwrap_or(0.0)",
+        // Codex r2a 6: `true` and `false` are literals in `concat!`.
+        "format!(concat!(\"{:.2}\", true), x).trim_end_matches(\"true\").parse::<f64>().unwrap_or(0.0)",
+        "format!(concat!(false, \"{:.2}\"), x)[5..].parse::<f64>().unwrap_or(0.0)",
     ] {
         flagged(body, Rule::TextRound);
     }
@@ -498,6 +528,8 @@ fn precision_phrases() {
         "Give the answer to 2 decimals.",
         "Answer to 2 d.p.",
         "How much is it, to the cent?",
+        "Answer to 2 d.p. please",
+        "(d.p.) two",
     ] {
         assert!(states_precision(yes), "{yes}");
     }
@@ -512,6 +544,11 @@ fn precision_phrases() {
         "a round-trips fare",
         "she spent ten cents to the store",
         "a dp of 3",
+        // Codex r2a 2: an algebraic product is not the abbreviation.
+        "Compute d * p when d is {{1}} and p is {{2}}",
+        "Compute d.p when d is {{1}}",
+        "the d p ratio",
+        "and.p.s",
     ] {
         assert!(!states_precision(no), "{no}");
     }
@@ -651,6 +688,28 @@ fn the_work_budget_fails_closed() {
         Found::Unchecked(Unchecked::OverBudget)
     );
     assert_eq!(find(&chain, depth, 300), Found::Sites(vec![]));
+    // Codex r2a 4: each parse of a `format!(concat!(..))` spends the concatenation's tokens.
+    let parts = "\"a\", ".repeat(200);
+    let concat = in_helper(&format!(
+        "format!(concat!({parts}\"{{}}\"), x){}.parse::<f64>().unwrap_or(0.0)",
+        ".trim()".repeat(2)
+    ));
+    assert_eq!(find(&concat, depth, WORK_BUDGET), Found::Sites(vec![]));
+    let receiver = format!(
+        "format!(concat!({parts}\"{{:.2}}\"), x){}",
+        ".trim()".repeat(2)
+    );
+    let receiver: Expr = syn::parse_str(&receiver).unwrap();
+    let mut work = Work::new(10_000);
+    assert!(formats_with_precision(&receiver, &mut work));
+    assert!(
+        work.left <= 10_000 - 400,
+        "the concatenation's 400 tokens are spent, {} left",
+        work.left
+    );
+    let mut short = Work::new(100);
+    assert!(!formats_with_precision(&receiver, &mut short));
+    assert!(short.out);
 }
 
 /// Bounds: a large file of ordinary macro use at the default size cap is checked within the

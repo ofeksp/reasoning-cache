@@ -271,7 +271,9 @@ numerically, and the output equals the value the step gives at full precision wh
 recompute it from the inputs S used (6.1425 agrees with $6.14 when the step gives 6.1425; 6.142 \
 does not). Any other difference is a disagreement; an output with fewer decimal places than S's \
 value never agrees by this rule. When \"reference\" holds \"question_states_precision\": true, \
-the exception does not apply to the function's final answer: it must equal S's rounded value.
+or the transcript shows that the problem asks for the final answer at a precision (decimal \
+places, nearest unit, any wording), the exception does not apply to the function's final \
+answer: it must equal S's rounded value.
 3. Is the narration faithful to the computation: does it describe the steps the function \
 actually took, with the values it actually used and produced?
 Pass only if all hold.
