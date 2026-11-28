@@ -238,4 +238,13 @@ fn at_most_accepts_equal_min_exponent_percents() {
     let bigger = read("2e-9223372036854775808");
     assert!(decide(Relation::AtMost, a.clone(), bigger.clone()));
     assert!(!decide(Relation::AtMost, bigger, a));
+    // Codex r3 #1: the shift is a real division by 100 (not clamped at the edge): against
+    // the same value as a plain number, 99x % is below it and 101x % above it.
+    let x = Decimal::from_text("1e-9223372036854775808").map(Operand::new);
+    let p99 = read("99e-9223372036854775808");
+    let p101 = read("101e-9223372036854775808");
+    assert!(decide(Relation::AtMost, p99.clone(), x.clone()));
+    assert!(!decide(Relation::AtMost, x.clone(), p99));
+    assert!(decide(Relation::AtMost, x.clone(), p101.clone()));
+    assert!(!decide(Relation::AtMost, p101, x));
 }
